@@ -15,7 +15,7 @@
 
 ## Запуск готовой программы (Windows)
 
-Скачай архив `.zip` со вкладки [Releases](https://github.com/implwind/secondlook/releases), распакуй его и запусти `secondlook.exe`. Устанавливать Python, .NET или Rust не требуется.
+Скачай файл `secondlook.exe` со вкладки [Releases](https://github.com/implwind/secondlook/releases) и просто запусти его — архив распаковывать не нужно. Устанавливать Python, .NET или Rust не требуется.
 
 ## Сборка из исходников
 
@@ -50,7 +50,7 @@ It helps review exposure, white balance/warmth, and contrast, and compare two ve
 
 ### Running a prebuilt binary (Windows)
 
-Download the `.zip` from [Releases](https://github.com/implwind/secondlook/releases), extract it, and run `secondlook.exe`. No Python, .NET, or Rust runtime is required.
+Download `secondlook.exe` directly from [Releases](https://github.com/implwind/secondlook/releases) and run it — no archive extraction needed. No Python, .NET, or Rust runtime is required.
 
 ### Building from source
 
