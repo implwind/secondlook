@@ -644,11 +644,25 @@ struct SecondLookApp {
     splash_done: bool,
     loading_fx: loading::LoadingAnimation,
     status: AppStatus,
+    empty_tip_idx: usize,
+    empty_tip_seed: u64,
     picking: bool,
     loading: usize,
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
     gate: Arc<DecodeGate>,
+}
+
+fn next_rand_u64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    if x == 0 {
+        x = 0x9e37_79b9_7f4a_7c15;
+    }
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    x.wrapping_mul(0x2545_f491_4f6c_dd1d)
 }
 
 fn fit_rect(pane: Rect, tex_size: Vec2, zoom: f32) -> (Rect, Vec2) {
@@ -957,6 +971,13 @@ impl SecondLookApp {
         });
         let (tx, rx) = mpsc::channel();
         let settings = AppSettings::load();
+        let mut tip_seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9e37_79b9_7f4a_7c15)
+            ^ ((std::process::id() as u64) << 17)
+            ^ 0xa076_1d64_78bd_642f;
+        let empty_tip_idx = (next_rand_u64(&mut tip_seed) as usize) % i18n::EMPTY_TIPS_COUNT;
         let mut app = Self {
             shot_a: None,
             shot_b: None,
@@ -990,6 +1011,8 @@ impl SecondLookApp {
             splash_started: Instant::now(),
             loading_fx: loading::LoadingAnimation::new(),
             status: AppStatus::Initial,
+            empty_tip_idx,
+            empty_tip_seed: tip_seed,
             picking: false,
             loading: 0,
             tx,
@@ -1015,6 +1038,96 @@ impl SecondLookApp {
     fn save_settings(&mut self) {
         if let Err(e) = self.settings.save() {
             logging::log(&format!("failed to save settings: {e}"));
+        }
+    }
+
+    fn paint_empty_screen(&mut self, ui: &mut egui::Ui) {
+        let lang = self.settings.language;
+        let full = ui.available_rect_before_wrap();
+        ui.allocate_rect(full, Sense::hover());
+
+        let tip_color = Color32::from_rgb(0xd6, 0xd7, 0xde);
+        let tip_font = FontId::proportional(13.0);
+        let wrap_w = (full.width() - 120.0).clamp(200.0, 700.0);
+        let make_tip_galley = |text: &str| {
+            ui.painter().layout(text.to_string(), tip_font.clone(), tip_color, wrap_w)
+        };
+        let calc_card = |g: &egui::Galley| {
+            let w = (g.size().x + 36.0).min((full.width() - 24.0).max(100.0));
+            let h = g.size().y + 44.0;
+            Rect::from_min_size(
+                pos2((full.center().x - w * 0.5).round(), (full.bottom() - h - 26.0).round()),
+                Vec2::new(w, h),
+            )
+        };
+
+        let mut tip_galley = make_tip_galley(i18n::empty_tip(lang, self.empty_tip_idx));
+        let mut card_rect = calc_card(&tip_galley);
+
+        let area_resp = ui.interact(full, ui.scope_id().with("empty_open_area"), Sense::click());
+        let tip_resp = ui.interact(card_rect, ui.scope_id().with("empty_tip_card"), Sense::click());
+        if tip_resp.clicked() {
+            let n = i18n::EMPTY_TIPS_COUNT.max(2);
+            let offset = 1 + (next_rand_u64(&mut self.empty_tip_seed) as usize % (n - 1));
+            self.empty_tip_idx = (self.empty_tip_idx + offset) % i18n::EMPTY_TIPS_COUNT;
+            tip_galley = make_tip_galley(i18n::empty_tip(lang, self.empty_tip_idx));
+            card_rect = calc_card(&tip_galley);
+        }
+
+        let p = ui.painter();
+        let label_text = tr(lang, "empty_tip_label");
+        p.rect_filled(card_rect, 10.0, Color32::from_rgb(23, 24, 30));
+        p.rect_stroke(
+            card_rect,
+            10.0,
+            Stroke::new(
+                1.0,
+                if tip_resp.hovered() {
+                    ACCENT.gamma_multiply(0.65)
+                } else {
+                    Color32::from_rgba_unmultiplied(0xcd, 0xbd, 0xf0, 38)
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        p.text(
+            pos2(card_rect.center().x, card_rect.top() + 11.0),
+            egui::Align2::CENTER_TOP,
+            label_text,
+            FontId::proportional(10.5),
+            ACCENT,
+        );
+        p.galley(
+            pos2(card_rect.left() + 18.0, card_rect.top() + 31.0),
+            tip_galley,
+            tip_color,
+        );
+        let tip_hovered = tip_resp.hovered();
+        tip_resp.on_hover_text(tr(lang, "empty_tip_next"));
+
+        let mut cy = full.center().y - 22.0;
+        for (i, line) in tr(lang, "empty_center").split('\n').enumerate() {
+            let (size, color) = if i == 0 { (15.5, INK) } else { (12.5, MUTED) };
+            let r = p.text(
+                pos2(full.center().x, cy),
+                egui::Align2::CENTER_CENTER,
+                line,
+                FontId::proportional(size),
+                color,
+            );
+            cy = r.bottom() + 12.0;
+        }
+
+        let ptr_in_card = ui
+            .ctx()
+            .input(|i| i.pointer.interact_pos())
+            .map(|pos| card_rect.contains(pos))
+            .unwrap_or(false);
+        if area_resp.double_clicked() && !ptr_in_card {
+            self.start_open(false);
+        }
+        if tip_hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
     }
 
@@ -2940,13 +3053,7 @@ impl eframe::App for SecondLookApp {
                     }
                 }
                 _ => {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            egui::RichText::new(tr(lang, "empty_center"))
-                                .size(16.0)
-                                .color(MUTED),
-                        )
-                    });
+                    self.paint_empty_screen(ui);
                 }
             }
 

@@ -24,7 +24,7 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
         "tag_cool" => pick(lang, "холодный", "cool"),
         "tag_neutral" => pick(lang, "нейтральный", "neutral"),
         "tag_soft" => pick(lang, "мягкий", "low contrast"),
-        "tag_hard" => pick(lang, "жёсткий", "high contrast"),
+        "tag_hard" => pick(lang, "высокий", "high contrast"),
         "tag_norm" => pick(lang, "норма", "medium contrast"),
         "delta_warmer" => pick(lang, "теплее", "warmer"),
         "delta_cooler" => pick(lang, "холоднее", "cooler"),
@@ -52,7 +52,7 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
         ),
         "tip_contrast" => pick(
             lang,
-            "Разброс яркости между тенями и светами: до 0.12 — мягкий кадр, выше 0.24 — жёсткий контраст.",
+            "Разброс яркости между тенями и светами: до 0.12 — мягкий кадр, выше 0.24 — высокий.",
             "Brightness spread between shadows and highlights: below 0.12 is soft, above 0.24 is punchy.",
         ),
         "tip_sat" => pick(
@@ -123,7 +123,7 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
         ),
         "ct_contrast_hard" => pick(
             lang,
-            "Контраст жёсткий: следи, чтобы тени не проваливались, а света не выгорали.",
+            "Контраст высокий: следи, чтобы тени не проваливались, а света не выгорали.",
             "High contrast — make sure shadows aren’t crushed and highlights aren’t blown.",
         ),
         "ct_contrast_ok" => pick(
@@ -362,8 +362,14 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
         ),
         "empty_center" => pick(
             lang,
-            "Нажми «Открыть» или перетащи 1–2 файла прямо в окно\nJPG · PNG · WEBP · TIFF · BMP · RAW (CR2 · CR3 · NEF · ARW · DNG и др.)",
-            "Click Open or drop 1–2 images into the window\nJPG · PNG · WEBP · TIFF · BMP · RAW (CR2 · CR3 · NEF · ARW · DNG and more)",
+            "Нажми «Открыть», дважды кликни в пустом окне или перетащи 1–2 файла\nJPG · PNG · WEBP · TIFF · BMP · RAW (CR2 · CR3 · NEF · ARW · DNG и др.)",
+            "Click Open, double-click anywhere here, or drop 1–2 images into the window\nJPG · PNG · WEBP · TIFF · BMP · RAW (CR2 · CR3 · NEF · ARW · DNG and more)",
+        ),
+        "empty_tip_label" => pick(lang, "СОВЕТ", "TIP"),
+        "empty_tip_next" => pick(
+            lang,
+            "Нажми, чтобы показать другой совет",
+            "Click for another tip",
         ),
         "drop_overlay" => pick(
             lang,
@@ -556,4 +562,62 @@ pub fn trf(lang: Language, key: &str, args: &[(&str, &str)]) -> String {
         out = out.replace(&format!("{{{k}}}"), v);
     }
     out
+}
+
+const EMPTY_TIPS: &[(&str, &str)] = &[
+    (
+        "Выжженные света в RAW почти не восстановить, а тени обычно можно вытянуть с меньшими потерями — при сомнениях лучше недодержать, чем пересветить.",
+        "Blown highlights in RAW are rarely recoverable, while shadows usually lift with far less damage — when in doubt, underexpose slightly rather than clip.",
+    ),
+    (
+        "Приём ETTR (Expose To The Right): если пересветов нет, держи гистограмму ближе к правому краю — после проявки в тенях будет заметно меньше шума.",
+        "Try ETTR (Expose To The Right): keep the histogram near the right edge without clipping — you'll get noticeably cleaner shadows after processing.",
+    ),
+    (
+        "Один стоп (EV) — это удвоение или половина света: f/2.8 против f/4 пропускает ровно вдвое больше света, как и выдержка 1/100 против 1/200.",
+        "One stop (EV) means twice or half the light: f/2.8 lets in exactly twice as much light as f/4, just like 1/100 s vs 1/200 s shutter speed.",
+    ),
+    (
+        "Резкость проверяй только на 100%: на вписанном в окно кадре ресайз сглаживает микроконтраст и легко маскирует лёгкий промах по фокусу.",
+        "Judge sharpness only at 100% zoom: fit-to-screen resampling smooths out micro-contrast and easily hides slight misfocus.",
+    ),
+    (
+        "Баланс белого в RAW не запечён в пиксели — это только настройка проявки. В JPEG сдвиг температуры уже часть данных и правится с потерями.",
+        "In RAW, white balance isn't baked into pixels — it's just a processing tag. In JPEG, color temperature is already baked in and edits cost quality.",
+    ),
+    (
+        "Камера рисует гистограмму и «мигалки» пересветов по JPEG-превью. В RAW часто спрятано ещё 0.5–1 EV светов сверх того, что обещает экран камеры.",
+        "Your camera draws histograms and highlight warnings from a JPEG preview. RAW files often hide an extra 0.5–1 EV of highlight headroom.",
+    ),
+    (
+        "Глаз быстро привыкает к яркости одного кадра. Поставь две версии рядом или открой шторкой — сдвиг экспозиции и теплоты сразу бросается в глаза.",
+        "Your eyes quickly adapt to a single frame's brightness. Put two versions side by side or use a wipe — exposure and warmth shifts jump right out.",
+    ),
+    (
+        "Провалы теней — не всегда брак: глубокий чёрный без деталей часто даёт кадру глубину. Важно, чтобы в них не терялся смысловой объект.",
+        "Shadow clipping isn't always a flaw: deep, detail-free blacks often give an image depth. What matters is that your subject doesn't get lost in them.",
+    ),
+    (
+        "Контраст и цвет связаны: поднятие контраста визуально делает цвета плотнее и насыщеннее, даже если ползунок насыщенности остался на месте.",
+        "Contrast and color are linked: raising contrast makes colors look richer and denser even when the saturation slider never moves.",
+    ),
+    (
+        "Сравнивай версии при одинаковом масштабе и кропе: разница в яркости на 0.1 EV или лёгкий сдвиг тона сразу видны, когда глазу не нужно перестраиваться.",
+        "Compare versions at the same zoom and crop: tiny 0.1 EV brightness shifts or subtle color changes stand out when your eye doesn't have to refocus.",
+    ),
+    (
+        "При съёмке светлого по светлому не ориентируйся только на среднюю яркость: снег и белая ткань в норме, когда на них ещё читается фактура.",
+        "In bright, high-key scenes don't judge by average brightness alone: snow and white fabric are properly exposed while their texture is still visible.",
+    ),
+    (
+        "Тёплый баланс белого не обязан быть «неправильным»: для заката, ламп и кожи чуть более тёплый кадр часто выглядит живее нейтрального.",
+        "A warm white balance isn't necessarily 'wrong': for sunsets, tungsten light, and skin tones, a slightly warmer frame often feels more alive than neutral.",
+    ),
+];
+
+pub const EMPTY_TIPS_COUNT: usize = EMPTY_TIPS.len();
+
+pub fn empty_tip(lang: Language, idx: usize) -> &'static str {
+    let pair = EMPTY_TIPS[idx % EMPTY_TIPS.len()];
+    pick(lang, pair.0, pair.1)
 }
