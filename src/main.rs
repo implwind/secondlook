@@ -209,6 +209,40 @@ impl ViewTransform {
         self.pan = Vec2::ZERO;
     }
 
+    fn apply_wheel(
+        &mut self,
+        ui: &egui::Ui,
+        hovered: bool,
+        hover_pos: Option<Pos2>,
+        pane_rect: Rect,
+    ) {
+        if !hovered {
+            return;
+        }
+        let factor = ui.input(|i| {
+            let z = i.zoom_delta();
+            if (z - 1.0).abs() > 1e-4 {
+                z.clamp(0.8, 1.25)
+            } else {
+                let dy = i.smooth_scroll_delta.y;
+                if dy.abs() > 0.01 {
+                    (dy * 0.0018).exp()
+                } else {
+                    1.0
+                }
+            }
+        });
+        if (factor - 1.0).abs() > 1e-4 {
+            let old_zoom = self.zoom;
+            let new_zoom = (self.zoom * factor).clamp(1.0, 12.0);
+            if let Some(ptr) = hover_pos {
+                let ratio = new_zoom / old_zoom;
+                self.pan = self.pan * ratio + (ptr - pane_rect.center()) * (1.0 - ratio);
+            }
+            self.zoom = new_zoom;
+        }
+    }
+
     fn handle_input(
         &mut self,
         ui: &egui::Ui,
@@ -216,25 +250,14 @@ impl ViewTransform {
         pane_rect: Rect,
         base_size: Vec2,
     ) {
-        if response.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll.abs() > 0.01 {
-                let old_zoom = self.zoom;
-                let new_zoom = (self.zoom * (scroll * 0.0016).exp()).clamp(1.0, 10.0);
-                if let Some(ptr) = response.hover_pos() {
-                    let ratio = new_zoom / old_zoom;
-                    self.pan = self.pan * ratio + (ptr - pane_rect.center()) * (1.0 - ratio);
-                }
-                self.zoom = new_zoom;
-            }
-        }
+        self.apply_wheel(ui, response.hovered(), response.hover_pos(), pane_rect);
         if response.double_clicked() {
             self.reset();
         }
         if response.dragged() {
             self.pan += response.drag_delta();
         }
-        if self.zoom <= 1.02 {
+        if self.zoom <= 1.0005 {
             self.reset();
         } else {
             let draw_size = base_size * self.zoom;
@@ -1276,23 +1299,12 @@ impl eframe::App for SecondLookApp {
                                 split_x = pane.left() + pane.width() * self.wipe_pos;
                             }
                         } else {
-                            if pane_resp.hovered() {
-                                let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-                                if scroll.abs() > 0.01 {
-                                    let old_zoom = view_a.zoom;
-                                    view_a.zoom = (view_a.zoom * (scroll * 0.0016).exp()).clamp(1.0, 10.0);
-                                    if let Some(ptr) = pane_resp.hover_pos() {
-                                        let ratio = view_a.zoom / old_zoom;
-                                        view_a.pan = view_a.pan * ratio
-                                            + (ptr - pane.center()) * (1.0 - ratio);
-                                    }
-                                }
-                            }
+                            view_a.apply_wheel(ui, pane_resp.hovered(), pane_resp.hover_pos(), pane);
                             if pane_resp.double_clicked() {
                                 view_a.reset();
                             }
                             if pane_resp.dragged() {
-                                if view_a.zoom > 1.02 {
+                                if view_a.zoom > 1.0005 {
                                     view_a.pan += pane_resp.drag_delta();
                                 } else if let Some(ptr) = ctx.input(|i| i.pointer.interact_pos()) {
                                     self.wipe_pos =
@@ -1301,14 +1313,13 @@ impl eframe::App for SecondLookApp {
                                 }
                             }
                         }
-                        if view_a.zoom <= 1.02 {
+                        if view_a.zoom <= 1.0005 {
                             view_a.zoom = 1.0;
                             view_a.pan = Vec2::ZERO;
                         }
 
                         let draw_full_b = view_draw_rect(pane, base_b, &view_a);
                         let draw_full_a = view_draw_rect(pane, base_a, &view_a);
-                        let _ = draw_full_b;
                         paint_shot(ui, b, draw_full_b, full_uv(), pane, loading_amount, clip_hi_on, clip_sh_on);
 
                         let u_max =
