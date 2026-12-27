@@ -1,140 +1,54 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod analysis;
 mod branding;
 mod loading;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions, Vec2};
-use image::RgbaImage;
+use eframe::egui::{
+    self, Color32, ColorImage, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, TextureHandle,
+    TextureOptions, Vec2, pos2,
+};
+use image::{DynamicImage, ImageDecoder, RgbaImage};
+
+use analysis::{
+    ACCENT, Feedback, INK, MUTED, draw_analysis_card, draw_delta_panel, paint_histogram,
+};
 
 const MAX_PREVIEW_SIDE: u32 = 2048;
+const GRAY_MAX_SIDE: u32 = 1280;
+const BLUR_PYRAMID_MAX_SIDE: u32 = 420;
+const DIFF_MAX_SIDE: u32 = 1024;
+const MAX_PARALLEL_DECODES: usize = 3;
+
+const SLOT_A_COLOR: Color32 = Color32::from_rgb(0x7b, 0xa7, 0xf0);
+const SLOT_B_COLOR: Color32 = Color32::from_rgb(0xa2, 0x84, 0xdb);
 
 struct Shot {
     name: String,
     texture: TextureHandle,
     gray: TextureHandle,
     blurs: Vec<TextureHandle>,
+    clip_sh: TextureHandle,
+    clip_hi: TextureHandle,
+    rgba: RgbaImage,
     original_size: (u32, u32),
     feedback: Feedback,
 }
 
-struct Feedback {
-    luma_mean: f32,
-    contrast_std: f32,
-    warmth: f32,
-}
-
-fn fit_within(width: u32, height: u32, max_w: u32, max_h: u32) -> (u32, u32) {
-    if width == 0 || height == 0 {
-        return (1, 1);
-    }
-    let scale = (max_w as f64 / width as f64)
-        .min(max_h as f64 / height as f64)
-        .min(1.0);
-    (
-        ((width as f64 * scale).round() as u32).max(1),
-        ((height as f64 * scale).round() as u32).max(1),
-    )
-}
-
-impl Feedback {
-    fn from_rgba(rgba: &RgbaImage) -> Self {
-        let (tw, th) = fit_within(rgba.width(), rgba.height(), 256, 256);
-        let small = image::imageops::thumbnail(rgba, tw, th);
-        let mut sum_luma = 0.0f32;
-        let mut sum_r = 0.0f32;
-        let mut sum_b = 0.0f32;
-        let count = (small.width() * small.height()).max(1) as f32;
-        let mut values = Vec::with_capacity((small.width() * small.height()) as usize);
-
-        for px in small.pixels() {
-            let r = px[0] as f32 / 255.0;
-            let g = px[1] as f32 / 255.0;
-            let b = px[2] as f32 / 255.0;
-            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            sum_luma += luma;
-            sum_r += r;
-            sum_b += b;
-            values.push(luma);
-        }
-
-        let mean = sum_luma / count;
-        let variance = values.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / count;
-        let warmth = (sum_r / count) / (sum_b / count).max(0.01);
-
-        Self {
-            luma_mean: mean,
-            contrast_std: variance.sqrt(),
-            warmth,
-        }
-    }
-
-    fn exposure_advice(&self) -> String {
-        let mid_gray = 0.18;
-        let ev = ((self.luma_mean / mid_gray).max(0.01)).log2();
-        if ev < -0.6 {
-            format!(
-                "Кадр тёмный (средняя яркость {:.2}). Попробуй +{:.1} EV.",
-                self.luma_mean,
-                -ev * 0.5
-            )
-        } else if ev > 0.6 {
-            format!(
-                "Кадр светлый (средняя яркость {:.2}). Попробуй {:.1} EV и проверь пересветы.",
-                self.luma_mean,
-                -ev * 0.4
-            )
-        } else {
-            format!(
-                "Экспозиция близка к норме (средняя яркость {:.2}).",
-                self.luma_mean
-            )
-        }
-    }
-
-    fn warmth_advice(&self) -> String {
-        if self.warmth > 1.2 {
-            format!(
-                "Баланс тёплый (R/B = {:.2}). Если лишняя желтизна — сдвинь температуру чуть холоднее.",
-                self.warmth
-            )
-        } else if self.warmth < 0.9 {
-            format!(
-                "Баланс холодный (R/B = {:.2}). Для уюта можно добавить тепла.",
-                self.warmth
-            )
-        } else {
-            format!("Баланс белого нейтральный (R/B = {:.2}).", self.warmth)
-        }
-    }
-
-    fn contrast_advice(&self) -> String {
-        if self.contrast_std < 0.12 {
-            "Контраст слабый: тени и света слишком близко друг к другу. Подними контраст или тон-кривую.".to_string()
-        } else if self.contrast_std > 0.26 {
-            "Контраст высокий: следи, чтобы тени не проваливались, а света не выгорали.".to_string()
-        } else {
-            "Контраст в умеренном диапазоне.".to_string()
-        }
-    }
-}
-
 struct DecodedShot {
-    is_second: bool,
     name: String,
     original_size: (u32, u32),
     preview: RgbaImage,
     gray: RgbaImage,
     blurs: Vec<RgbaImage>,
+    clip_masks: analysis::ClipMasks,
     feedback: Feedback,
-}
-
-fn luma_to_rgba(luma: &image::GrayImage) -> RgbaImage {
-    image::DynamicImage::ImageLuma8(luma.clone()).into_rgba8()
 }
 
 fn smoothstep(t: f32) -> f32 {
@@ -145,6 +59,114 @@ fn smoothstep(t: f32) -> f32 {
 fn smootherstep(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+fn luma_to_rgba(luma: &image::GrayImage) -> RgbaImage {
+    image::DynamicImage::ImageLuma8(luma.clone()).into_rgba8()
+}
+
+struct DecodeGate {
+    count: Mutex<usize>,
+    cv: Condvar,
+}
+
+struct GatePermit {
+    gate: Arc<DecodeGate>,
+}
+
+impl Drop for GatePermit {
+    fn drop(&mut self) {
+        let mut count = self.gate.count.lock().unwrap();
+        *count = count.saturating_sub(1);
+        self.gate.cv.notify_one();
+    }
+}
+
+fn acquire_gate(gate: &Arc<DecodeGate>) -> GatePermit {
+    let mut count = gate.count.lock().unwrap();
+    while *count >= MAX_PARALLEL_DECODES {
+        count = gate.cv.wait(count).unwrap();
+    }
+    *count += 1;
+    GatePermit { gate: gate.clone() }
+}
+
+fn load_oriented_rgba(path: &Path) -> Result<RgbaImage, String> {
+    let reader = image::ImageReader::open(path)
+        .map_err(|e| e.to_string())?
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+    let orientation = decoder.orientation().ok();
+    let mut dyn_img = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    if let Some(orientation) = orientation {
+        dyn_img.apply_orientation(orientation);
+    }
+    Ok(dyn_img.to_rgba8())
+}
+
+fn decode_shot(path: &Path, gate: &Arc<DecodeGate>) -> Result<DecodedShot, String> {
+    let _permit = acquire_gate(gate);
+    let rgba = load_oriented_rgba(path)?;
+    let original_size = rgba.dimensions();
+    let feedback = Feedback::from_rgba(&rgba);
+
+    let preview = if original_size.0 > MAX_PREVIEW_SIDE || original_size.1 > MAX_PREVIEW_SIDE {
+        let (pw, ph) = analysis::fit_within(
+            original_size.0,
+            original_size.1,
+            MAX_PREVIEW_SIDE,
+            MAX_PREVIEW_SIDE,
+        );
+        image::imageops::resize(&rgba, pw, ph, image::imageops::FilterType::Triangle)
+    } else {
+        rgba
+    };
+    drop(_permit);
+
+    let (gw, gh) = analysis::fit_within(
+        preview.width(),
+        preview.height(),
+        GRAY_MAX_SIDE,
+        GRAY_MAX_SIDE,
+    );
+    let luma_preview = image::imageops::grayscale(&preview);
+    let gray = luma_to_rgba(&image::imageops::resize(
+        &luma_preview,
+        gw,
+        gh,
+        image::imageops::FilterType::Triangle,
+    ));
+
+    let (bw, bh) = analysis::fit_within(
+        preview.width(),
+        preview.height(),
+        BLUR_PYRAMID_MAX_SIDE,
+        BLUR_PYRAMID_MAX_SIDE,
+    );
+    let blur_base =
+        image::imageops::resize(&luma_preview, bw, bh, image::imageops::FilterType::Triangle);
+    let sigma_scale = bw.max(bh) as f32 / GRAY_MAX_SIDE as f32;
+    let clip_masks = analysis::build_clip_masks(&preview);
+    let blurs = [4.0, 9.0, 18.0]
+        .iter()
+        .map(|sigma| luma_to_rgba(&image::imageops::blur(&blur_base, *sigma * sigma_scale)))
+        .collect();
+
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "кадр".to_string());
+
+    Ok(DecodedShot {
+        name,
+        original_size,
+        preview,
+        gray,
+        blurs,
+        clip_masks,
+        feedback,
+    })
 }
 
 enum WorkerMsg {
@@ -159,48 +181,84 @@ enum WorkerMsg {
     Failed(String),
 }
 
-fn decode_shot(path: &Path) -> Result<DecodedShot, String> {
-    let rgba = image::open(path).map_err(|e| e.to_string())?.to_rgba8();
-    let original_size = rgba.dimensions();
-    let feedback = Feedback::from_rgba(&rgba);
-    let preview = if original_size.0 > MAX_PREVIEW_SIDE || original_size.1 > MAX_PREVIEW_SIDE {
-        let (pw, ph) = fit_within(
-            original_size.0,
-            original_size.1,
-            MAX_PREVIEW_SIDE,
-            MAX_PREVIEW_SIDE,
-        );
-        image::imageops::thumbnail(&rgba, pw, ph)
-    } else {
-        rgba
-    };
-    let luma_full = image::imageops::grayscale(&preview);
-    let gray = luma_to_rgba(&luma_full);
-    let (bw, bh) = fit_within(preview.width(), preview.height(), 1280, 1280);
-    let luma_base = image::imageops::resize(&luma_full, bw, bh, image::imageops::FilterType::Triangle);
-    let blurs = [4.0, 9.0, 18.0]
-        .iter()
-        .map(|sigma| luma_to_rgba(&image::imageops::blur(&luma_base, *sigma)))
-        .collect();
-    let name = path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "кадр".to_string());
-    Ok(DecodedShot {
-        is_second: false,
-        name,
-        original_size,
-        preview,
-        gray,
-        blurs,
-        feedback,
-    })
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompareView {
+    SideBySide,
+    Wipe,
+    Difference,
+}
+
+#[derive(Clone, Copy)]
+struct ViewTransform {
+    zoom: f32,
+    pan: Vec2,
+}
+
+impl Default for ViewTransform {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            pan: Vec2::ZERO,
+        }
+    }
+}
+
+impl ViewTransform {
+    fn reset(&mut self) {
+        self.zoom = 1.0;
+        self.pan = Vec2::ZERO;
+    }
+
+    fn handle_input(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        pane_rect: Rect,
+        base_size: Vec2,
+    ) {
+        if response.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll.abs() > 0.01 {
+                let old_zoom = self.zoom;
+                let new_zoom = (self.zoom * (scroll * 0.0016).exp()).clamp(1.0, 10.0);
+                if let Some(ptr) = response.hover_pos() {
+                    let ratio = new_zoom / old_zoom;
+                    self.pan = self.pan * ratio + (ptr - pane_rect.center()) * (1.0 - ratio);
+                }
+                self.zoom = new_zoom;
+            }
+        }
+        if response.double_clicked() {
+            self.reset();
+        }
+        if response.dragged() {
+            self.pan += response.drag_delta();
+        }
+        if self.zoom <= 1.02 {
+            self.reset();
+        } else {
+            let draw_size = base_size * self.zoom;
+            let max_pan = (draw_size - pane_rect.size()) / 2.0 + Vec2::splat(48.0);
+            self.pan.x = self.pan.x.clamp(-max_pan.x.max(0.0), max_pan.x.max(0.0));
+            self.pan.y = self.pan.y.clamp(-max_pan.y.max(0.0), max_pan.y.max(0.0));
+        }
+    }
 }
 
 struct SecondLookApp {
     shot_a: Option<Shot>,
     shot_b: Option<Shot>,
     compare_mode: bool,
+    compare_view: CompareView,
+    diff_gain: f32,
+    diff_cache: Option<(egui::TextureId, egui::TextureId, u32, TextureHandle)>,
+    wipe_pos: f32,
+    view_a: ViewTransform,
+    view_b: ViewTransform,
+    sync_zoom: bool,
+    clip_hi_overlay: bool,
+    clip_sh_overlay: bool,
+    bottom_panel_collapsed: bool,
     splash_started: Instant,
     splash_done: bool,
     loading_fx: loading::LoadingAnimation,
@@ -209,29 +267,238 @@ struct SecondLookApp {
     loading: usize,
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
+    gate: Arc<DecodeGate>,
+}
+
+fn fit_rect(pane: Rect, tex_size: Vec2, zoom: f32) -> (Rect, Vec2) {
+    let inner = pane.shrink(6.0);
+    let scale = (inner.width() / tex_size.x)
+        .min(inner.height() / tex_size.y)
+        .max(0.01);
+    let base_size = tex_size * scale;
+    let draw_rect = Rect::from_center_size(pane.center(), base_size * zoom);
+    (draw_rect, base_size)
+}
+
+fn view_draw_rect(pane: Rect, base_size: Vec2, view: &ViewTransform) -> Rect {
+    Rect::from_center_size(pane.center() + view.pan, base_size * view.zoom)
+}
+
+fn tex_size(tex: &TextureHandle) -> Vec2 {
+    Vec2::new(tex.resolution()[0] as f32, tex.resolution()[1] as f32)
+}
+
+fn paint_shot(
+    ui: &egui::Ui,
+    shot: &Shot,
+    draw_rect: Rect,
+    uv: Rect,
+    clip_rect: Rect,
+    loading_amount: f32,
+    clip_hi_on: bool,
+    clip_sh_on: bool,
+) {
+    let painter = ui.painter().with_clip_rect(clip_rect);
+    painter.image(shot.texture.id(), draw_rect, uv, Color32::WHITE);
+    if loading_amount <= 0.001 {
+        if clip_sh_on {
+            painter.image(shot.clip_sh.id(), draw_rect, uv, Color32::WHITE);
+        }
+        if clip_hi_on {
+            painter.image(shot.clip_hi.id(), draw_rect, uv, Color32::WHITE);
+        }
+        return;
+    }
+
+    let sat_t = smoothstep(loading_amount / 0.78);
+    let blur_t = 0.5 - 0.5 * (std::f32::consts::PI * loading_amount.clamp(0.0, 1.0)).cos();
+
+    let mut gray_w = 0.0f32;
+    let mut blur_weights = vec![0.0f32; shot.blurs.len()];
+    if blur_t <= 0.0 || shot.blurs.is_empty() {
+        gray_w = sat_t;
+    } else {
+        let segments = shot.blurs.len() as f32;
+        let pos = blur_t * segments;
+        if pos >= segments {
+            blur_weights[shot.blurs.len() - 1] = blur_t;
+        } else {
+            let seg = pos.floor() as usize;
+            let frac = smootherstep(pos - seg as f32);
+            if seg == 0 {
+                gray_w = sat_t * blur_t * (1.0 - frac);
+                blur_weights[0] = blur_t * frac;
+            } else {
+                blur_weights[seg - 1] = blur_t * (1.0 - frac);
+                blur_weights[seg] = blur_t * frac;
+            }
+        }
+    }
+
+    let mut overlays: Vec<(egui::TextureId, f32)> = Vec::new();
+    if gray_w > 0.0005 {
+        overlays.push((shot.gray.id(), gray_w));
+    }
+    for (level, &w) in blur_weights.iter().enumerate() {
+        if w > 0.0005 {
+            overlays.push((shot.blurs[level].id(), w));
+        }
+    }
+
+    let mut alphas = vec![0.0f32; overlays.len()];
+    let mut tail = 0.0f32;
+    for i in (0..overlays.len()).rev() {
+        let w = overlays[i].1;
+        let a = (w / (1.0 - tail)).clamp(0.0, 1.0);
+        alphas[i] = a;
+        tail += w;
+    }
+
+    for ((tex, _), a) in overlays.into_iter().zip(alphas) {
+        painter.image(
+            tex,
+            draw_rect,
+            uv,
+            Color32::from_white_alpha((a * 255.0).round() as u8),
+        );
+    }
+    if clip_sh_on {
+        painter.image(shot.clip_sh.id(), draw_rect, uv, Color32::WHITE);
+    }
+    if clip_hi_on {
+        painter.image(shot.clip_hi.id(), draw_rect, uv, Color32::WHITE);
+    }
+}
+
+fn full_uv() -> Rect {
+    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))
+}
+
+fn paint_chip_at(
+    painter: &egui::Painter,
+    top_left: Pos2,
+    text: &str,
+    accent: Option<Color32>,
+    alpha: f32,
+) -> Rect {
+    let font = FontId::proportional(12.0);
+    let galley = painter.layout_no_wrap(text.to_string(), font, INK);
+    let pad = Vec2::new(9.0, 5.0);
+    let size =
+        galley.size() + pad * 2.0 + Vec2::new(if accent.is_some() { 12.0 } else { 0.0 }, 0.0);
+    let rect = Rect::from_min_size(top_left, size);
+    painter.rect_filled(
+        rect,
+        6.0,
+        Color32::from_rgba_unmultiplied(13, 14, 17, (210.0 * alpha) as u8),
+    );
+    let mut text_x = rect.left() + pad.x;
+    if let Some(accent) = accent {
+        let bar = Rect::from_center_size(
+            pos2(rect.left() + 10.0, rect.center().y),
+            Vec2::new(4.0, 13.0),
+        );
+        painter.rect_filled(bar, 2.0, accent.gamma_multiply(alpha));
+        text_x += 12.0;
+    }
+    painter.add(egui::Shape::galley(
+        pos2(text_x, rect.center().y - galley.size().y / 2.0),
+        galley,
+        INK.gamma_multiply(alpha),
+    ));
+    rect
+}
+
+fn paint_chip_right(
+    painter: &egui::Painter,
+    top_right: Pos2,
+    text: &str,
+    accent: Option<Color32>,
+) -> Rect {
+    let galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(12.0), INK);
+    let width = galley.size().x + 18.0 + if accent.is_some() { 12.0 } else { 0.0 };
+    paint_chip_at(
+        painter,
+        pos2(top_right.x - width, top_right.y),
+        text,
+        accent,
+        1.0,
+    )
+}
+
+fn paint_chip_bottom(
+    painter: &egui::Painter,
+    center_x: f32,
+    bottom_y: f32,
+    text: &str,
+    alpha: f32,
+) {
+    let galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(11.5), MUTED);
+    let width = galley.size().x + 22.0;
+    let left = center_x - width / 2.0;
+    let top = bottom_y - (galley.size().y + 10.0);
+    paint_chip_at(painter, pos2(left, top), text, None, alpha);
+}
+
+fn compute_diff_texture(ctx: &egui::Context, a: &Shot, b: &Shot, gain: f32) -> TextureHandle {
+    let max_w = a.rgba.width().max(b.rgba.width());
+    let max_h = a.rgba.height().max(b.rgba.height());
+    let (w, h) = analysis::fit_within(max_w, max_h, DIFF_MAX_SIDE, DIFF_MAX_SIDE);
+    let ra = image::imageops::resize(&a.rgba, w, h, image::imageops::FilterType::Triangle);
+    let rb = image::imageops::resize(&b.rgba, w, h, image::imageops::FilterType::Triangle);
+    let mut out = RgbaImage::new(w, h);
+    for ((pa, pb), po) in ra.pixels().zip(rb.pixels()).zip(out.pixels_mut()) {
+        for c in 0..3 {
+            po[c] = ((pb[c] as f32 - pa[c] as f32).abs() * gain).clamp(0.0, 255.0) as u8;
+        }
+        po[3] = 255;
+    }
+    ctx.load_texture(
+        "secondlook_difference",
+        ColorImage::from_rgba_unmultiplied([w as usize, h as usize], out.as_raw()),
+        TextureOptions::LINEAR,
+    )
 }
 
 impl SecondLookApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, initial_paths: Vec<PathBuf>) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         cc.egui_ctx.all_styles_mut(|style| {
             style.interaction.selectable_labels = false;
             style.interaction.multi_widget_text_select = false;
         });
         let (tx, rx) = mpsc::channel();
-        Self {
+        let mut app = Self {
             shot_a: None,
             shot_b: None,
             compare_mode: false,
+            compare_view: CompareView::SideBySide,
+            diff_gain: 4.0,
+            diff_cache: None,
+            wipe_pos: 0.5,
+            view_a: ViewTransform::default(),
+            view_b: ViewTransform::default(),
+            sync_zoom: true,
+            clip_hi_overlay: false,
+            clip_sh_overlay: false,
+            bottom_panel_collapsed: false,
             splash_started: Instant::now(),
             splash_done: false,
             loading_fx: loading::LoadingAnimation::new(),
-            status: "Открой кадр, чтобы получить первый разбор".to_string(),
+            status: "Открой кадр или перетащи 2 файла для сравнения".to_string(),
             picking: false,
             loading: 0,
             tx,
             rx,
+            gate: Arc::new(DecodeGate {
+                count: Mutex::new(0),
+                cv: Condvar::new(),
+            }),
+        };
+        if !initial_paths.is_empty() {
+            app.enqueue_paths(initial_paths, false);
         }
+        app
     }
 
     fn start_open(&mut self, prefer_second: bool) {
@@ -258,9 +525,9 @@ impl SecondLookApp {
     fn spawn_decode(&mut self, path: PathBuf, slot_second: bool) {
         self.loading += 1;
         let tx = self.tx.clone();
-        thread::spawn(move || match decode_shot(&path) {
-            Ok(mut decoded) => {
-                decoded.is_second = slot_second;
+        let gate = self.gate.clone();
+        thread::spawn(move || match decode_shot(&path, &gate) {
+            Ok(decoded) => {
                 let _ = tx.send(WorkerMsg::Loaded {
                     decoded: Box::new(decoded),
                     slot_second,
@@ -275,6 +542,68 @@ impl SecondLookApp {
         });
     }
 
+    fn is_supported_file(path: &Path) -> bool {
+        path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| {
+                    matches!(
+                        e.to_ascii_lowercase().as_str(),
+                        "png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff" | "bmp"
+                    )
+                })
+                .unwrap_or(false)
+    }
+
+    fn expand_paths(raw_paths: Vec<PathBuf>) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for path in raw_paths {
+            if path.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(&path) {
+                    let mut files: Vec<PathBuf> = entries
+                        .filter_map(|e| e.ok().map(|entry| entry.path()))
+                        .filter(|p| Self::is_supported_file(p))
+                        .collect();
+                    files.sort();
+                    out.extend(files.into_iter().take(2));
+                }
+            } else if Self::is_supported_file(&path) {
+                out.push(path);
+            }
+            if out.len() >= 2 {
+                break;
+            }
+        }
+        out
+    }
+
+    fn enqueue_paths(&mut self, raw_paths: Vec<PathBuf>, prefer_second: bool) {
+        let paths = Self::expand_paths(raw_paths);
+        if paths.is_empty() {
+            self.status = "Перетащи JPG, PNG, WEBP, TIFF или BMP".to_string();
+            return;
+        }
+        let count = paths.len();
+        for (idx, path) in paths.into_iter().enumerate() {
+            let slot_second = if count >= 2 { idx == 1 } else { prefer_second };
+            self.spawn_decode(path, slot_second);
+        }
+        self.status = if count >= 2 {
+            "Гружу два кадра параллельно в A и B…".to_string()
+        } else if prefer_second {
+            "Гружу кадр в слот B…".to_string()
+        } else {
+            "Гружу кадр…".to_string()
+        };
+    }
+
+    fn clear_b(&mut self) {
+        self.shot_b = None;
+        self.compare_mode = false;
+        self.diff_cache = None;
+    }
+
     fn poll_workers(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
@@ -283,18 +612,7 @@ impl SecondLookApp {
                     prefer_second,
                 } => {
                     self.picking = false;
-                    if paths.is_empty() {
-                        if self.loading == 0 {
-                            self.status = "Выбор файла отменён".to_string();
-                        }
-                        continue;
-                    }
-                    let count = paths.len();
-                    for (idx, path) in paths.into_iter().enumerate() {
-                        let slot_second = if count >= 2 { idx == 1 } else { prefer_second };
-                        self.spawn_decode(path, slot_second);
-                    }
-                    self.status = format!("Загружаю в фоне файлов: {count}");
+                    self.enqueue_paths(paths, prefer_second);
                 }
                 WorkerMsg::Loaded {
                     decoded,
@@ -329,11 +647,30 @@ impl SecondLookApp {
                             )
                         })
                         .collect();
+                    let clip_sh = ctx.load_texture(
+                        format!("{} / clip shadows", decoded.name),
+                        ColorImage::from_rgba_unmultiplied(
+                            [decoded.clip_masks.shadow.width() as usize, decoded.clip_masks.shadow.height() as usize],
+                            decoded.clip_masks.shadow.as_raw(),
+                        ),
+                        TextureOptions::LINEAR,
+                    );
+                    let clip_hi = ctx.load_texture(
+                        format!("{} / clip highlights", decoded.name),
+                        ColorImage::from_rgba_unmultiplied(
+                            [decoded.clip_masks.highlight.width() as usize, decoded.clip_masks.highlight.height() as usize],
+                            decoded.clip_masks.highlight.as_raw(),
+                        ),
+                        TextureOptions::LINEAR,
+                    );
                     let shot = Shot {
                         name: decoded.name,
                         texture,
                         gray,
                         blurs,
+                        clip_sh,
+                        clip_hi,
+                        rgba: decoded.preview,
                         original_size: decoded.original_size,
                         feedback: decoded.feedback,
                     };
@@ -347,6 +684,7 @@ impl SecondLookApp {
                     } else {
                         self.shot_a = Some(shot);
                     }
+                    self.diff_cache = None;
                 }
                 WorkerMsg::Failed(text) => {
                     self.loading = self.loading.saturating_sub(1);
@@ -358,84 +696,6 @@ impl SecondLookApp {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
-}
-
-fn draw_image_fit(ui: &mut egui::Ui, shot: &Shot, loading_amount: f32) {
-    let available = ui.available_size() - Vec2::new(0.0, 24.0);
-    let tex_size = Vec2::new(
-        shot.texture.resolution()[0] as f32,
-        shot.texture.resolution()[1] as f32,
-    );
-    let scale = (available.x / tex_size.x)
-        .min(available.y / tex_size.y)
-        .min(1.0);
-    let draw_size = tex_size * scale.max(0.05);
-    ui.vertical_centered(|ui| {
-        ui.label(format!(
-            "{} ({}×{})",
-            shot.name, shot.original_size.0, shot.original_size.1
-        ));
-        let (rect, _) = ui.allocate_exact_size(draw_size, egui::Sense::hover());
-        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-        let painter = ui.painter();
-        painter.image(shot.texture.id(), rect, uv, egui::Color32::WHITE);
-        if loading_amount <= 0.001 {
-            return;
-        }
-
-        let sat_t = smoothstep(loading_amount / 0.78);
-        let blur_t = 0.5 - 0.5 * (std::f32::consts::PI * loading_amount.clamp(0.0, 1.0)).cos();
-
-        let mut gray_w = 0.0f32;
-        let mut blur_weights = vec![0.0f32; shot.blurs.len()];
-        if blur_t <= 0.0 || shot.blurs.is_empty() {
-            gray_w = sat_t;
-        } else {
-            let segments = shot.blurs.len() as f32;
-            let pos = blur_t * segments;
-            if pos >= segments {
-                blur_weights[shot.blurs.len() - 1] = blur_t;
-            } else {
-                let seg = pos.floor() as usize;
-                let frac = smootherstep(pos - seg as f32);
-                if seg == 0 {
-                    gray_w = sat_t * blur_t * (1.0 - frac);
-                    blur_weights[0] = blur_t * frac;
-                } else {
-                    blur_weights[seg - 1] = blur_t * (1.0 - frac);
-                    blur_weights[seg] = blur_t * frac;
-                }
-            }
-        }
-
-        let mut overlays: Vec<(egui::TextureId, f32)> = Vec::new();
-        if gray_w > 0.0005 {
-            overlays.push((shot.gray.id(), gray_w));
-        }
-        for (level, &w) in blur_weights.iter().enumerate() {
-            if w > 0.0005 {
-                overlays.push((shot.blurs[level].id(), w));
-            }
-        }
-
-        let mut alphas = vec![0.0f32; overlays.len()];
-        let mut tail = 0.0f32;
-        for i in (0..overlays.len()).rev() {
-            let w = overlays[i].1;
-            let a = (w / (1.0 - tail)).clamp(0.0, 1.0);
-            alphas[i] = a;
-            tail += w;
-        }
-
-        for ((tex, _), a) in overlays.into_iter().zip(alphas) {
-            painter.image(
-                tex,
-                rect,
-                uv,
-                egui::Color32::from_white_alpha((a * 255.0).round() as u8),
-            );
-        }
-    });
 }
 
 impl eframe::App for SecondLookApp {
@@ -473,47 +733,118 @@ impl eframe::App for SecondLookApp {
         let loading_amount = self.loading_fx.amount();
 
         if self.shot_a.is_some() && self.shot_b.is_some() {
-            let pressed = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F));
-            if pressed {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F)) {
                 std::mem::swap(&mut self.shot_a, &mut self.shot_b);
+                self.diff_cache = None;
             }
+        }
+        if ctx.input_mut(|i| {
+            i.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::CTRL,
+                egui::Key::O,
+            ))
+        }) {
+            self.start_open(false);
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::J)) {
+            let next = !(self.clip_hi_overlay || self.clip_sh_overlay);
+            self.clip_hi_overlay = next;
+            self.clip_sh_overlay = next;
+        }
+        let space_held = ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+            i.key_down(egui::Key::Space)
+        });
+
+        let (hovered_files, dropped_paths, shift_held) = ctx.input(|i| {
+            (
+                i.raw.hovered_files.len(),
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path().to_path_buf())
+                    .collect::<Vec<PathBuf>>(),
+                i.modifiers.shift,
+            )
+        });
+        let (hold_hi, hold_sh) = ctx.input(|i| {
+            (i.key_down(egui::Key::K), i.key_down(egui::Key::L))
+        });
+        if !dropped_paths.is_empty() {
+            self.enqueue_paths(dropped_paths, shift_held);
         }
 
         egui::Panel::top("top").show(root_ui, |ui| {
             ui.horizontal(|ui| {
-                let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::hover());
-                let logo_rect = logo_rect.shrink(2.0).translate(Vec2::new(0.0, 2.0));
-                branding::paint_mark(ui.painter(), logo_rect, 1.0, 1.0);
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::hover());
+                branding::paint_mark(ui.painter(), logo_rect.shrink(2.0).translate(Vec2::new(0.0, 2.0)), 1.0, 1.0);
                 ui.heading("secondlook");
                 ui.separator();
+
                 if ui
-                    .add_enabled(!self.picking, egui::Button::new("Открыть кадр (или 2 сразу)"))
+                    .add_enabled(!self.picking, egui::Button::new("Открыть (Ctrl+O)"))
+                    .on_hover_text("Открыть кадр или выбрать сразу 2: первый в A, второй в B. Можно перетаскивать файлы в окно.")
                     .clicked()
                 {
                     self.start_open(false);
                 }
                 if ui
-                    .add_enabled(!self.picking, egui::Button::new("Добавить кадр для сравнения"))
-                    .on_hover_text("Можно нажать, даже пока первый кадр ещё грузится")
+                    .add_enabled(!self.picking, egui::Button::new("Добавить для сравнения"))
+                    .on_hover_text("Одиночный файл попадёт в B. Можно нажать, пока первый кадр ещё грузится")
                     .clicked()
                 {
                     self.start_open(true);
                 }
+
                 if self.shot_b.is_some() {
-                    ui.checkbox(&mut self.compare_mode, "Сравнение кадров");
+                    ui.separator();
+                    ui.checkbox(&mut self.compare_mode, "Сравнение");
+                    if self.compare_mode {
+                        ui.selectable_value(
+                            &mut self.compare_view,
+                            CompareView::SideBySide,
+                            "Рядом",
+                        )
+                        .on_hover_text("Два кадра рядом друг с другом");
+                        ui.selectable_value(&mut self.compare_view, CompareView::Wipe, "Шторка")
+                            .on_hover_text("Наложить кадры друг на друга и раздвигать перетаскиваемой шторкой");
+                        ui.selectable_value(
+                            &mut self.compare_view,
+                            CompareView::Difference,
+                            "Разница",
+                        )
+                        .on_hover_text("Показать, где именно пиксели одного кадра отличаются от другого (подробности справа)");
+                    }
                     if ui
-                        .button("<-> Поменять A / B (F)")
-                        .on_hover_text("В боковом режиме меняет кадры местами, в одиночном — переключает текущий кадр для A/B-сравнения на месте")
+                        .button("<-> A/B (F)")
+                        .on_hover_text("Поменять кадры A и B местами (клавиша F)")
                         .clicked()
                     {
                         std::mem::swap(&mut self.shot_a, &mut self.shot_b);
+                        self.diff_cache = None;
+                    }
+                    if ui
+                        .button("×")
+                        .on_hover_text("Убрать кадр B и закрыть сравнение")
+                        .clicked()
+                    {
+                        self.clear_b();
+                    }
+                    if self.compare_mode && self.compare_view == CompareView::SideBySide {
+                        ui.checkbox(&mut self.sync_zoom, "Синхронный зум")
+                            .on_hover_text("Масштаб и сдвиг одинаковые сразу для обоих кадров");
                     }
                 }
+
                 ui.separator();
                 if self.loading > 0 {
                     ui.spinner();
                 }
-                ui.label(&self.status);
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&self.status).size(11.5).color(MUTED))
+                        .truncate(),
+                );
             });
         });
 
@@ -521,92 +852,675 @@ impl eframe::App for SecondLookApp {
             .resizable(true)
             .default_size(330.0)
             .show(root_ui, |ui| {
-                ui.heading("Второй взгляд");
+                ui.heading("Разбор");
                 ui.separator();
-                match (&self.shot_a, &self.shot_b, self.compare_mode) {
-                    (Some(a), Some(b), true) => {
-                        ui.label("Метрики: кадр A / кадр B (разница B − A)");
+                ui.label(
+                    egui::RichText::new("Подсветка потерянных деталей на кадре")
+                        .size(11.5)
+                        .color(MUTED),
+                );
+                ui.checkbox(&mut self.clip_hi_overlay, "Пересветы")
+                    .on_hover_text(
+                        "Выжженные пересветы (все каналы ≥250 из 255) подсвечиваются красным поверх фото.\nЗажатие K показывает их, пока клавиша нажата (или скрывает, если галочка уже стоит).",
+                    );
+                ui.checkbox(&mut self.clip_sh_overlay, "Провалы теней")
+                    .on_hover_text(
+                        "Проваленные тени (все каналы ≤5 из 255) подсвечиваются синим поверх фото.\nЗажатие L показывает их, пока клавиша нажата (или скрывает, если галочка уже стоит).",
+                    );
+                ui.label(
+                    egui::RichText::new("Зажатие: K — пересветы, L — тени · J — переключить обе")
+                        .size(10.5)
+                        .color(MUTED),
+                );
+                ui.separator();
+
+                let compare_both = self.compare_mode && self.shot_a.is_some() && self.shot_b.is_some();
+                if compare_both {
+                    let a = self.shot_a.as_ref().unwrap();
+                    let b = self.shot_b.as_ref().unwrap();
+                    ui.label(
+                        egui::RichText::new("Подробный разбор каждого кадра и сравнение изменений — в панели снизу")
+                            .size(11.5)
+                            .color(MUTED),
+                    );
+                    ui.add_space(6.0);
+
+                    egui::Grid::new("compare_metrics_grid")
+                        .num_columns(4)
+                        .spacing(Vec2::new(10.0, 5.0))
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for header in ["Метрика", "A", "B", "B−A"] {
+                                ui.label(
+                                    egui::RichText::new(header).size(11.5).color(ACCENT).strong(),
+                                );
+                            }
+                            ui.end_row();
+
+                            let rows: [(String, String, String, String); 6] = [
+                                (
+                                    "Экспозиция (EV)".to_string(),
+                                    format!("{:+.2}", a.feedback.ev_offset()),
+                                    format!("{:+.2}", b.feedback.ev_offset()),
+                                    format!("{:+.2}", b.feedback.ev_offset() - a.feedback.ev_offset()),
+                                ),
+                                (
+                                    "Баланс белого".to_string(),
+                                    format!("{:.2}", a.feedback.warmth),
+                                    format!("{:.2}", b.feedback.warmth),
+                                    format!("{:+.2}", b.feedback.warmth - a.feedback.warmth),
+                                ),
+                                (
+                                    "Контраст".to_string(),
+                                    format!("{:.3}", a.feedback.contrast_std),
+                                    format!("{:.3}", b.feedback.contrast_std),
+                                    format!(
+                                        "{:+.3}",
+                                        b.feedback.contrast_std - a.feedback.contrast_std
+                                    ),
+                                ),
+                                (
+                                    "Насыщенность".to_string(),
+                                    format!("{:.0}%", a.feedback.saturation_mean * 100.0),
+                                    format!("{:.0}%", b.feedback.saturation_mean * 100.0),
+                                    format!(
+                                        "{:+.0}%",
+                                        (b.feedback.saturation_mean - a.feedback.saturation_mean)
+                                            * 100.0
+                                    ),
+                                ),
+                                (
+                                    "Провалы теней".to_string(),
+                                    format!("{:.2}%", a.feedback.crushed_shadows * 100.0),
+                                    format!("{:.2}%", b.feedback.crushed_shadows * 100.0),
+                                    format!(
+                                        "{:+.2}%",
+                                        (b.feedback.crushed_shadows - a.feedback.crushed_shadows)
+                                            * 100.0
+                                    ),
+                                ),
+                                (
+                                    "Пересветы".to_string(),
+                                    format!("{:.2}%", a.feedback.clipped_highlights * 100.0),
+                                    format!("{:.2}%", b.feedback.clipped_highlights * 100.0),
+                                    format!(
+                                        "{:+.2}%",
+                                        (b.feedback.clipped_highlights - a.feedback.clipped_highlights)
+                                            * 100.0
+                                    ),
+                                ),
+                            ];
+                            for (label, va, vb, delta) in rows {
+                                ui.label(egui::RichText::new(label).size(11.5).color(MUTED));
+                                ui.label(egui::RichText::new(va).size(11.5).color(INK));
+                                ui.label(egui::RichText::new(vb).size(11.5).color(INK));
+                                ui.label(egui::RichText::new(delta).size(11.5).color(INK));
+                                ui.end_row();
+                            }
+                        });
                         ui.add_space(4.0);
-                        ui.label(format!(
-                            "Яркость: {:.3} / {:.3} ({:+.3})",
-                            a.feedback.luma_mean,
-                            b.feedback.luma_mean,
-                            b.feedback.luma_mean - a.feedback.luma_mean
-                        ));
-                        ui.label(format!(
-                            "Теплота R/B: {:.3} / {:.3} ({:+.3})",
-                            a.feedback.warmth,
-                            b.feedback.warmth,
-                            b.feedback.warmth - a.feedback.warmth
-                        ));
-                        ui.label(format!(
-                            "Контраст СКО: {:.3} / {:.3} ({:+.3})",
-                            a.feedback.contrast_std,
-                            b.feedback.contrast_std,
-                            b.feedback.contrast_std - a.feedback.contrast_std
-                        ));
+                        ui.label(
+                            egui::RichText::new("Столбец «B−A» — насколько кадр B изменился относительно A. Баланс белого здесь — отношение красного канала к синему на нейтральных участках (1.00 — нейтрально).")
+                                .size(10.5)
+                                .color(MUTED),
+                        );
+
+                    if self.compare_view == CompareView::Difference {
                         ui.separator();
-                        ui.label(format!("Сейчас слева / текущий (A): {}", a.name));
-                        ui.label(format!("Справа / партнёр (B): {}", b.name));
-                        ui.small("Клавиша F или кнопка <-> переключают кадры местами.");
+                        ui.label(
+                            egui::RichText::new("Как работает «Разница»")
+                                .size(12.5)
+                                .color(ACCENT)
+                                .strong(),
+                        );
+                        ui.label(
+                            egui::RichText::new("Для каждого пикселя из яркости кадра B вычитается кадр A и берётся модуль разницы. Где кадры одинаковые — чёрное. Чем сильнее цвет или тон изменился, тем ярче пятно. Оба кадра перед расчётом уменьшаются до ~1024 пикселей.")
+                                .size(11.0)
+                                .color(INK.gamma_multiply(0.9)),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new("Усиление яркости разницы")
+                                .size(12.0)
+                                .color(INK),
+                        );
+                        ui.horizontal(|ui| {
+                            for g in [1.0f32, 2.0, 4.0, 8.0, 16.0] {
+                                ui.selectable_value(
+                                    &mut self.diff_gain,
+                                    g,
+                                    format!("{}×", g as u32),
+                                )
+                                .on_hover_text("Умножить яркость пятен разницы для просмотра — помогает увидеть мелкие правки цвета или тона");
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("Работает лучше всего между исходником и отредактированной версией одного кадра: сразу видно места ретуши. Для двух разных фото разница размазана по всей сцене — это ожидаемо.")
+                                .size(11.0)
+                                .color(MUTED),
+                        );
                     }
-                    (Some(a), _, _) => {
-                        ui.label(a.feedback.exposure_advice());
-                        ui.add_space(8.0);
-                        ui.label(a.feedback.warmth_advice());
-                        ui.add_space(8.0);
-                        ui.label(a.feedback.contrast_advice());
+
+                    ui.separator();
+                    ui.small("F — поменять A и B местами.");
+                    ui.small("Колесо мыши — зум, перетаскивание — сдвиг кадра.");
+                    ui.small("Двойной клик — вернуть масштаб 100%.");
+                    ui.small("Перетаскивание 2 файлов в окно — сразу в A и B.");
+                    ui.small("1 файл с зажатым Shift — сразу в слот B.");
+                } else if let Some(a_ref) = &self.shot_a {
+                    let a = if space_held {
+                        self.shot_b.as_ref().unwrap_or(a_ref)
+                    } else {
+                        a_ref
+                    };
+                    let (hrect, _) =
+                        ui.allocate_exact_size(Vec2::new(ui.available_width(), 115.0), Sense::hover());
+                    paint_histogram(ui.painter(), hrect, &a.feedback, 1.0);
+                    ui.label(
+                        egui::RichText::new("Гистограмма: слева тени, справа свет. Треугольники — потеря деталей в тенях или пересветах")
+                            .size(10.5)
+                            .color(MUTED),
+                    );
+                    ui.add_space(8.0);
+                    for line in a.feedback.full_advice() {
+                        ui.label(egui::RichText::new(line).size(12.5).color(INK));
+                        ui.add_space(6.0);
+                    }
+                    ui.separator();
+                    ui.label(format!(
+                        "Медианная яркость: {:.2} · средняя яркость: {:.3}",
+                        a.feedback.luma_median, a.feedback.luma_mean_linear
+                    ));
+                    ui.label(format!(
+                        "Контраст: {:.3} · насыщенность цвета: {:.0}%",
+                        a.feedback.contrast_std,
+                        a.feedback.saturation_mean * 100.0
+                    ));
+                    if self.shot_b.is_some() {
                         ui.separator();
-                        ui.label(format!("Контраст (СКО яркости): {:.3}", a.feedback.contrast_std));
-                        ui.label(format!("Соотношение R/B: {:.3}", a.feedback.warmth));
-                        if self.shot_b.is_some() {
-                            ui.separator();
-                            ui.small("Советы относятся к текущему кадру A. Нажми Tab, чтобы посмотреть советы для кадра B.");
-                        }
+                        ui.label(
+                            egui::RichText::new("Зажми Space, чтобы посмотреть кадр B вместо A.")
+                                .size(12.0)
+                                .color(ACCENT),
+                        );
+                        ui.small("F меняет A и B местами, «Сравнение» открывает оба кадра.");
                     }
-                    _ => {
-                        ui.label("Загрузи кадр для разбора.");
-                    }
+                } else {
+                    ui.label("Загрузи кадр или перетащи его прямо в окно.");
                 }
             });
 
-        egui::CentralPanel::default().show(root_ui, |ui| {
-            match (&self.shot_a, &self.shot_b, self.compare_mode) {
-                (Some(a), Some(b), true) => {
-                    ui.columns(2, |cols| {
-                        draw_image_fit(&mut cols[0], a, loading_amount);
-                        draw_image_fit(&mut cols[1], b, loading_amount);
-                    });
+        if self.compare_mode {
+            if let (Some(a), Some(b)) = (&self.shot_a, &self.shot_b) {
+                let mut is_expanded = !self.bottom_panel_collapsed;
+                let mut tab_clicked = false;
+                let collapsed_panel = egui::Panel::bottom("compare_bottom_collapsed")
+                    .resizable(false)
+                    .exact_size(32.0);
+                let expanded_panel = egui::Panel::bottom("compare_bottom_expanded")
+                    .resizable(false)
+                    .default_size(258.0);
+
+                egui::Panel::show_switched(
+                    root_ui,
+                    &mut is_expanded,
+                    collapsed_panel,
+                    expanded_panel,
+                    |ui, show_cards| {
+                        let inner = ui.available_rect_before_wrap();
+                        if show_cards {
+                            let gap = 8.0;
+                            let mid_w = (inner.width() * 0.25).clamp(270.0, 330.0);
+                            let card_w = ((inner.width() - mid_w - gap * 2.0) / 2.0).max(140.0);
+                            let card_top = inner.top() + 26.0;
+                            let card_bottom = inner.bottom() - 4.0;
+
+                            let rect_a = Rect::from_min_max(
+                                pos2(inner.left(), card_top),
+                                pos2(inner.left() + card_w, card_bottom),
+                            );
+                            let rect_mid = Rect::from_min_max(
+                                pos2(rect_a.right() + gap, card_top),
+                                pos2(rect_a.right() + gap + mid_w, card_bottom),
+                            );
+                            let rect_b = Rect::from_min_max(
+                                pos2(rect_mid.right() + gap, card_top),
+                                pos2(inner.right(), card_bottom),
+                            );
+
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                                draw_analysis_card(
+                                    ui,
+                                    rect_a,
+                                    "A",
+                                    SLOT_A_COLOR,
+                                    &a.name,
+                                    a.original_size,
+                                    &a.feedback,
+                                );
+                                draw_delta_panel(ui, rect_mid, &a.feedback, &b.feedback);
+                                draw_analysis_card(
+                                    ui,
+                                    rect_b,
+                                    "B",
+                                    SLOT_B_COLOR,
+                                    &b.name,
+                                    b.original_size,
+                                    &b.feedback,
+                                );
+                            });
+                        }
+
+                        let tab_h = inner.height().min(26.0);
+                        let tab_rect = Rect::from_center_size(
+                            pos2(inner.center().x, inner.top() + tab_h * 0.5),
+                            Vec2::new(172.0, 20.0),
+                        );
+                        let tab_resp = ui.interact(
+                            tab_rect,
+                            ui.scope_id().with("bottom_drawer_tab"),
+                            Sense::click(),
+                        );
+                        if tab_resp.clicked() {
+                            tab_clicked = true;
+                        }
+                        if tab_resp.hovered() {
+                            ctx.set_cursor_icon(CursorIcon::PointingHand);
+                        }
+
+                        let painter = ui.painter();
+                        painter.rect_filled(
+                            tab_rect,
+                            10.0,
+                            if tab_resp.hovered() {
+                                Color32::from_rgb(44, 46, 54)
+                            } else {
+                                Color32::from_rgb(33, 35, 41)
+                            },
+                        );
+                        painter.rect_stroke(
+                            tab_rect,
+                            10.0,
+                            Stroke::new(
+                                1.0,
+                                ACCENT.gamma_multiply(if tab_resp.hovered() { 0.85 } else { 0.4 }),
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                        painter.text(
+                            pos2(tab_rect.left() + 14.0, tab_rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            "Разбор кадров",
+                            FontId::proportional(11.5),
+                            INK,
+                        );
+                        let ax = tab_rect.right() - 18.0;
+                        let ay = tab_rect.center().y;
+                        let arrow_down = !self.bottom_panel_collapsed;
+                        let pts = if !arrow_down {
+                            vec![pos2(ax, ay - 4.0), pos2(ax - 5.0, ay + 3.0), pos2(ax + 5.0, ay + 3.0)]
+                        } else {
+                            vec![pos2(ax, ay + 4.0), pos2(ax - 5.0, ay - 3.0), pos2(ax + 5.0, ay - 3.0)]
+                        };
+                        painter.add(egui::Shape::convex_polygon(pts, ACCENT, Stroke::NONE));
+                    },
+                );
+                if tab_clicked {
+                    is_expanded = !is_expanded;
                 }
-                (Some(a), _, _) => draw_image_fit(ui, a, loading_amount),
+                self.bottom_panel_collapsed = !is_expanded;
+            }
+        }
+
+        egui::CentralPanel::default().show(root_ui, |ui| {
+            let mut view_a = self.view_a;
+            let mut view_b = self.view_b;
+            let clip_hi_on = self.clip_hi_overlay ^ hold_hi;
+            let clip_sh_on = self.clip_sh_overlay ^ hold_sh;
+
+            match (&self.shot_a, &self.shot_b, self.compare_mode) {
+                (Some(a), Some(b), true) => match self.compare_view {
+                    CompareView::SideBySide => {
+                        let full = ui.available_rect_before_wrap();
+                        ui.allocate_rect(full, Sense::hover());
+                        let gap = 8.0;
+                        let half_w = ((full.width() - gap) / 2.0).max(60.0);
+                        let r_a = Rect::from_min_size(full.min, Vec2::new(half_w, full.height()));
+                        let r_b = Rect::from_min_size(
+                            pos2(r_a.right() + gap, full.top()),
+                            Vec2::new((full.right() - r_a.right() - gap).max(60.0), full.height()),
+                        );
+
+                        let (_, base_a) = fit_rect(r_a, tex_size(&a.texture), 1.0);
+                        let (_, base_b) = fit_rect(r_b, tex_size(&b.texture), 1.0);
+                        let resp_a =
+                            ui.interact(r_a, ui.scope_id().with("compare_pane_a"), Sense::click_and_drag());
+                        let resp_b =
+                            ui.interact(r_b, ui.scope_id().with("compare_pane_b"), Sense::click_and_drag());
+
+                        if self.sync_zoom {
+                            let mut shared = view_a;
+                            shared.handle_input(ui, &resp_a, r_a, base_a);
+                            shared.handle_input(ui, &resp_b, r_b, base_b);
+                            view_a = shared;
+                            view_b = shared;
+                        } else {
+                            view_a.handle_input(ui, &resp_a, r_a, base_a);
+                            view_b.handle_input(ui, &resp_b, r_b, base_b);
+                        }
+
+                        let draw_a = view_draw_rect(r_a, base_a, &view_a);
+                        let draw_b = view_draw_rect(r_b, base_b, &view_b);
+                        paint_shot(ui, a, draw_a, full_uv(), r_a, loading_amount, clip_hi_on, clip_sh_on);
+                        paint_shot(ui, b, draw_b, full_uv(), r_b, loading_amount, clip_hi_on, clip_sh_on);
+
+                        paint_chip_at(
+                            ui.painter(),
+                            r_a.min + Vec2::new(10.0, 10.0),
+                            &format!("A · {}", a.name),
+                            Some(SLOT_A_COLOR),
+                            1.0,
+                        );
+                        paint_chip_at(
+                            ui.painter(),
+                            r_b.min + Vec2::new(10.0, 10.0),
+                            &format!("B · {}", b.name),
+                            Some(SLOT_B_COLOR),
+                            1.0,
+                        );
+                        if view_a.zoom > 1.02 {
+                            paint_chip_at(
+                                ui.painter(),
+                                pos2(r_a.left() + 10.0, r_a.bottom() - 32.0),
+                                &format!("{:.0}%", view_a.zoom * 100.0),
+                                None,
+                                1.0,
+                            );
+                        }
+                        if loading_amount < 0.01 {
+                            paint_chip_bottom(
+                                ui.painter(),
+                                full.center().x,
+                                full.bottom() - 4.0,
+                                "F — A/B местами · колесо — зум · двойной клик — сброс",
+                                1.0,
+                            );
+                        }
+                    }
+                    CompareView::Wipe => {
+                        let full = ui.available_rect_before_wrap();
+                        ui.allocate_rect(full, Sense::hover());
+                        let pane = full.shrink(6.0);
+
+                        let (_, base_a) = fit_rect(pane, tex_size(&a.texture), 1.0);
+                        let (_, base_b) = fit_rect(pane, tex_size(&b.texture), 1.0);
+
+                        let mut split_x = pane.left() + pane.width() * self.wipe_pos;
+                        let div_rect = Rect::from_center_size(
+                            pos2(split_x, pane.center().y),
+                            Vec2::new(34.0, pane.height()),
+                        );
+                        let div_resp =
+                            ui.interact(div_rect, ui.scope_id().with("wipe_divider"), Sense::drag());
+                        let pane_resp =
+                            ui.interact(pane, ui.scope_id().with("wipe_pane"), Sense::click_and_drag());
+
+                        if div_resp.dragged() || div_resp.hovered() {
+                            ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
+                        }
+                        if div_resp.dragged() {
+                            if let Some(ptr) = ctx.input(|i| i.pointer.interact_pos()) {
+                                self.wipe_pos =
+                                    ((ptr.x - pane.left()) / pane.width()).clamp(0.03, 0.97);
+                                split_x = pane.left() + pane.width() * self.wipe_pos;
+                            }
+                        } else {
+                            if pane_resp.hovered() {
+                                let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                                if scroll.abs() > 0.01 {
+                                    let old_zoom = view_a.zoom;
+                                    view_a.zoom = (view_a.zoom * (scroll * 0.0016).exp()).clamp(1.0, 10.0);
+                                    if let Some(ptr) = pane_resp.hover_pos() {
+                                        let ratio = view_a.zoom / old_zoom;
+                                        view_a.pan = view_a.pan * ratio
+                                            + (ptr - pane.center()) * (1.0 - ratio);
+                                    }
+                                }
+                            }
+                            if pane_resp.double_clicked() {
+                                view_a.reset();
+                            }
+                            if pane_resp.dragged() {
+                                if view_a.zoom > 1.02 {
+                                    view_a.pan += pane_resp.drag_delta();
+                                } else if let Some(ptr) = ctx.input(|i| i.pointer.interact_pos()) {
+                                    self.wipe_pos =
+                                        ((ptr.x - pane.left()) / pane.width()).clamp(0.03, 0.97);
+                                    split_x = pane.left() + pane.width() * self.wipe_pos;
+                                }
+                            }
+                        }
+                        if view_a.zoom <= 1.02 {
+                            view_a.zoom = 1.0;
+                            view_a.pan = Vec2::ZERO;
+                        }
+
+                        let draw_full_b = view_draw_rect(pane, base_b, &view_a);
+                        let draw_full_a = view_draw_rect(pane, base_a, &view_a);
+                        let _ = draw_full_b;
+                        paint_shot(ui, b, draw_full_b, full_uv(), pane, loading_amount, clip_hi_on, clip_sh_on);
+
+                        let u_max =
+                            ((split_x - draw_full_a.left()) / draw_full_a.width()).clamp(0.0, 1.0);
+                        if u_max > 0.0005 {
+                            let right_x = draw_full_a.left() + u_max * draw_full_a.width();
+                            let rect_a_vis = Rect::from_min_max(
+                                draw_full_a.min,
+                                pos2(right_x, draw_full_a.bottom()),
+                            );
+                            let uv_a = Rect::from_min_max(pos2(0.0, 0.0), pos2(u_max, 1.0));
+                            paint_shot(ui, a, rect_a_vis, uv_a, pane, loading_amount, clip_hi_on, clip_sh_on);
+                        }
+
+                        ui.painter().line_segment(
+                            [pos2(split_x, pane.top()), pos2(split_x, pane.bottom())],
+                            Stroke::new(3.0, Color32::from_rgba_unmultiplied(0, 0, 0, 120)),
+                        );
+                        ui.painter().line_segment(
+                            [pos2(split_x, pane.top()), pos2(split_x, pane.bottom())],
+                            Stroke::new(1.4, Color32::WHITE),
+                        );
+
+                        let handle_center = pos2(split_x, pane.center().y);
+                        let handle_rect = Rect::from_center_size(handle_center, Vec2::splat(34.0));
+                        ui.painter().rect_filled(
+                            handle_rect,
+                            17.0,
+                            Color32::from_rgba_unmultiplied(20, 21, 24, 235),
+                        );
+                        ui.painter().rect_stroke(
+                            handle_rect,
+                            17.0,
+                            Stroke::new(1.5, ACCENT),
+                            egui::StrokeKind::Middle,
+                        );
+                        ui.painter().text(
+                            handle_center,
+                            egui::Align2::CENTER_CENTER,
+                            "<->",
+                            FontId::proportional(12.0),
+                            INK,
+                        );
+
+                        paint_chip_at(
+                            ui.painter(),
+                            pane.min + Vec2::new(8.0, 8.0),
+                            &format!("A · {}", a.name),
+                            Some(SLOT_A_COLOR),
+                            1.0,
+                        );
+                        paint_chip_right(
+                            ui.painter(),
+                            pos2(pane.right() - 8.0, pane.top() + 8.0),
+                            &format!("B · {}", b.name),
+                            Some(SLOT_B_COLOR),
+                        );
+                        if loading_amount < 0.01 {
+                            paint_chip_bottom(
+                                ui.painter(),
+                                pane.center().x,
+                                pane.bottom() - 2.0,
+                                "Тяни кадр или разделитель · колесо — зум · двойной клик — сброс",
+                                1.0,
+                            );
+                        }
+                    }
+                    CompareView::Difference => {
+                        let full = ui.available_rect_before_wrap();
+                        ui.allocate_rect(full, Sense::hover());
+                        let gain_key = (self.diff_gain * 10.0).round() as u32;
+                        let need_update = match &self.diff_cache {
+                            Some((ta, tb, gk, _)) => {
+                                *ta != a.texture.id() || *tb != b.texture.id() || *gk != gain_key
+                            }
+                            None => true,
+                        };
+                        if need_update {
+                            let tex = compute_diff_texture(&ctx, a, b, self.diff_gain);
+                            self.diff_cache =
+                                Some((a.texture.id(), b.texture.id(), gain_key, tex));
+                        }
+                        let diff_tex = self.diff_cache.as_ref().unwrap().3.clone();
+                        let (draw_rect, _) = fit_rect(full, tex_size(&diff_tex), 1.0);
+                        ui.painter().with_clip_rect(full).image(
+                            diff_tex.id(),
+                            draw_rect,
+                            full_uv(),
+                            Color32::WHITE,
+                        );
+                        paint_chip_at(
+                            ui.painter(),
+                            full.min + Vec2::new(10.0, 10.0),
+                            &format!("Разница B − A · усиление {}×", self.diff_gain as u32),
+                            Some(ACCENT),
+                            1.0,
+                        );
+                        paint_chip_bottom(
+                            ui.painter(),
+                            full.center().x,
+                            full.bottom() - 6.0,
+                            "Светлые пятна = отличия пикселей · усиление настраивается в панели справа",
+                            1.0,
+                        );
+                    }
+                },
+                (Some(a), _, _) => {
+                    let peek_b = space_held && self.shot_b.is_some();
+                    let shown = if peek_b {
+                        self.shot_b.as_ref().unwrap()
+                    } else {
+                        a
+                    };
+                    let full = ui.available_rect_before_wrap();
+                    ui.allocate_rect(full, Sense::hover());
+                    let (_, base) = fit_rect(full, tex_size(&shown.texture), 1.0);
+                    let resp = ui.interact(full, ui.scope_id().with("single_pane"), Sense::click_and_drag());
+                    view_a.handle_input(ui, &resp, full, base);
+                    let draw_rect = view_draw_rect(full, base, &view_a);
+                    paint_shot(ui, shown, draw_rect, full_uv(), full, loading_amount, clip_hi_on, clip_sh_on);
+                    let (badge_text, badge_color) = if peek_b {
+                        (format!("B · {} (отпусти Space для A)", shown.name), SLOT_B_COLOR)
+                    } else {
+                        (format!("A · {}", shown.name), SLOT_A_COLOR)
+                    };
+                    paint_chip_at(
+                        ui.painter(),
+                        full.min + Vec2::new(10.0, 10.0),
+                        &badge_text,
+                        Some(badge_color),
+                        1.0,
+                    );
+                    if view_a.zoom > 1.02 {
+                        paint_chip_at(
+                            ui.painter(),
+                            pos2(full.left() + 10.0, full.bottom() - 32.0),
+                            &format!("{:.0}%", view_a.zoom * 100.0),
+                            None,
+                            1.0,
+                        );
+                    }
+                }
                 _ => {
                     ui.centered_and_justified(|ui| {
-                        ui.label("Нажми «Открыть кадр» — поддерживаются JPG, PNG, WEBP, TIFF");
+                        ui.label(
+                            egui::RichText::new(
+                                "Нажми «Открыть» или перетащи 1–2 файла прямо в окно\nJPG · PNG · WEBP · TIFF · BMP",
+                            )
+                            .size(16.0)
+                            .color(MUTED),
+                        )
                     });
                 }
             }
+
+            self.view_a = view_a;
+            self.view_b = view_b;
         });
+
+        if hovered_files > 0 {
+            let screen = ctx.content_rect();
+            egui::Area::new(egui::Id::unique("secondlook_drop_overlay"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen.min)
+                .interactable(false)
+                .show(&ctx, |ui| {
+                    let p = ui.painter();
+                    p.rect_filled(
+                        screen,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(10, 12, 16, 175),
+                    );
+                    p.rect_stroke(
+                        screen.shrink(10.0),
+                        12.0,
+                        Stroke::new(2.5, ACCENT),
+                        egui::StrokeKind::Inside,
+                    );
+                    p.text(
+                        screen.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Отпусти: 1 файл — в A (с Shift в B), 2 файла — сразу в A и B",
+                        FontId::proportional(20.0),
+                        INK,
+                    );
+                });
+        }
 
         if self.loading_fx.is_visible() {
             self.loading_fx.paint(&ctx);
         }
-        if self.loading > 0 || self.loading_fx.is_visible() {
+        if self.loading > 0
+            || self.loading_fx.is_visible()
+            || (hold_hi || hold_sh)
+        {
             ctx.request_repaint();
         }
     }
 }
 
 fn main() -> eframe::Result<()> {
+    let initial_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("secondlook")
-            .with_inner_size([1280.0, 800.0])
+            .with_inner_size([1440.0, 900.0])
             .with_icon(branding::app_icon()),
         ..Default::default()
     };
     eframe::run_native(
         "secondlook",
         options,
-        Box::new(|cc| Ok(Box::new(SecondLookApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(SecondLookApp::new(cc, initial_paths.clone())))),
     )
 }

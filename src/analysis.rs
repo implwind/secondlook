@@ -1,0 +1,755 @@
+use std::sync::LazyLock;
+
+use eframe::egui::{self, Color32, Rect, Stroke, Vec2, pos2};
+use image::RgbaImage;
+
+pub const HIST_BINS: usize = 64;
+pub const SHADOW_CLIP_LEVEL: u8 = 5;
+pub const HIGHLIGHT_CLIP_LEVEL: u8 = 250;
+
+pub const ACCENT: Color32 = Color32::from_rgb(0xa2, 0x84, 0xdb);
+pub const GOOD: Color32 = Color32::from_rgb(0x7b, 0xc9, 0x96);
+pub const WARN: Color32 = Color32::from_rgb(0xe0, 0xb3, 0x5c);
+pub const ALERT: Color32 = Color32::from_rgb(0xe0, 0x6c, 0x75);
+pub const COOL: Color32 = Color32::from_rgb(0x6f, 0xb3, 0xe8);
+pub const INK: Color32 = Color32::from_rgb(232, 234, 238);
+pub const MUTED: Color32 = Color32::from_rgb(142, 150, 160);
+pub const CARD_BG: Color32 = Color32::from_rgb(24, 25, 28);
+
+const MID_GRAY_LINEAR: f32 = 0.18;
+
+static SRGB_TO_LINEAR: LazyLock<[f32; 256]> = LazyLock::new(|| {
+    let mut lut = [0.0f32; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let c = i as f32 / 255.0;
+        *slot = if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        };
+    }
+    lut
+});
+
+#[derive(Clone)]
+pub struct Feedback {
+    pub luma_mean_linear: f32,
+    pub luma_median: f32,
+    pub contrast_std: f32,
+    pub warmth: f32,
+    pub wb_sample_share: f32,
+    pub saturation_mean: f32,
+    pub clipped_highlights: f32,
+    pub crushed_shadows: f32,
+    pub hist_r: [f32; HIST_BINS],
+    pub hist_g: [f32; HIST_BINS],
+    pub hist_b: [f32; HIST_BINS],
+}
+
+impl Feedback {
+    pub fn from_rgba(rgba: &RgbaImage) -> Self {
+        let (tw, th) = fit_within(rgba.width(), rgba.height(), 512, 512);
+        let small = image::imageops::thumbnail(rgba, tw, th);
+        let total = (small.width() * small.height()).max(1) as usize;
+
+        let mut luma_values = Vec::with_capacity(total);
+        let mut sum_lin_luma = 0.0f32;
+        let mut sum_sat = 0.0f32;
+        let mut wb_r = 0.0f32;
+        let mut wb_b = 0.0f32;
+        let mut wb_count = 0usize;
+        let mut hi_clip = 0usize;
+        let mut sh_clip = 0usize;
+
+        let mut bins_r = [0u32; HIST_BINS];
+        let mut bins_g = [0u32; HIST_BINS];
+        let mut bins_b = [0u32; HIST_BINS];
+
+        for px in small.pixels() {
+            let r8 = px[0] as usize;
+            let g8 = px[1] as usize;
+            let b8 = px[2] as usize;
+
+            let r = px[0] as f32 / 255.0;
+            let g = px[1] as f32 / 255.0;
+            let b = px[2] as f32 / 255.0;
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+
+            let lr = SRGB_TO_LINEAR[r8];
+            let lg = SRGB_TO_LINEAR[g8];
+            let lb = SRGB_TO_LINEAR[b8];
+            sum_lin_luma += 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
+            luma_values.push(luma);
+
+            let sat = if max_c > 1e-4 {
+                (max_c - min_c) / max_c
+            } else {
+                0.0
+            };
+            sum_sat += sat;
+
+            if sat < 0.24 && (0.25..=0.92).contains(&luma) {
+                wb_r += lr;
+                wb_b += lb;
+                wb_count += 1;
+            }
+
+            let max8 = px[0].max(px[1]).max(px[2]);
+            let min8 = px[0].min(px[1]).min(px[2]);
+            if min8 >= HIGHLIGHT_CLIP_LEVEL {
+                hi_clip += 1;
+            }
+            if max8 <= SHADOW_CLIP_LEVEL {
+                sh_clip += 1;
+            }
+
+            bins_r[r8 * HIST_BINS / 256] += 1;
+            bins_g[g8 * HIST_BINS / 256] += 1;
+            bins_b[b8 * HIST_BINS / 256] += 1;
+        }
+
+        let inv_n = 1.0 / total as f32;
+        let luma_mean_linear = sum_lin_luma * inv_n;
+        let contrast_std = {
+            let mean_srgb = luma_values.iter().sum::<f32>() * inv_n;
+            (luma_values
+                .iter()
+                .map(|v| (v - mean_srgb).powi(2))
+                .sum::<f32>()
+                * inv_n)
+                .sqrt()
+        };
+        luma_values.select_nth_unstable_by(total / 2, |a, b| {
+            a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let luma_median = luma_values[total / 2];
+
+        let warmth = if wb_count > 0 {
+            (wb_r / wb_count as f32) / (wb_b / wb_count as f32).max(1e-5)
+        } else {
+            1.0
+        };
+
+        Self {
+            luma_mean_linear,
+            luma_median,
+            contrast_std,
+            warmth,
+            wb_sample_share: wb_count as f32 * inv_n,
+            saturation_mean: sum_sat * inv_n,
+            clipped_highlights: hi_clip as f32 * inv_n,
+            crushed_shadows: sh_clip as f32 * inv_n,
+            hist_r: normalize_bins(&bins_r, total as u32),
+            hist_g: normalize_bins(&bins_g, total as u32),
+            hist_b: normalize_bins(&bins_b, total as u32),
+        }
+    }
+
+    pub fn ev_offset(&self) -> f32 {
+        (self.luma_mean_linear / MID_GRAY_LINEAR).max(1e-4).log2()
+    }
+
+    pub fn exposure_tag(&self) -> (&'static str, Color32) {
+        let ev = self.ev_offset();
+        if ev < -1.0 {
+            ("темновато", COOL)
+        } else if ev > 1.0 {
+            ("ярковато", WARN)
+        } else {
+            ("в норме", GOOD)
+        }
+    }
+
+    pub fn wb_tag(&self) -> (&'static str, Color32) {
+        if self.warmth > 1.25 {
+            ("тёплый", WARN)
+        } else if self.warmth < 0.80 {
+            ("холодный", COOL)
+        } else {
+            ("нейтральный", GOOD)
+        }
+    }
+
+    pub fn contrast_tag(&self) -> (&'static str, Color32) {
+        if self.contrast_std < 0.12 {
+            ("мягкий", MUTED)
+        } else if self.contrast_std > 0.24 {
+            ("жёсткий", WARN)
+        } else {
+            ("норма", GOOD)
+        }
+    }
+
+    pub fn card_tips(&self) -> Vec<String> {
+        let mut tips = Vec::new();
+        let ev = self.ev_offset();
+        let hi_pct = self.clipped_highlights * 100.0;
+        let sh_pct = self.crushed_shadows * 100.0;
+
+        if ev < -1.0 && hi_pct > 1.5 {
+            tips.push(format!(
+                "Кадр тёмный, но света уже режутся ({hi_pct:.1}%) — поднимай тени, а не экспозицию."
+            ));
+        } else if ev < -1.0 {
+            tips.push(format!(
+                "Темновато относительно эталона: можно поднять экспозицию на ~{:.1} EV{}",
+                (-ev * 0.5).clamp(0.3, 2.0),
+                if sh_pct > 8.0 {
+                    " или приподнять тени."
+                } else {
+                    "."
+                }
+            ));
+        } else if ev > 1.0 && hi_pct > 1.0 {
+            tips.push(format!(
+                "Ярковато при наличии пересветов ({hi_pct:.1}%): попробуй снизить экспозицию на {:.1} EV.",
+                -ev * 0.5
+            ));
+        } else if hi_pct > 3.0 {
+            tips.push(format!(
+                "Средняя яркость в норме, но пересветы занимают {hi_pct:.1}% кадра — проверь света."
+            ));
+        } else if sh_pct > 10.0 {
+            tips.push(format!(
+                "Экспозиция близка к норме, но тени провалены ({sh_pct:.1}% кадра)."
+            ));
+        } else {
+            tips.push("Экспозиция близка к эталонному диапазону.".to_string());
+        }
+
+        if self.wb_sample_share < 0.03 {
+            tips.push(
+                "Баланс белого оценён приблизительно: мало серых или белых участков.".to_string(),
+            );
+        } else if self.warmth > 1.25 {
+            tips.push(
+                "Баланс белого тёплый: попробуй сдвинуть температуру в холодную сторону.".to_string(),
+            );
+        } else if self.warmth < 0.80 {
+            tips.push("Баланс белого холодный: можно чуть добавить тепла в цветах.".to_string());
+        } else {
+            tips.push("Баланс белого близок к нейтральному.".to_string());
+        }
+        tips
+    }
+
+    pub fn full_advice(&self) -> Vec<String> {
+        let mut lines = self.card_tips();
+        let (ctag, _) = self.contrast_tag();
+        match ctag {
+            "мягкий" => lines.push(
+                "Контраст мягкий: лёгкая S-кривая или добавление контраста дадут плотность."
+                    .to_string(),
+            ),
+            "жёсткий" => lines.push(
+                "Контраст жёсткий: следи, чтобы тени не проваливались, а света не выгорали."
+                    .to_string(),
+            ),
+            _ => lines.push(format!(
+                "Контраст в умеренном диапазоне, насыщенность цвета {:.0}%.",
+                self.saturation_mean * 100.0
+            )),
+        }
+        lines
+    }
+}
+
+fn normalize_bins(bins: &[u32; HIST_BINS], total: u32) -> [f32; HIST_BINS] {
+    let mut out = [0.0f32; HIST_BINS];
+    let denom = total.max(1) as f32;
+    for (slot, &b) in out.iter_mut().zip(bins.iter()) {
+        *slot = b as f32 / denom;
+    }
+    out
+}
+
+
+pub struct ClipMasks {
+    pub shadow: RgbaImage,
+    pub highlight: RgbaImage,
+}
+
+pub fn build_clip_masks(rgba: &RgbaImage) -> ClipMasks {
+    let (w, h) = rgba.dimensions();
+    let n = (w as usize) * (h as usize);
+    let mut shadow_buf = vec![0u8; n * 4];
+    let mut hi_buf = vec![0u8; n * 4];
+
+    for (idx, px) in rgba.pixels().enumerate() {
+        let r = px[0];
+        let g = px[1];
+        let b = px[2];
+        let max8 = r.max(g).max(b);
+        let min8 = r.min(g).min(b);
+        let o = idx * 4;
+        if max8 <= SHADOW_CLIP_LEVEL {
+            shadow_buf[o] = 25;
+            shadow_buf[o + 1] = 115;
+            shadow_buf[o + 2] = 255;
+            shadow_buf[o + 3] = 225;
+        }
+        if min8 >= HIGHLIGHT_CLIP_LEVEL {
+            hi_buf[o] = 255;
+            hi_buf[o + 1] = 45;
+            hi_buf[o + 2] = 45;
+            hi_buf[o + 3] = 220;
+        }
+    }
+
+    ClipMasks {
+        shadow: RgbaImage::from_raw(w, h, shadow_buf).expect("mask size matches"),
+        highlight: RgbaImage::from_raw(w, h, hi_buf).expect("mask size matches"),
+    }
+}
+
+pub fn fit_within(width: u32, height: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (1, 1);
+    }
+    let scale = (max_w as f64 / width as f64)
+        .min(max_h as f64 / height as f64)
+        .min(1.0);
+    (
+        ((width as f64 * scale).round() as u32).max(1),
+        ((height as f64 * scale).round() as u32).max(1),
+    )
+}
+
+pub fn paint_histogram(painter: &egui::Painter, rect: Rect, fb: &Feedback, alpha: f32) {
+    if rect.width() < 8.0 || rect.height() < 8.0 {
+        return;
+    }
+    let a = |c: Color32, k: f32| {
+        Color32::from_rgba_unmultiplied(
+            c.r(),
+            c.g(),
+            c.b(),
+            (k * alpha * 255.0).clamp(0.0, 255.0) as u8,
+        )
+    };
+    painter.rect_filled(rect, 6.0, a(Color32::from_rgb(14, 15, 18), 0.95));
+    painter.rect_stroke(
+        rect,
+        6.0,
+        Stroke::new(1.0, a(MUTED, 0.22)),
+        egui::StrokeKind::Middle,
+    );
+
+    let inner = rect.shrink2(Vec2::new(4.0, 5.0));
+    for frac in [0.25, 0.5, 0.75] {
+        let x = inner.left() + inner.width() * frac;
+        painter.line_segment(
+            [pos2(x, inner.top()), pos2(x, inner.bottom())],
+            Stroke::new(1.0, a(MUTED, 0.12)),
+        );
+    }
+
+    let peak = fb
+        .hist_r
+        .iter()
+        .chain(fb.hist_g.iter())
+        .chain(fb.hist_b.iter())
+        .copied()
+        .fold(0.0f32, f32::max)
+        .max(1e-5);
+    let y_of = |v: f32| -> f32 {
+        let h = (v / peak).max(0.0).sqrt().clamp(0.0, 1.0);
+        inner.bottom() - h * inner.height()
+    };
+
+    let channels: [(&[f32; HIST_BINS], Color32); 3] = [
+        (&fb.hist_r, Color32::from_rgb(242, 92, 96)),
+        (&fb.hist_g, Color32::from_rgb(110, 222, 134)),
+        (&fb.hist_b, Color32::from_rgb(105, 158, 255)),
+    ];
+
+    for (bins, color) in channels {
+        let step = inner.width() / HIST_BINS as f32;
+        let mut top_points = Vec::with_capacity(HIST_BINS);
+        for (i, &v) in bins.iter().enumerate() {
+            top_points.push(pos2(inner.left() + (i as f32 + 0.5) * step, y_of(v)));
+        }
+        let mut poly = Vec::with_capacity(top_points.len() + 2);
+        poly.push(pos2(top_points[0].x, inner.bottom()));
+        poly.extend_from_slice(&top_points);
+        poly.push(pos2(top_points[top_points.len() - 1].x, inner.bottom()));
+        painter.add(egui::Shape::convex_polygon(
+            poly,
+            a(color, 0.16),
+            Stroke::NONE,
+        ));
+        painter.add(egui::Shape::line(
+            top_points,
+            Stroke::new(1.1, a(color, 0.72)),
+        ));
+    }
+
+    let tri_size = 7.0;
+    if fb.crushed_shadows > 0.004 {
+        let cx = rect.left() + 4.0;
+        let cy = rect.bottom() - 4.0;
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                pos2(cx, cy),
+                pos2(cx + tri_size, cy),
+                pos2(cx + tri_size * 0.5, cy - tri_size * 0.85),
+            ],
+            a(ALERT, 0.9),
+            Stroke::NONE,
+        ));
+    }
+    if fb.clipped_highlights > 0.004 {
+        let cx = rect.right() - 4.0 - tri_size;
+        let cy = rect.bottom() - 4.0;
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                pos2(cx, cy),
+                pos2(cx + tri_size, cy),
+                pos2(cx + tri_size * 0.5, cy - tri_size * 0.85),
+            ],
+            a(ALERT, 0.9),
+            Stroke::NONE,
+        ));
+    }
+}
+
+pub fn draw_metric_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &str,
+    value_color: Color32,
+    tag: Option<(&str, Color32)>,
+) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        ui.label(egui::RichText::new(label).size(11.5).color(MUTED));
+        ui.label(egui::RichText::new(value).size(12.0).color(value_color));
+        if let Some((tag_text, tag_color)) = tag {
+            ui.label(egui::RichText::new(tag_text).size(11.5).color(tag_color));
+        }
+    })
+    .response
+}
+
+pub fn draw_analysis_card(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    badge: &str,
+    badge_color: Color32,
+    name: &str,
+    size: (u32, u32),
+    fb: &Feedback,
+) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, 10.0, CARD_BG);
+    painter.rect_stroke(
+        rect,
+        10.0,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+        egui::StrokeKind::Inside,
+    );
+
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink(10.0)), |ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+
+        ui.horizontal(|ui| {
+            let (brect, _) = ui.allocate_exact_size(Vec2::new(22.0, 19.0), egui::Sense::hover());
+            ui.painter().rect_filled(brect, 5.0, badge_color);
+            ui.painter().text(
+                brect.center(),
+                egui::Align2::CENTER_CENTER,
+                badge,
+                egui::FontId::proportional(12.0),
+                Color32::from_rgb(16, 17, 20),
+            );
+            let title = format!("{name} · {}×{}", size.0, size.1);
+            ui.add(
+                egui::Label::new(egui::RichText::new(title).size(12.5).color(INK).strong())
+                    .truncate(),
+            );
+        });
+
+        ui.add_space(3.0);
+        let avail_w = ui.available_width();
+        let hist_w = (avail_w * 0.38).clamp(105.0, 250.0);
+        let block_h = 102.0;
+
+        ui.horizontal_top(|ui| {
+            let (hist_rect, _) =
+                ui.allocate_exact_size(Vec2::new(hist_w, block_h), egui::Sense::hover());
+            paint_histogram(ui.painter(), hist_rect, fb, 1.0);
+            ui.add_space(10.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.5;
+                let (etag, ecol) = fb.exposure_tag();
+                draw_metric_row(
+                    ui,
+                    "Экспозиция",
+                    &format!("{:+.2} EV", fb.ev_offset()),
+                    INK,
+                    Some((etag, ecol)),
+                )
+                .on_hover_text(
+                    "Отклонение средней яркости от эталонного серого (18%). EV — ступень яркости: +1 EV = вдвое светлее, −1 EV = вдвое темнее.",
+                );
+
+                let sh_col = if fb.crushed_shadows > 0.05 { ALERT } else { INK };
+                draw_metric_row(
+                    ui,
+                    "Провалы теней",
+                    &format!("{:.1}%", fb.crushed_shadows * 100.0),
+                    sh_col,
+                    None,
+                )
+                .on_hover_text(
+                    "Доля пикселей, где все каналы почти в чистом чёрном (≤5 из 255) — детали теней потеряны. На кадре подсвечиваются синим (чекбокс справа или клавиша J).",
+                );
+
+                let hi_col = if fb.clipped_highlights > 0.02 { ALERT } else { INK };
+                draw_metric_row(
+                    ui,
+                    "Пересветы",
+                    &format!("{:.1}%", fb.clipped_highlights * 100.0),
+                    hi_col,
+                    None,
+                )
+                .on_hover_text(
+                    "Доля пикселей, где все три канала выжжены почти в чистый белый (≥250 из 255) — детали светов потеряны. На кадре подсвечиваются красным (клавиша J).",
+                );
+
+                let (wtag, wcol) = fb.wb_tag();
+                draw_metric_row(ui, "Баланс белого", wtag, wcol, None).on_hover_text(format!(
+                    "Считается по нейтральным серым/белым участкам, а не по цветной одежде. Отношение красного к синему каналу: {:.2} (1.00 — нейтрально).",
+                    fb.warmth
+                ));
+
+                let (ctag, ccol) = fb.contrast_tag();
+                draw_metric_row(
+                    ui,
+                    "Контраст",
+                    &format!("{:.2}", fb.contrast_std),
+                    INK,
+                    Some((ctag, ccol)),
+                )
+                .on_hover_text(
+                    "Разброс яркости между тенями и светами: до 0.12 — мягкий кадр, выше 0.24 — жёсткий контраст.",
+                );
+
+                draw_metric_row(
+                    ui,
+                    "Насыщенность",
+                    &format!("{:.0}%", fb.saturation_mean * 100.0),
+                    INK,
+                    None,
+                )
+                .on_hover_text(
+                    "Средняя насыщенность цвета: 0% — чёрно-белое фото, 100% — максимально чистые и плотные цвета.",
+                );
+            });
+        });
+
+        ui.add_space(4.0);
+        let tips = fb.card_tips();
+        for tip in tips.iter().take(2) {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(tip)
+                        .size(11.5)
+                        .color(INK.gamma_multiply(0.88)),
+                )
+                .wrap(),
+            );
+        }
+    });
+}
+
+pub fn draw_delta_panel(ui: &mut egui::Ui, rect: Rect, a: &Feedback, b: &Feedback) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, 10.0, Color32::from_rgb(21, 22, 25));
+    painter.rect_stroke(
+        rect,
+        10.0,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(162, 132, 219, 45)),
+        egui::StrokeKind::Inside,
+    );
+
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink(10.0)), |ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.label(
+            egui::RichText::new("Что изменилось (B − A)")
+                .size(12.0)
+                .color(ACCENT)
+                .strong(),
+        );
+        ui.add_space(2.0);
+
+        let d_ev = b.ev_offset() - a.ev_offset();
+        let d_warm_log = (b.warmth / a.warmth.max(0.01)).log2();
+        let d_contrast = b.contrast_std - a.contrast_std;
+        let d_sat = (b.saturation_mean - a.saturation_mean) * 100.0;
+        let d_hi = (b.clipped_highlights - a.clipped_highlights) * 100.0;
+        let d_sh = (b.crushed_shadows - a.crushed_shadows) * 100.0;
+
+        delta_row(
+            ui,
+            "Экспозиция",
+            &format!("{d_ev:+.2} EV"),
+            if d_ev.abs() > 0.12 { ACCENT } else { MUTED },
+        )
+        .on_hover_text(
+            "Изменение средней яркости в ступенях экспозиции (EV). Плюс — в B светлее, минус — темнее.",
+        );
+        let (wb_txt, wb_col) = if d_warm_log > 0.05 {
+            ("теплее".to_string(), WARN)
+        } else if d_warm_log < -0.05 {
+            ("холоднее".to_string(), COOL)
+        } else {
+            ("без сдвига".to_string(), MUTED)
+        };
+        delta_row(ui, "Баланс белого", &wb_txt, wb_col)
+            .on_hover_text("Сдвиг цветовой температуры кадра B по сравнению с кадром A.");
+        delta_row(
+            ui,
+            "Контраст",
+            &format!("{d_contrast:+.3}"),
+            if d_contrast.abs() > 0.015 { INK } else { MUTED },
+        )
+        .on_hover_text(
+            "Изменение разброса яркости. Больше +0.02 — кадр стал заметно контрастнее, меньше −0.02 — мягче.",
+        );
+        delta_row(
+            ui,
+            "Насыщенность",
+            &format!("{d_sat:+.1}%"),
+            if d_sat.abs() > 1.0 { INK } else { MUTED },
+        )
+        .on_hover_text(format!(
+            "Изменение средней насыщенности цвета: в A было {:.1}%, в B стало {:.1}%.",
+            a.saturation_mean * 100.0,
+            b.saturation_mean * 100.0
+        ));
+        let sh_col = if d_sh < -0.05 {
+            GOOD
+        } else if d_sh > 0.05 {
+            ALERT
+        } else {
+            MUTED
+        };
+        delta_row(ui, "Провалы теней", &format!("{d_sh:+.2}%"), sh_col).on_hover_text(
+            "Изменение доли чисто чёрных пикселей. Зелёный минус — проваленных теней стало меньше.",
+        );
+        let hi_col = if d_hi < -0.05 {
+            GOOD
+        } else if d_hi > 0.05 {
+            ALERT
+        } else {
+            MUTED
+        };
+        delta_row(ui, "Пересветы", &format!("{d_hi:+.2}%"), hi_col).on_hover_text(
+            "Изменение доли выжженных белых пикселей. Зелёный минус — пересветов стало меньше.",
+        );
+
+        ui.add_space(3.0);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(overall_phrase(
+                    d_ev, d_warm_log, d_contrast, d_sat, d_hi, d_sh,
+                ))
+                .size(11.5)
+                .color(INK.gamma_multiply(0.9)),
+            )
+            .wrap(),
+        );
+    });
+}
+
+fn delta_row(ui: &mut egui::Ui, label: &str, value: &str, color: Color32) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(egui::RichText::new(label).size(11.5).color(MUTED));
+        ui.label(egui::RichText::new(value).size(11.5).color(color));
+    })
+    .response
+}
+
+fn overall_phrase(
+    d_ev: f32,
+    d_warm_log: f32,
+    d_contrast: f32,
+    d_sat: f32,
+    d_hi: f32,
+    d_sh: f32,
+) -> String {
+    let mut sentences: Vec<String> = Vec::new();
+
+    if d_ev.abs() >= 0.15 {
+        let dir = if d_ev > 0.0 { "светлее" } else { "темнее" };
+        if d_ev.abs() < 0.35 {
+            sentences.push(format!("Кадр стал чуть {dir}."));
+        } else if d_ev.abs() >= 0.8 {
+            sentences.push(format!("Кадр стал заметно {dir}."));
+        } else {
+            sentences.push(format!("Кадр стал {dir}."));
+        }
+    }
+    if d_warm_log.abs() >= 0.05 {
+        let dir = if d_warm_log > 0.0 { "теплее" } else { "холоднее" };
+        if d_warm_log.abs() < 0.12 {
+            sentences.push(format!("Баланс белого чуть {dir}."));
+        } else {
+            sentences.push(format!("Баланс белого {dir}."));
+        }
+    }
+    if d_contrast.abs() > 0.015 {
+        if d_contrast.abs() < 0.04 {
+            let dir = if d_contrast > 0.0 { "выше" } else { "ниже" };
+            sentences.push(format!("Контраст чуть {dir}."));
+        } else {
+            let dir = if d_contrast > 0.0 { "выше" } else { "ниже" };
+            sentences.push(format!("Контраст {dir}."));
+        }
+    }
+    if d_sat.abs() > 1.0 {
+        let dir = if d_sat > 0.0 { "выше" } else { "ниже" };
+        if d_sat.abs() < 3.0 {
+            sentences.push(format!("Насыщенность чуть {dir}."));
+        } else {
+            sentences.push(format!("Насыщенность {dir}."));
+        }
+    }
+    if d_sh.abs() >= 0.2 {
+        let phrase = if d_sh < 0.0 {
+            if d_sh.abs() < 0.8 {
+                "Провалы теней стали чуть меньше."
+            } else if d_sh <= -2.5 {
+                "Провалы теней стали заметно меньше."
+            } else {
+                "Провалы теней стали меньше."
+            }
+        } else if d_sh < 0.8 {
+            "Провалы теней стали чуть больше."
+        } else if d_sh >= 2.5 {
+            "Провалы теней стали заметно больше."
+        } else {
+            "Провалы теней стали больше."
+        };
+        sentences.push(phrase.to_string());
+    }
+    if d_hi.abs() >= 0.15 {
+        let phrase = match (d_hi < 0.0, d_hi.abs() < 0.5) {
+            (true, true) => "Пересветов стало чуть меньше.",
+            (true, false) => "Пересветов стало меньше.",
+            (false, true) => "Пересветов стало чуть больше.",
+            (false, false) => "Пересветов стало больше.",
+        };
+        sentences.push(phrase.to_string());
+    }
+
+    if sentences.is_empty() {
+        "Заметных различий по метрикам почти нет.".to_string()
+    } else {
+        sentences.join(" ")
+    }
+}

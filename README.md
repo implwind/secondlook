@@ -8,10 +8,35 @@
 
 ## Возможности
 
-- Разбор кадра: подсказки по экспозиции, теплоте и контрасту.
-- Сравнение двух кадров бок о бок и переключение между ними одной клавишей (`F` или кнопка `<->`).
-- Мультивыбор файлов при открытии: можно выбрать сразу два кадра — они загрузятся параллельно в фоне без зависания окна.
-- Анимация заставки при запуске и плавное окно состояния при декодировании изображений.
+- Подсветка потерянных деталей прямо на фотографии: пересветы красным и провалы теней синим (как в Lightroom). Отдельные чекбоксы в правой панели, клавиша `J` — переключить обе сразу. Быстрый предпросмотр зажатием: `K` (пересветы) и `L` (провалы теней) — пока клавиша нажата, подсветка временно включается, а если галочка в чекбоксе уже стоит — наоборот временно скрывается. Все бинды работают при любой раскладке.
+- Разбор кадра: экспозиция по линейной яркости (EV от средне-серого 0.18), пересветы и провалы теней в процентах, баланс белого по нейтральным участкам кадра (цветная одежда не сбивает оценку), контраст и насыщенность, RGB-гистограмма с индикаторами пересветов и провалов теней.
+- Сравнение двух кадров сразу: разбор A и B с гистограммами и подсказками под фотографиями + блок «Что изменилось (B − A)» — насколько кадр стал светлее, теплее, контрастнее, сочнее и как изменились пересветы/провалы. Нижняя панель плавно скрывается и возвращается кликом по маленькому ярлычку «Разбор кадров» посередине её верхней границы.
+- Три режима сравнения: **«Рядом»**, **«Шторка»** (перетаскиваемый разделитель поверх одного кадра) и **«Разница»** (карта отличий пикселей с усилением 1×–16× для поиска ретуши и потери текстур).
+- Зум колесом мыши и панорамирование с синхронизацией между кадрами (двойной клик возвращает 100%), переключение A/B клавишей `F`, просмотр кадра B с удержанием `Space` в одиночном режиме.
+- Быстрый ввод: перетаскивание файлов прямо в окно (2 файла сразу в A и B, 1 файл с `Shift` — сразу в B), мультивыбор в диалоге, параллельный фоновый декод до 3 файлов с учётом EXIF-поворота, открытие файлов аргументами командной строки (`secondlook.exe a.jpg b.jpg`).
+- Анимация заставки при запуске и плавная карточка состояния при декодировании изображений.
+
+Горячие клавиши: `Ctrl+O` — открыть кадр, `F` — поменять A и B местами, удерживать `Space` — временно показать B. Поддерживаются JPG, PNG, WEBP, TIFF, BMP.
+
+### Как считаются метрики
+
+- **Экспозиция (EV)** — насколько средняя яркость кадра отличается от эталонного средне-серого (18% отражения света). Яркость усредняется в линейном свете (как реальный свет, а не закодированные пиксели sRGB). `0 EV` — нейтральная экспозиция, `+1 EV` — вдвое светлее, `−1 EV` — вдвое темнее.
+- **Провалы теней (%)** — доля пикселей, которые уперлись в чистый чёрный и потеряли детали (слева на гистограмме). Небольшой процент в тёмных областях нормален; при высоком проценте программа подсказывает поднять тени.
+- **Пересветы (%)** — доля выжженных в чистый белый пикселей, где уже не вернуть детали светов (справа на гистограмме). Треугольники по углам гистограммы загораются, когда таких пикселей много.
+- **Баланс белого** — тёплый, нейтральный или холодный. Считается не по всему кадру подряд (красное платье или синее небо сбивали бы оценку), а только по почти серым и белым участкам средней яркости. Если таких участков почти нет, программа честно помечает оценку как приблизительную.
+- **Контраст** — разброс яркости между тенями и светами (стандартное отклонение). Небольшие значения означают мягкую, «плоскую» картинку, большие — жёсткий контраст.
+- **Насыщенность (%)** — средняя чистота/плотность цвета от 0% (чёрно-белое фото) до 100% (максимально насыщенные цвета).
+
+### Как работает режим «Разница»
+
+Режим отвечает на вопрос: «Какие именно пиксели изменились между версией A и версией B?».
+
+1. Оба кадра приводятся к одинаковому размеру с длинной стороной около 1024 пикселей — чтобы расчёт был быстрым.
+2. Для каждого пикселя берётся модуль разницы по цветовым каналам: `|B − A|`.
+3. Пиксели с одинаковым цветом дают `0` — на экране они чёрные. Чем сильнее кадр B отличается от A в этом месте, тем ярче и белее пятно.
+4. Переключатель **усиления (`1×`–`16×`)** просто умножает яркость этой карты разницы, чтобы мелкие изменения тона, цвета или мягкости кожи стали заметны глазу.
+
+Как пользоваться: открывай исходный кадр и его отредактированную версию и смотри карту разницы — пятна точно покажут области ретуши, локальной коррекции или сдвига цвета. Карта разницы не говорит «лучше или хуже» сама по себе, она показывает *где* и *насколько сильно* есть отличия; «лучше/хуже» оценивай глазами в режимах «Рядом» и «Шторка» и по метрикам снизу. Для двух разных снимков сцены не совпадают, поэтому разница светится почти по всему кадру — это нормально.
 
 ## Запуск готовой программы (Windows)
 
@@ -43,10 +68,33 @@ It helps review exposure, white balance/warmth, and contrast, and compare two ve
 
 ### Features
 
-- Frame feedback on exposure, warmth, and contrast.
-- Side-by-side frame comparison with quick A/B swap (`F` key or `<->` button).
-- Multi-file selection with parallel background decoding (non-blocking UI).
-- Animated splash screen and smooth decoding overlay.
+- Highlight and shadow clipping overlay on the image: red for clipped highlights and blue for crushed shadows (Lightroom-style). Separate checkboxes in the right panel, `J` toggles both. Hold-to-peek keys `K` (highlights) and `L` (shadows) temporarily invert the overlay state while held. Keys are physical-position mapped, so they work with non-English layouts.
+- Frame feedback: linear-light exposure (EV from 0.18 middle gray), highlight/shadow clipping percentages, white balance estimated on neutral areas (colorful clothes do not skew it), contrast, saturation, and RGB histograms with clipping indicators.
+- Compare two shots with analysis of both right below the images plus a "what changed (B − A)" delta summary (brightness, warmth, contrast, saturation, clipping).
+- Three compare views: **Side by side**, **Wipe** (draggable split handle), and **Difference** (amplified 1x–16x pixel difference for spotting retouching and detail loss).
+- Mouse-wheel zoom and panning with sync option (double-click resets to 100%), `F` to swap A/B, hold `Space` to peek at frame B in single view.
+- Drag-and-drop files into the window (two files go straight to A and B, one file with `Shift` goes to B), multi-file picker, parallel background decoding of up to 3 files with EXIF orientation support, command-line file arguments (`secondlook.exe a.jpg b.jpg`).
+- Animated splash screen and smooth decoding overlay card.
+
+Shortcuts: `Ctrl+O` open frame, `F` swap A/B, hold `Space` to peek at B. Supported formats: JPG, PNG, WEBP, TIFF, BMP.
+
+### How the metrics work
+
+- **Exposure (EV)** — how far the average brightness deviates from 18% middle gray, averaged in linear light (not gamma-encoded sRGB). `0 EV` is on reference, `+1 EV` is twice as bright, `−1 EV` is twice as dark.
+- **Shadow clipping (%)** — percentage of pixels pushed to pure black where shadow detail is lost (left edge of the histogram).
+- **Highlights (%)** — percentage of pixels clipped to pure white where highlight detail is gone (right edge of the histogram). Corner triangles light up when clipping is noticeable.
+- **White balance** — warm, neutral, or cool. Estimated only from near-neutral gray/white areas (midtones to highlights with low saturation), so a red dress or blue sky does not fool it. When few neutral pixels exist, the estimate is marked approximate.
+- **Contrast** — spread of brightness (standard deviation). Lower values mean a softer/flatter look, higher values a punchier one.
+- **Saturation (%)** — mean color saturation from 0% (black and white) to 100% (fully saturated colors).
+
+### How Difference mode works
+
+1. Both images are resized to a common size with a long edge of ~1024 pixels for speed.
+2. For each pixel we compute the absolute per-channel difference: `|B − A|`.
+3. Identical pixels become pure black. The more pixels changed in tone or color, the brighter the spot.
+4. The gain buttons (`1×`–`16×`) multiply the brightness of the difference map so subtle grading, skin retouching, or local edits become easy to see.
+
+Use it on two versions of the *same* frame (original vs edited) to locate edits and check detail retention. It highlights *where* and *how strongly* pixels differ — judge whether a change is an improvement visually in Side-by-side or Wipe mode and with the metrics panel below. Comparing two unrelated photos lights up the whole frame, which is expected.
 
 ### Running a prebuilt binary (Windows)
 
