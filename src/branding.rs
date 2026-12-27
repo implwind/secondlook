@@ -11,6 +11,7 @@ const BACKGROUND: Color32 = Color32::from_rgb(11, 15, 21);
 const INK: Color32 = Color32::from_rgb(245, 245, 245);
 const MUTED: Color32 = Color32::from_rgb(125, 140, 151);
 const ACCENT: Color32 = Color32::from_rgb(0xa2, 0x84, 0xdb);
+const TILE_BG: Color32 = Color32::from_rgb(0x21, 0x16, 0x2f);
 const TITLE: &str = "secondlook";
 
 fn smoothstep(value: f32) -> f32 {
@@ -51,7 +52,7 @@ fn glyph_paths(rect: Rect, scale: f32) -> [Vec<Pos2>; 2] {
     let sp = |x: f32, y: f32| {
         point(
             rect,
-            44.0 + (x - 44.0) * 0.99,
+            42.5 + (x - 44.0) * 0.80,
             79.0 + (y - 79.0) * 0.72,
             scale,
         )
@@ -144,19 +145,31 @@ fn paint_path(painter: &Painter, points: &[Pos2], progress: f32, width: f32, col
 
 pub fn paint_mark(painter: &Painter, rect: Rect, opacity: f32, assembly: f32) {
     let scale = rect.width().min(rect.height()) / 112.0;
+    let tile_in = smoothstep(assembly / 0.35);
+    painter.rect_filled(
+        rect,
+        22.0 * scale,
+        TILE_BG.gamma_multiply(opacity * tile_in),
+    );
+    painter.rect_stroke(
+        rect.shrink(3.0 * scale),
+        19.0 * scale,
+        Stroke::new(1.5 * scale, ACCENT.gamma_multiply(opacity * 0.85 * tile_in)),
+        egui::StrokeKind::Inside,
+    );
     let [s, l] = glyph_paths(rect, scale);
     paint_path(
         painter,
         &s,
         smoothstep(assembly / 0.68),
-        4.2 * scale,
-        INK.gamma_multiply(opacity),
+        8.8 * scale,
+        ACCENT.gamma_multiply(opacity),
     );
     paint_path(
         painter,
         &l,
         smoothstep((assembly - 0.35) / 0.65),
-        4.2 * scale,
+        8.8 * scale,
         ACCENT.gamma_multiply(opacity),
     );
 }
@@ -236,7 +249,7 @@ pub fn paint_background_details(painter: &Painter, screen: Rect, elapsed: f32, o
     }
 }
 
-pub fn paint_splash(ctx: &egui::Context, elapsed: f32) {
+pub fn paint_splash(ctx: &egui::Context, elapsed: f32, lang: crate::settings::Language) {
     let screen = ctx.content_rect();
     egui::Area::new(egui::Id::unique("secondlook_splash"))
         .order(egui::Order::Foreground)
@@ -350,7 +363,7 @@ pub fn paint_splash(ctx: &egui::Context, elapsed: f32) {
             painter.text(
                 pos2(center.x, center.y + 111.0 * unit),
                 Align2::CENTER_CENTER,
-                "секундочку, открываю",
+                crate::i18n::tr(lang, "splash_tagline"),
                 FontId::proportional(15.0 * unit),
                 MUTED.gamma_multiply(opacity * tagline_intro * 0.85),
             );
@@ -393,7 +406,7 @@ pub fn paint_splash(ctx: &egui::Context, elapsed: f32) {
             painter.text(
                 pos2(center.x, screen.bottom() - 47.0),
                 Align2::CENTER_CENTER,
-                "Клик или любая клавиша — пропустить",
+                crate::i18n::tr(lang, "splash_skip"),
                 FontId::proportional(12.0),
                 MUTED.gamma_multiply(opacity * intro * 0.8),
             );
@@ -444,15 +457,23 @@ pub fn app_icon() -> IconData {
                 (x as f32 + 0.5) * 112.0 / size as f32,
                 (y as f32 + 0.5) * 112.0 / size as f32,
             );
-            let outer = rounded_rect_distance(p.x, p.y, pos2(56.0, 56.0), Vec2::splat(54.0), 18.0);
+            let outer = rounded_rect_distance(p.x, p.y, pos2(56.0, 56.0), Vec2::splat(54.0), 22.0);
             let alpha = fill_coverage(outer);
             let mut rgb = [
-                BACKGROUND.r() as f32,
-                BACKGROUND.g() as f32,
-                BACKGROUND.b() as f32,
+                TILE_BG.r() as f32,
+                TILE_BG.g() as f32,
+                TILE_BG.b() as f32,
             ];
-            blend(&mut rgb, INK, stroke_coverage(path_distance(p, &s), 4.2));
-            blend(&mut rgb, ACCENT, stroke_coverage(path_distance(p, &l), 4.2));
+            let border_d = rounded_rect_distance(
+                p.x,
+                p.y,
+                pos2(56.0, 56.0),
+                Vec2::splat(50.5),
+                18.5,
+            );
+            blend(&mut rgb, ACCENT, stroke_coverage(border_d, 0.75) * 0.85);
+            blend(&mut rgb, ACCENT, stroke_coverage(path_distance(p, &s), 4.4));
+            blend(&mut rgb, ACCENT, stroke_coverage(path_distance(p, &l), 4.4));
 
             let index = ((y * size + x) * 4) as usize;
             rgba[index] = rgb[0].round() as u8;

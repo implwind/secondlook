@@ -2,9 +2,11 @@
 
 mod analysis;
 mod branding;
+mod i18n;
 mod loading;
 mod logging;
 mod raw_support;
+mod settings;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -21,8 +23,10 @@ use eframe::egui::{
 use image::{DynamicImage, ImageDecoder, RgbaImage};
 
 use analysis::{
-    ACCENT, Feedback, INK, MUTED, draw_analysis_card, draw_delta_panel, paint_histogram,
+    ACCENT, ALERT, Feedback, INK, MUTED, draw_analysis_card, draw_delta_panel, paint_histogram,
 };
+use i18n::{tr, trf};
+use settings::{AppSettings, Language};
 
 const MAX_PREVIEW_SIDE: u32 = 2048;
 const GRAY_MAX_SIDE: u32 = 1280;
@@ -202,7 +206,11 @@ enum WorkerMsg {
         slot_second: bool,
         req_id: u64,
     },
-    Failed(String),
+    Failed {
+        path: PathBuf,
+        err: String,
+        panicked: bool,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -344,39 +352,154 @@ fn ctx_menu_points_to_current_exe() -> bool {
     true
 }
 
-fn ctx_menu_set_registered(register: bool) -> Result<(), String> {
+fn ctx_menu_label_matches(lang: Language) -> bool {
+    let key = ctx_menu_key(".jpg");
+    match reg_command(&["query", &key, "/ve"]).output() {
+        Ok(out) if out.status.success() => {
+            String::from_utf8_lossy(&out.stdout).contains(tr(lang, "st_ctx_menu_label"))
+        }
+        _ => false,
+    }
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn hkcu_subkey(subkey: &str) -> String {
+    format!("Software\\Classes\\{subkey}")
+}
+
+fn win_reg_set_string(subkey: &str, name: &str, value: &str) -> Result<(), String> {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegCreateKeyExW(
+            hkey: isize,
+            subkey: *const u16,
+            reserved: u32,
+            class: *mut u16,
+            options: u32,
+            sam: u32,
+            sa: *mut core::ffi::c_void,
+            result: *mut isize,
+            disposition: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: isize,
+            name: *const u16,
+            reserved: u32,
+            ty: u32,
+            data: *const u8,
+            data_len: u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+    const HKCU: isize = 0x8000_0001u32 as i32 as isize;
+    const KEY_WRITE: u32 = 0x2_0006;
+
+    let mut prefix = String::new();
+    for part in subkey.split('\\') {
+        if !prefix.is_empty() {
+            prefix.push('\\');
+        }
+        prefix.push_str(part);
+        let prefix_w = to_wide(&prefix);
+        let mut level_handle: isize = 0;
+        let rc = unsafe {
+            RegCreateKeyExW(
+                HKCU,
+                prefix_w.as_ptr(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                KEY_WRITE,
+                std::ptr::null_mut(),
+                &mut level_handle,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!("RegCreateKeyExW({prefix}) failed: код {rc}"));
+        }
+        unsafe { RegCloseKey(level_handle) };
+    }
+    let mut handle: isize = 0;
+    let path_w = to_wide(subkey);
+    let rc = unsafe {
+        RegCreateKeyExW(
+            HKCU,
+            path_w.as_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            KEY_WRITE,
+            std::ptr::null_mut(),
+            &mut handle,
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != 0 {
+        return Err(format!("RegCreateKeyExW({subkey}) failed: код {rc}"));
+    }
+    let name_w = to_wide(name);
+    let val_w = to_wide(value);
+    let rc2 = unsafe {
+        RegSetValueExW(
+            handle,
+            name_w.as_ptr(),
+            0,
+            1,
+            val_w.as_ptr() as *const u8,
+            (val_w.len() * 2) as u32,
+        )
+    };
+    unsafe { RegCloseKey(handle) };
+    if rc2 != 0 {
+        return Err(format!("RegSetValueExW({subkey}) failed: код {rc2}"));
+    }
+    Ok(())
+}
+
+fn win_reg_delete_tree(subkey: &str) {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegDeleteTreeW(hkey: isize, subkey: *const u16) -> i32;
+    }
+    const HKCU: isize = 0x8000_0001u32 as i32 as isize;
+    let path_w = to_wide(subkey);
+    unsafe {
+        RegDeleteTreeW(HKCU, path_w.as_ptr());
+    }
+}
+
+fn ctx_menu_set_registered(register: bool, lang: Language) -> Result<(), String> {
+    let exts = raw_support::ctx_menu_exts();
     if register {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let exe_str = exe.to_string_lossy().replace('/', "\\");
         let icon_val = format!("\"{exe_str}\"");
         let cmd_val = format!("\"{exe_str}\" \"%1\"");
+        let menu_label = tr(lang, "st_ctx_menu_label");
 
-        for ext in raw_support::ctx_menu_exts() {
-            let key = ctx_menu_key(&ext);
-            let cmd_key = format!("{key}\\command");
-            let multi = ["add", &key, "/v", "MultiSelectModel", "/t", "REG_SZ", "/d", "Player", "/f"];
-            let steps: [&[&str]; 4] = [
-                &["add", &key, "/ve", "/t", "REG_SZ", "/d", "Открыть с помощью secondlook", "/f"],
-                &["add", &key, "/v", "Icon", "/t", "REG_SZ", "/d", &icon_val, "/f"],
-                &multi,
-                &["add", &cmd_key, "/ve", "/t", "REG_SZ", "/d", &cmd_val, "/f"],
-            ];
-            for args in steps.iter() {
-                let out = reg_command(args)
-                    .output()
-                    .map_err(|e| format!("Не удалось запустить reg.exe: {e}"))?;
-                if !out.status.success() {
-                    return Err(format!(
-                        "Ошибка записи реестра: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    ));
-                }
-            }
+        for ext in exts {
+            let sub = hkcu_subkey(&format!(
+                "SystemFileAssociations\\{ext}\\shell\\secondlook"
+            ));
+            win_reg_set_string(&sub, "", menu_label)?;
+            win_reg_set_string(&sub, "Icon", &icon_val)?;
+            win_reg_set_string(&sub, "MultiSelectModel", "Player")?;
+            win_reg_set_string(&format!("{sub}\\command"), "", &cmd_val)?;
         }
     } else {
-        for ext in raw_support::ctx_menu_exts() {
-            let key = ctx_menu_key(&ext);
-            let _ = reg_command(&["delete", &key, "/f"]).output();
+        for ext in exts {
+            let sub = hkcu_subkey(&format!(
+                "SystemFileAssociations\\{ext}\\shell\\secondlook"
+            ));
+            win_reg_delete_tree(&sub);
         }
     }
     notify_shell_assoc_changed();
@@ -396,6 +519,98 @@ fn notify_shell_assoc_changed() {
     }
 }
 
+enum AppStatus {
+    Initial,
+    LoadingOne,
+    LoadingB,
+    LoadingTwo,
+    BadDrop,
+    Loaded {
+        name: String,
+        w: u32,
+        h: u32,
+        partial: bool,
+    },
+    ColorCopied(String),
+    DecodeFailed {
+        name: String,
+        err: String,
+    },
+    DecodePanic {
+        name: String,
+    },
+    ThreadError(String),
+}
+
+impl AppStatus {
+    fn text(&self, lang: Language) -> String {
+        match self {
+            Self::Initial => tr(lang, "st_initial").to_string(),
+            Self::LoadingOne => tr(lang, "st_load_one").to_string(),
+            Self::LoadingB => tr(lang, "st_load_b").to_string(),
+            Self::LoadingTwo => tr(lang, "st_load_two").to_string(),
+            Self::BadDrop => tr(lang, "st_bad_drop").to_string(),
+            Self::Loaded {
+                name,
+                w,
+                h,
+                partial,
+            } => {
+                let key = if *partial {
+                    "st_loaded_partial"
+                } else {
+                    "st_loaded"
+                };
+                trf(
+                    lang,
+                    key,
+                    &[
+                        ("name", name),
+                        ("w", &w.to_string()),
+                        ("h", &h.to_string()),
+                    ],
+                )
+            }
+            Self::ColorCopied(hex) => trf(lang, "st_color_copied", &[("hex", hex)]),
+            Self::DecodeFailed { name, err } => trf(
+                lang,
+                "st_decode_failed",
+                &[("name", name), ("err", err)],
+            ),
+            Self::DecodePanic { name } => trf(lang, "st_decode_panic", &[("name", name)]),
+            Self::ThreadError(err) => trf(lang, "st_thread_err", &[("err", err)]),
+        }
+    }
+}
+
+enum SettingsNote {
+    ResetDone,
+    ConfigDeleted(usize),
+    ConfigError(String),
+    CtxAdded,
+    CtxRemoved,
+    CtxError(String),
+}
+
+impl SettingsNote {
+    fn is_error(&self) -> bool {
+        matches!(self, Self::ConfigError(_) | Self::CtxError(_))
+    }
+
+    fn text(&self, lang: Language) -> String {
+        match self {
+            Self::ResetDone => tr(lang, "reset_done").to_string(),
+            Self::ConfigDeleted(n) => {
+                trf(lang, "del_cfg_done", &[("n", &n.to_string())])
+            }
+            Self::ConfigError(e) => trf(lang, "del_cfg_err", &[("err", e)]),
+            Self::CtxAdded => tr(lang, "ctx_note_added").to_string(),
+            Self::CtxRemoved => tr(lang, "ctx_note_removed").to_string(),
+            Self::CtxError(e) => trf(lang, "ctx_note_err", &[("err", e)]),
+        }
+    }
+}
+
 struct SecondLookApp {
     shot_a: Option<Shot>,
     shot_b: Option<Shot>,
@@ -406,12 +621,17 @@ struct SecondLookApp {
     wipe_pos: f32,
     view_a: ViewTransform,
     view_b: ViewTransform,
-    sync_zoom: bool,
+    view_diff: ViewTransform,
     clip_hi_overlay: bool,
     clip_sh_overlay: bool,
     bottom_panel_collapsed: bool,
+    right_panel_collapsed: bool,
     ctx_menu_registered: bool,
-    ctx_menu_note: String,
+    settings: AppSettings,
+    settings_open: bool,
+    confirm_delete_until: Option<Instant>,
+    note: Option<SettingsNote>,
+    in_flight_paths: Vec<PathBuf>,
     ipc_listener: Option<TcpListener>,
     ipc_pending_paths: Vec<PathBuf>,
     ipc_flush_at: Option<Instant>,
@@ -419,12 +639,11 @@ struct SecondLookApp {
     slot_gen_b: u64,
     slot_target_a: Option<PathBuf>,
     slot_target_b: Option<PathBuf>,
-    color_probe: bool,
     fullscreen: bool,
     splash_started: Instant,
     splash_done: bool,
     loading_fx: loading::LoadingAnimation,
-    status: String,
+    status: AppStatus,
     picking: bool,
     loading: usize,
     tx: Sender<WorkerMsg>,
@@ -732,8 +951,12 @@ impl SecondLookApp {
         cc.egui_ctx.all_styles_mut(|style| {
             style.interaction.selectable_labels = false;
             style.interaction.multi_widget_text_select = false;
+            style.visuals.selection.bg_fill = Color32::from_rgb(0xcd, 0xbd, 0xf0);
+            style.visuals.selection.stroke =
+                egui::Stroke::new(1.0, Color32::from_rgb(0x2b, 0x22, 0x3a));
         });
         let (tx, rx) = mpsc::channel();
+        let settings = AppSettings::load();
         let mut app = Self {
             shot_a: None,
             shot_b: None,
@@ -744,12 +967,18 @@ impl SecondLookApp {
             wipe_pos: 0.5,
             view_a: ViewTransform::default(),
             view_b: ViewTransform::default(),
-            sync_zoom: true,
+            view_diff: ViewTransform::default(),
             clip_hi_overlay: false,
             clip_sh_overlay: false,
             bottom_panel_collapsed: false,
+            right_panel_collapsed: false,
             ctx_menu_registered: ctx_menu_is_registered(),
-            ctx_menu_note: String::new(),
+            splash_done: !settings.beautiful_animations,
+            settings,
+            settings_open: false,
+            confirm_delete_until: None,
+            note: None,
+            in_flight_paths: Vec::new(),
             ipc_listener,
             ipc_pending_paths: Vec::new(),
             ipc_flush_at: None,
@@ -757,12 +986,10 @@ impl SecondLookApp {
             slot_gen_b: 0,
             slot_target_a: None,
             slot_target_b: None,
-            color_probe: true,
             fullscreen: false,
             splash_started: Instant::now(),
-            splash_done: false,
             loading_fx: loading::LoadingAnimation::new(),
-            status: "Открой кадр или перетащи 2 файла для сравнения".to_string(),
+            status: AppStatus::Initial,
             picking: false,
             loading: 0,
             tx,
@@ -776,10 +1003,19 @@ impl SecondLookApp {
             app.ipc_pending_paths = initial_paths;
             app.ipc_flush_at = Some(Instant::now() + Duration::from_millis(280));
         }
-        if app.ctx_menu_registered && !ctx_menu_points_to_current_exe() {
-            let _ = ctx_menu_set_registered(true);
+        if app.ctx_menu_registered
+            && (!ctx_menu_points_to_current_exe()
+                || !ctx_menu_label_matches(app.settings.language))
+        {
+            let _ = ctx_menu_set_registered(true, app.settings.language);
         }
         app
+    }
+
+    fn save_settings(&mut self) {
+        if let Err(e) = self.settings.save() {
+            logging::log(&format!("failed to save settings: {e}"));
+        }
     }
 
     fn start_open(&mut self, prefer_second: bool) {
@@ -788,15 +1024,16 @@ impl SecondLookApp {
         }
         self.picking = true;
         let tx = self.tx.clone();
+        let lang = self.settings.language;
         thread::spawn(move || {
             let all_exts = raw_support::all_dialog_exts();
             let raw_exts: Vec<&str> = raw_support::RAW_EXTS.to_vec();
             let std_exts: Vec<&str> = raw_support::STANDARD_EXTS.to_vec();
             let paths = rfd::FileDialog::new()
-                .add_filter("Все поддерживаемые", &all_exts)
-                .add_filter("RAW камер", &raw_exts)
-                .add_filter("Обычные изображения", &std_exts)
-                .add_filter("Все файлы", &["*"])
+                .add_filter(tr(lang, "dlg_all"), &all_exts)
+                .add_filter(tr(lang, "dlg_raw"), &raw_exts)
+                .add_filter(tr(lang, "dlg_std"), &std_exts)
+                .add_filter(tr(lang, "dlg_any"), &["*"])
                 .pick_files()
                 .unwrap_or_default();
             let _ = tx.send(WorkerMsg::Picked {
@@ -825,8 +1062,11 @@ impl SecondLookApp {
             if slot_second { "B" } else { "A" },
             path.display()
         ));
+        self.in_flight_paths.push(path.clone());
+        self.loading_fx.wake();
         let tx = self.tx.clone();
         let gate = self.gate.clone();
+        let path_on_err = path.clone();
         let spawn_res = thread::Builder::new()
             .name(format!("decode-{}", if slot_second { "B" } else { "A" }))
             .spawn(move || {
@@ -855,10 +1095,11 @@ impl SecondLookApp {
                             started.elapsed(),
                             path.display()
                         ));
-                        let _ = tx.send(WorkerMsg::Failed(format!(
-                            "Не удалось открыть {}: {err}",
-                            path.display()
-                        )));
+                        let _ = tx.send(WorkerMsg::Failed {
+                            path: path.clone(),
+                            err,
+                            panicked: false,
+                        });
                     }
                     Err(payload) => {
                         let pmsg = logging::panic_message(&payload);
@@ -866,17 +1107,19 @@ impl SecondLookApp {
                             "decode PANIC caught req_id={req_id} path={}: {pmsg}",
                             path.display()
                         ));
-                        let _ = tx.send(WorkerMsg::Failed(format!(
-                            "Ошибка декодера при открытии {} (подробности в логе). Программа продолжает работу.",
-                            path.display()
-                        )));
+                        let _ = tx.send(WorkerMsg::Failed {
+                            path: path.clone(),
+                            err: pmsg,
+                            panicked: true,
+                        });
                     }
                 }
             });
         if let Err(err) = spawn_res {
             self.loading = self.loading.saturating_sub(1);
+            self.in_flight_paths.retain(|p| p != &path_on_err);
             logging::log(&format!("decode thread spawn failed: {err}"));
-            self.status = format!("Не удалось запустить поток загрузки: {err}");
+            self.status = AppStatus::ThreadError(err.to_string());
         }
     }
 
@@ -909,8 +1152,7 @@ impl SecondLookApp {
     fn enqueue_paths(&mut self, raw_paths: Vec<PathBuf>, prefer_second: bool) {
         let paths = Self::expand_paths(raw_paths);
         if paths.is_empty() {
-            self.status =
-                "Перетащи JPG, PNG, WEBP, TIFF, BMP или RAW (CR2, CR3, NEF, ARW, DNG и др.)".to_string();
+            self.status = AppStatus::BadDrop;
             return;
         }
         let count = paths.len();
@@ -919,11 +1161,11 @@ impl SecondLookApp {
             self.spawn_decode(path, slot_second);
         }
         self.status = if count >= 2 {
-            "Гружу два кадра параллельно в A и B…".to_string()
+            AppStatus::LoadingTwo
         } else if prefer_second {
-            "Гружу кадр в слот B…".to_string()
+            AppStatus::LoadingB
         } else {
-            "Гружу кадр…".to_string()
+            AppStatus::LoadingOne
         };
     }
 
@@ -1040,6 +1282,366 @@ impl SecondLookApp {
         }
     }
 
+    fn paint_settings(&mut self, ctx: &egui::Context) {
+        let screen = ctx.content_rect();
+        let mut lang = self.settings.language;
+        let title = tr(lang, "set_title");
+
+        egui::Area::new(egui::Id::unique("secondlook_settings_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .default_size(screen.size())
+            .fade_in(false)
+            .show(ctx, |ui| {
+                ui.allocate_rect(screen, Sense::click_and_drag());
+                ui.painter().rect_filled(
+                    screen,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(6, 8, 12, 135),
+                );
+            });
+
+        let mut win_open = true;
+        let mut close_by_us = false;
+        egui::Window::new(title)
+            .id(egui::Id::unique("secondlook_settings_window"))
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .open(&mut win_open)
+            .show(ctx, |ui| {
+                let content_w = 496.0f32;
+                ui.set_width(content_w);
+                ui.spacing_mut().item_spacing.y = 0.0;
+
+                let hrect = snap_center_rect(ui, content_w, 34.0);
+                ui.painter().text(
+                    pos2(hrect.center().x.round(), hrect.center().y.round()),
+                    egui::Align2::CENTER_CENTER,
+                    title,
+                    FontId::proportional(16.0),
+                    Color32::WHITE,
+                );
+                let close_c = pos2(hrect.right() - 18.0, hrect.center().y).round();
+                let close_rect = Rect::from_center_size(close_c, Vec2::splat(24.0));
+                let cresp = ui.interact(
+                    close_rect,
+                    ui.scope_id().with("settings_modal_close_btn"),
+                    Sense::click(),
+                );
+                if cresp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                let xcol = if cresp.hovered() { INK } else { MUTED };
+                let r = 5.0;
+                ui.painter().line_segment(
+                    [close_c - Vec2::splat(r), close_c + Vec2::splat(r)],
+                    Stroke::new(1.5, xcol),
+                );
+                ui.painter().line_segment(
+                    [pos2(close_c.x + r, close_c.y - r), pos2(close_c.x - r, close_c.y + r)],
+                    Stroke::new(1.5, xcol),
+                );
+                if cresp.clicked() {
+                    close_by_us = true;
+                }
+                ui.separator();
+                ui.add_space(10.0);
+                let font_hdr = 12.0;
+                let font_txt = 11.5;
+
+                let mut next_lang = lang;
+                let r = snap_center_rect(ui, content_w, 20.0);
+                ui.put(
+                    r,
+                    egui::Label::new(
+                        egui::RichText::new(tr(lang, "set_lang")).size(font_hdr).color(Color32::WHITE).strong(),
+                    )
+                    .truncate()
+                    .halign(egui::Align::Center),
+                );
+                ui.add_space(4.0);
+                let (lr1, lr2) = pair_row(ui, 150.0, 28.0);
+                if ui
+                    .put(lr1, egui::Button::new("Русский").selected(next_lang == Language::Ru))
+                    .clicked()
+                {
+                    next_lang = Language::Ru;
+                }
+                if ui
+                    .put(lr2, egui::Button::new("English").selected(next_lang == Language::En))
+                    .clicked()
+                {
+                    next_lang = Language::En;
+                }
+                if next_lang != self.settings.language {
+                    self.settings.language = next_lang;
+                    self.save_settings();
+                    lang = next_lang;
+                    logging::log(&format!("language switched to {}", lang.code()));
+                    if self.ctx_menu_registered {
+                        let _ = ctx_menu_set_registered(true, lang);
+                    }
+                }
+
+                ui.add_space(12.0);
+                ui.add(egui::Separator::default().horizontal().shrink(0.0));
+                ui.add_space(12.0);
+
+                let r = snap_center_rect(ui, content_w, 20.0);
+                ui.put(
+                    r,
+                    egui::Label::new(
+                        egui::RichText::new(tr(lang, "set_mode")).size(font_hdr).color(Color32::WHITE).strong(),
+                    )
+                    .truncate()
+                    .halign(egui::Align::Center),
+                );
+                ui.add_space(4.0);
+                let prev_anim = self.settings.beautiful_animations;
+                let (mr1, mr2) = pair_row(ui, 216.0, 28.0);
+                if ui
+                    .put(
+                        mr1,
+                        egui::Button::new(tr(lang, "mode_beautiful"))
+                            .selected(self.settings.beautiful_animations),
+                    )
+                    .clicked()
+                {
+                    self.settings.beautiful_animations = true;
+                }
+                if ui
+                    .put(
+                        mr2,
+                        egui::Button::new(tr(lang, "mode_perf"))
+                            .selected(!self.settings.beautiful_animations),
+                    )
+                    .clicked()
+                {
+                    self.settings.beautiful_animations = false;
+                }
+                if prev_anim != self.settings.beautiful_animations {
+                    self.save_settings();
+                    if !self.settings.beautiful_animations {
+                        self.splash_done = true;
+                    }
+                    logging::log(&format!(
+                        "beautiful_animations set to {}",
+                        self.settings.beautiful_animations
+                    ));
+                }
+                ui.add_space(4.0);
+                let mode_desc = if self.settings.beautiful_animations {
+                    "mode_beautiful_desc"
+                } else {
+                    "mode_perf_desc"
+                };
+                let desc_h = desc_wrapped_height(ui, lang, 496.0, font_txt);
+                let dr = snap_center_rect(ui, content_w, desc_h);
+                ui.put(
+                    dr,
+                    egui::Label::new(egui::RichText::new(tr(lang, mode_desc)).size(font_txt).color(MUTED))
+                        .wrap()
+                        .halign(egui::Align::Center),
+                );
+
+                ui.add_space(12.0);
+                ui.add(egui::Separator::default().horizontal().shrink(0.0));
+                ui.add_space(12.0);
+
+                let r = snap_center_rect(ui, content_w, 20.0);
+                ui.put(
+                    r,
+                    egui::Label::new(
+                        egui::RichText::new(tr(lang, "set_ctx_title")).size(font_hdr).color(Color32::WHITE).strong(),
+                    )
+                    .truncate()
+                    .halign(egui::Align::Center),
+                );
+                ui.add_space(4.0);
+                let r = snap_center_rect(ui, content_w, 18.0);
+                ui.put(
+                    r,
+                    egui::Label::new(
+                        egui::RichText::new(if self.ctx_menu_registered {
+                            tr(lang, "ctx_state_on")
+                        } else {
+                            tr(lang, "ctx_state_off")
+                        })
+                        .size(font_txt)
+                        .color(MUTED),
+                    )
+                    .truncate()
+                    .halign(egui::Align::Center),
+                );
+                ui.add_space(5.0);
+                let ctx_btn_text = if self.ctx_menu_registered {
+                    tr(lang, "ctx_remove_btn")
+                } else {
+                    tr(lang, "ctx_add_btn")
+                };
+                let br = snap_center_rect(ui, 280.0, 28.0);
+                if ui
+                    .put(br, egui::Button::new(ctx_btn_text))
+                    .on_hover_text(tr(lang, "ctx_tip"))
+                    .clicked()
+                {
+                    let target = !self.ctx_menu_registered;
+                    match ctx_menu_set_registered(target, lang) {
+                        Ok(()) => {
+                            self.ctx_menu_registered = ctx_menu_is_registered();
+                            self.note = Some(if self.ctx_menu_registered {
+                                SettingsNote::CtxAdded
+                            } else {
+                                SettingsNote::CtxRemoved
+                            });
+                        }
+                        Err(err) => {
+                            self.note = Some(SettingsNote::CtxError(err));
+                        }
+                    }
+                    self.confirm_delete_until = None;
+                }
+
+                ui.add_space(12.0);
+                ui.add(egui::Separator::default().horizontal().shrink(0.0));
+                ui.add_space(12.0);
+
+                let r = snap_center_rect(ui, content_w, 20.0);
+                ui.put(
+                    r,
+                    egui::Label::new(
+                        egui::RichText::new(tr(lang, "set_tools")).size(font_hdr).color(Color32::WHITE).strong(),
+                    )
+                    .truncate()
+                    .halign(egui::Align::Center),
+                );
+                ui.add_space(6.0);
+
+                let br = snap_center_rect(ui, 280.0, 28.0);
+                let logs_path = logging::log_dir().display().to_string();
+                if ui
+                    .put(br, egui::Button::new(tr(lang, "open_logs_btn")))
+                    .on_hover_text(trf(lang, "open_logs_tip", &[("path", &logs_path)]))
+                    .clicked()
+                {
+                    logging::log("user opened logs folder from settings");
+                    let _ = std::process::Command::new("explorer").arg(logging::log_dir()).spawn();
+                }
+
+                ui.add_space(7.0);
+                let br = snap_center_rect(ui, 280.0, 28.0);
+                if ui
+                    .put(br, egui::Button::new(tr(lang, "reset_btn")))
+                    .on_hover_text(tr(lang, "reset_tip"))
+                    .clicked()
+                {
+                    self.settings = AppSettings::default();
+                    self.splash_done = true;
+                    self.save_settings();
+                    self.confirm_delete_until = None;
+                    lang = self.settings.language;
+                    if self.ctx_menu_registered {
+                        let _ = ctx_menu_set_registered(true, lang);
+                    }
+                    self.note = Some(SettingsNote::ResetDone);
+                    logging::log("settings reset to defaults (saved)");
+                }
+
+                ui.add_space(7.0);
+                if self
+                    .confirm_delete_until
+                    .map(|until| Instant::now() >= until)
+                    .unwrap_or(false)
+                {
+                    self.confirm_delete_until = None;
+                }
+                let confirming = self.confirm_delete_until.is_some();
+                let del_btn = egui::Button::new(
+                    egui::RichText::new(tr(lang, "del_cfg_btn"))
+                        .color(if confirming { ALERT } else { INK }),
+                )
+                .stroke(Stroke::new(
+                    1.0,
+                    if confirming {
+                        ALERT
+                    } else {
+                        Color32::from_rgba_unmultiplied(224, 108, 117, 110)
+                    },
+                ));
+                let cfg_dir_str = settings::config_dir().display().to_string();
+                let br = snap_center_rect(ui, 280.0, 28.0);
+                if ui
+                    .put(br, del_btn)
+                    .on_hover_text(trf(lang, "del_cfg_tip", &[("path", &cfg_dir_str)]))
+                    .clicked()
+                {
+                    if confirming {
+                        self.confirm_delete_until = None;
+                        match AppSettings::delete_all_files() {
+                            Ok(n) => {
+                                self.settings = AppSettings::default();
+                                self.splash_done = true;
+                                lang = self.settings.language;
+                                self.note = Some(SettingsNote::ConfigDeleted(n));
+                                logging::log(&format!(
+                                    "deleted {n} config files; in-memory settings reset without saving"
+                                ));
+                            }
+                            Err(e) => {
+                                logging::log(&format!("config delete failed: {e}"));
+                                self.note = Some(SettingsNote::ConfigError(e.to_string()));
+                            }
+                        }
+                    } else {
+                        self.confirm_delete_until = Some(Instant::now() + Duration::from_secs(4));
+                        self.note = None;
+                    }
+                }
+
+                if confirming {
+                    ctx.request_repaint_after(Duration::from_millis(200));
+                }
+                let note_h = note_slot_height(ui, lang, content_w, confirming, self.note.as_ref(), font_txt);
+                let nr = snap_center_rect(ui, content_w, note_h);
+                let note_line = if confirming {
+                    Some((tr(lang, "del_cfg_confirm").to_string(), ALERT))
+                } else {
+                    self.note
+                        .as_ref()
+                        .map(|n| (n.text(lang), if n.is_error() { ALERT } else { INK }))
+                };
+                if let Some((text, col)) = note_line {
+                    ui.put(
+                        nr,
+                        egui::Label::new(egui::RichText::new(text).size(font_txt).color(col))
+                            .wrap()
+                            .halign(egui::Align::Center),
+                    );
+                }
+
+                ui.add_space(4.0);
+                let cfg_text = trf(
+                    lang,
+                    "config_path_hint",
+                    &[("path", &settings::config_file().display().to_string())],
+                );
+                let cr = snap_center_rect(ui, content_w, 18.0);
+                ui.put(
+                    cr,
+                    egui::Label::new(egui::RichText::new(cfg_text).size(10.5).color(MUTED))
+                        .truncate(),
+                );
+            });
+
+        if !win_open || close_by_us {
+            self.settings_open = false;
+            self.confirm_delete_until = None;
+        }
+    }
+
     fn poll_workers(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
@@ -1056,6 +1658,8 @@ impl SecondLookApp {
                     req_id,
                 } => {
                     self.loading = self.loading.saturating_sub(1);
+                    self.in_flight_paths
+                        .retain(|p| p != &decoded.source_path);
                     let current_gen = if slot_second {
                         self.slot_gen_b
                     } else {
@@ -1130,16 +1734,11 @@ impl SecondLookApp {
                         source_path: decoded.source_path,
                         feedback: decoded.feedback,
                     };
-                    self.status = if decoded.partial_raw {
-                        format!(
-                            "Загружен {} ({}×{}) — RAW прочитан частично, часть данных повреждена",
-                            shot.name, shot.original_size.0, shot.original_size.1
-                        )
-                    } else {
-                        format!(
-                            "Загружен {} ({}×{})",
-                            shot.name, shot.original_size.0, shot.original_size.1
-                        )
+                    self.status = AppStatus::Loaded {
+                        name: shot.name.clone(),
+                        w: shot.original_size.0,
+                        h: shot.original_size.1,
+                        partial: decoded.partial_raw,
                     };
                     if slot_second {
                         self.shot_b = Some(shot);
@@ -1148,11 +1747,29 @@ impl SecondLookApp {
                         self.shot_a = Some(shot);
                     }
                     self.diff_cache = None;
+                    self.view_diff.reset();
                 }
-                WorkerMsg::Failed(text) => {
-                    logging::log(&format!("WorkerMsg::Failed: {text}"));
+                WorkerMsg::Failed {
+                    path,
+                    err,
+                    panicked,
+                } => {
+                    logging::log(&format!(
+                        "WorkerMsg::Failed path={} err={}",
+                        path.display(),
+                        err
+                    ));
                     self.loading = self.loading.saturating_sub(1);
-                    self.status = text;
+                    self.in_flight_paths.retain(|p| p != &path);
+                    let name = path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    self.status = if panicked {
+                        AppStatus::DecodePanic { name }
+                    } else {
+                        AppStatus::DecodeFailed { name, err }
+                    };
                 }
             }
         }
@@ -1160,6 +1777,129 @@ impl SecondLookApp {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
+}
+
+fn painter_tab_width(ui: &egui::Ui, text: &str) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text.to_string(), FontId::proportional(11.5), INK)
+        .size()
+        .x
+        + 52.0
+}
+
+fn desc_wrapped_height(ui: &egui::Ui, lang: Language, w: f32, size: f32) -> f32 {
+    let f = FontId::proportional(size);
+    let mut max_h = 18.0f32;
+    for key in ["mode_beautiful_desc", "mode_perf_desc"] {
+        let text = match lang {
+            Language::Ru => tr(Language::Ru, key),
+            Language::En => tr(Language::En, key),
+        };
+        let g = ui.painter().layout(text.to_string(), f.clone(), MUTED, w);
+        max_h = max_h.max(g.size().y);
+    }
+    // also cover the other language so language toggle does not jump the window
+    let other = match lang {
+        Language::Ru => Language::En,
+        Language::En => Language::Ru,
+    };
+    for key in ["mode_beautiful_desc", "mode_perf_desc"] {
+        let g = ui.painter().layout(tr(other, key).to_string(), f.clone(), MUTED, w);
+        max_h = max_h.max(g.size().y);
+    }
+    (max_h + 4.0).ceil()
+}
+
+fn note_slot_height(ui: &egui::Ui, lang: Language, w: f32, confirming: bool, note: Option<&SettingsNote>, size: f32) -> f32 {
+    let f = FontId::proportional(size);
+    let text = if confirming {
+        tr(lang, "del_cfg_confirm").to_string()
+    } else if let Some(n) = note {
+        n.text(lang)
+    } else {
+        return 12.0;
+    };
+    let g = ui.painter().layout(text, f, MUTED, w);
+    (g.size().y + 8.0).ceil().max(20.0)
+}
+
+fn paint_gear_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
+    let c = center.round();
+    for i in 0..8 {
+        let angle = i as f32 * std::f32::consts::TAU / 8.0;
+        let dir = Vec2::angled(angle);
+        painter.line_segment(
+            [c + dir * 3.6, c + dir * 5.5],
+            Stroke::new(2.2, color),
+        );
+    }
+    painter.circle_stroke(c, 3.2, Stroke::new(2.3, color));
+}
+
+fn settings_button_at(ui: &egui::Ui, rect: Rect, label: &str) -> egui::Response {
+    let rect = Rect::from_min_size(rect.min.round(), rect.size());
+    let resp = ui.interact(rect, ui.scope_id().with("top_settings_btn"), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let font = FontId::proportional(12.5);
+    let text_color = Color32::from_rgb(178, 183, 192);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, text_color);
+    let bg = if resp.hovered() {
+        Color32::from_rgb(40, 42, 49)
+    } else {
+        Color32::from_rgb(31, 33, 38)
+    };
+    let border = if resp.hovered() {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+    };
+    ui.painter().rect_filled(rect, 6.0, bg);
+    ui.painter().rect_stroke(rect, 6.0, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    let icon_color = if resp.hovered() {
+        Color32::from_rgb(195, 199, 208)
+    } else {
+        Color32::from_rgb(152, 157, 166)
+    };
+    let icon_c = pos2(rect.left() + 13.0, rect.center().y).round();
+    paint_gear_icon(ui.painter(), icon_c, icon_color);
+    let text_pos = pos2(rect.left() + 23.0, rect.center().y - galley.size().y * 0.5).round();
+    ui.painter().galley(text_pos, galley, text_color);
+    resp
+}
+
+fn snap_center_rect(ui: &mut egui::Ui, w: f32, h: f32) -> Rect {
+    let avail = ui.available_rect_before_wrap();
+    let w = w.round();
+    let h = h.round();
+    let x = (avail.left() + (avail.width() - w) * 0.5).round();
+    let y = avail.top().round();
+    let r = Rect::from_min_size(pos2(x, y), Vec2::new(w, h));
+    ui.allocate_rect(r, Sense::hover());
+    r
+}
+
+fn pair_row(ui: &mut egui::Ui, bw: f32, bh: f32) -> (Rect, Rect) {
+    let bw = bw.round();
+    let bh = bh.round();
+    let gap = 10.0;
+    let row = snap_center_rect(ui, bw * 2.0 + gap, bh);
+    let r1 = Rect::from_min_size(row.min, Vec2::new(bw, bh));
+    let r2 = Rect::from_min_size(pos2(row.min.x + bw + gap, row.min.y), Vec2::new(bw, bh));
+    (r1, r2)
+}
+
+fn loading_op_text(lang: Language, paths: &[PathBuf]) -> String {
+    let any_raw = paths.iter().any(|p| raw_support::is_raw_path(p));
+    let key = if any_raw {
+        "op_raw"
+    } else if paths.len() >= 2 {
+        "op_images"
+    } else {
+        "op_image"
+    };
+    tr(lang, key).to_string()
 }
 
 impl Drop for SecondLookApp {
@@ -1198,6 +1938,10 @@ impl eframe::App for SecondLookApp {
         }
         self.poll_workers(&ctx);
 
+        let lang = self.settings.language;
+        if !self.settings.beautiful_animations {
+            self.splash_done = true;
+        }
         if !self.splash_done {
             let elapsed = self.splash_started.elapsed().as_secs_f32();
             if elapsed >= branding::SPLASH_DURATION_SECONDS {
@@ -1215,7 +1959,7 @@ impl eframe::App for SecondLookApp {
                     ctx.request_repaint();
                     return;
                 }
-                branding::paint_splash(&ctx, elapsed);
+                branding::paint_splash(&ctx, elapsed, lang);
                 ctx.request_repaint();
                 if elapsed < branding::SPLASH_HOLD_SECONDS {
                     return;
@@ -1224,10 +1968,19 @@ impl eframe::App for SecondLookApp {
         }
 
         let dt = ctx.input(|input| input.stable_dt).min(0.05);
-        self.loading_fx.update(self.loading > 0, dt, self.loading);
-        let loading_amount = self.loading_fx.amount();
+        self.loading_fx.update(
+            self.loading > 0,
+            dt,
+            self.loading,
+            self.settings.beautiful_animations,
+        );
+        let loading_amount = if self.settings.beautiful_animations {
+            self.loading_fx.amount()
+        } else {
+            0.0
+        };
 
-        if self.shot_a.is_some() && self.shot_b.is_some() {
+        if !self.settings_open && self.shot_a.is_some() && self.shot_b.is_some() {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F)) {
                 std::mem::swap(&mut self.shot_a, &mut self.shot_b);
                 self.diff_cache = None;
@@ -1241,15 +1994,16 @@ impl eframe::App for SecondLookApp {
         }) {
             self.start_open(false);
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::J)) {
+        if !self.settings_open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::J)) {
             let next = !(self.clip_hi_overlay || self.clip_sh_overlay);
             self.clip_hi_overlay = next;
             self.clip_sh_overlay = next;
         }
-        let space_held = ctx.input_mut(|i| {
-            i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
-            i.key_down(egui::Key::Space)
-        });
+        let space_held = !self.settings_open
+            && ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+                i.key_down(egui::Key::Space)
+            });
 
         let (hovered_files, dropped_paths, shift_held) = ctx.input(|i| {
             (
@@ -1266,17 +2020,28 @@ impl eframe::App for SecondLookApp {
             self.fullscreen = !self.fullscreen;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
         }
-        if self.fullscreen && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            self.fullscreen = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        let escape_pressed =
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if escape_pressed {
+            if self.settings_open {
+                self.settings_open = false;
+                self.confirm_delete_until = None;
+            } else if self.loading_fx.is_visible() {
+                self.loading_fx.dismiss();
+            } else if self.fullscreen {
+                self.fullscreen = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
         }
         let shift_nav = ctx.input(|i| i.modifiers.shift);
-        let nav_left = ctx.input(|i| {
-            i.events.iter().any(|ev| matches!(ev, egui::Event::Key { key: egui::Key::ArrowLeft, pressed: true, repeat: false, .. }))
-        });
-        let nav_right = ctx.input(|i| {
-            i.events.iter().any(|ev| matches!(ev, egui::Event::Key { key: egui::Key::ArrowRight, pressed: true, repeat: false, .. }))
-        });
+        let nav_left = !self.settings_open
+            && ctx.input(|i| {
+                i.events.iter().any(|ev| matches!(ev, egui::Event::Key { key: egui::Key::ArrowLeft, pressed: true, repeat: false, .. }))
+            });
+        let nav_right = !self.settings_open
+            && ctx.input(|i| {
+                i.events.iter().any(|ev| matches!(ev, egui::Event::Key { key: egui::Key::ArrowRight, pressed: true, repeat: false, .. }))
+            });
         ctx.input_mut(|i| {
             i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft);
             i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight);
@@ -1288,117 +2053,280 @@ impl eframe::App for SecondLookApp {
         } else if nav_right {
             self.navigate_folder(true, shift_nav);
         }
-        let copy_requested = self.color_probe
+        let copy_requested = self.settings.color_probe
+            && !self.settings_open
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::C));
 
         let (hold_hi, hold_sh) = ctx.input(|i| {
-            (i.key_down(egui::Key::K), i.key_down(egui::Key::L))
+            if self.settings_open {
+                (false, false)
+            } else {
+                (i.key_down(egui::Key::K), i.key_down(egui::Key::L))
+            }
         });
-        if !dropped_paths.is_empty() {
+        if !dropped_paths.is_empty() && !self.settings_open {
             self.enqueue_paths(dropped_paths, shift_held);
         }
 
         egui::Panel::top("top").show(root_ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::hover());
-                branding::paint_mark(ui.painter(), logo_rect.shrink(2.0).translate(Vec2::new(0.0, 2.0)), 1.0, 1.0);
-                ui.heading("secondlook");
-                ui.separator();
+            let lang_now = self.settings.language;
+            let label = tr(lang_now, "settings");
+            let tw = ui
+                .painter()
+                .layout_no_wrap(label.to_string(), FontId::proportional(12.5), INK)
+                .size()
+                .x;
+            let sb_w = (tw + 34.0).round();
+            let sb_h = 26.0f32;
+            let avail = ui.available_rect_before_wrap();
+            let sb_x = (avail.right() - sb_w - 4.0).round();
+            let sb_y = (avail.center().y - sb_h * 0.5).round();
+            let sb_rect = Rect::from_min_size(pos2(sb_x, sb_y), Vec2::new(sb_w, sb_h));
 
-                if ui
-                    .add_enabled(!self.picking, egui::Button::new("Открыть (Ctrl+O)"))
-                    .on_hover_text("Открыть кадр или выбрать сразу 2: первый в A, второй в B. Можно перетаскивать файлы в окно.")
-                    .clicked()
-                {
-                    self.start_open(false);
-                }
-                if ui
-                    .add_enabled(!self.picking, egui::Button::new("Добавить для сравнения"))
-                    .on_hover_text("Одиночный файл попадёт в B. Можно нажать, пока первый кадр ещё грузится")
-                    .clicked()
-                {
-                    self.start_open(true);
-                }
+            let left_max = pos2((sb_x - 10.0).max(avail.left() + 100.0), avail.bottom());
+            let left_rect = Rect::from_min_max(avail.min, left_max);
+            ui.allocate_rect(left_rect, Sense::hover());
+            ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
 
-                if self.shot_b.is_some() {
+                    if ui
+                        .add_enabled(!self.picking, egui::Button::new(tr(lang, "open_btn")))
+                        .on_hover_text(tr(lang, "open_tip"))
+                        .clicked()
+                    {
+                        self.start_open(false);
+                    }
+                    if ui
+                        .add_enabled(!self.picking, egui::Button::new(tr(lang, "add_b_btn")))
+                        .on_hover_text(tr(lang, "add_b_tip"))
+                        .clicked()
+                    {
+                        self.start_open(true);
+                    }
+
+                    if self.shot_b.is_some() {
+                        ui.separator();
+                        ui.checkbox(&mut self.compare_mode, tr(lang, "compare"));
+                        if self.compare_mode {
+                            ui.selectable_value(
+                                &mut self.compare_view,
+                                CompareView::SideBySide,
+                                tr(lang, "view_side"),
+                            )
+                            .on_hover_text(tr(lang, "view_side_tip"));
+                            ui.selectable_value(&mut self.compare_view, CompareView::Wipe, tr(lang, "view_wipe"))
+                                .on_hover_text(tr(lang, "view_wipe_tip"));
+                            ui.selectable_value(
+                                &mut self.compare_view,
+                                CompareView::Difference,
+                                tr(lang, "view_diff"),
+                            )
+                            .on_hover_text(tr(lang, "view_diff_tip"));
+                        }
+                        if ui
+                            .button("<-> A/B (F)")
+                            .on_hover_text(tr(lang, "swap_tip"))
+                            .clicked()
+                        {
+                            std::mem::swap(&mut self.shot_a, &mut self.shot_b);
+                            self.diff_cache = None;
+                        }
+                        if ui
+                            .button("×")
+                            .on_hover_text(tr(lang, "close_b_tip"))
+                            .clicked()
+                        {
+                            self.clear_b();
+                        }
+                        if self.compare_mode && self.compare_view == CompareView::SideBySide {
+                            if ui
+                                .checkbox(&mut self.settings.sync_zoom, tr(lang, "sync_zoom"))
+                                .on_hover_text(tr(lang, "sync_zoom_tip"))
+                                .changed()
+                            {
+                                self.save_settings();
+                            }
+                        }
+                    }
+
                     ui.separator();
-                    ui.checkbox(&mut self.compare_mode, "Сравнение");
-                    if self.compare_mode {
-                        ui.selectable_value(
-                            &mut self.compare_view,
-                            CompareView::SideBySide,
-                            "Рядом",
+                    if self.loading > 0 {
+                        ui.spinner();
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(self.status.text(lang)).size(11.5).color(MUTED),
                         )
-                        .on_hover_text("Два кадра рядом друг с другом");
-                        ui.selectable_value(&mut self.compare_view, CompareView::Wipe, "Шторка")
-                            .on_hover_text("Наложить кадры друг на друга и раздвигать перетаскиваемой шторкой");
-                        ui.selectable_value(
-                            &mut self.compare_view,
-                            CompareView::Difference,
-                            "Разница",
-                        )
-                        .on_hover_text("Показать, где именно пиксели одного кадра отличаются от другого (подробности справа)");
-                    }
-                    if ui
-                        .button("<-> A/B (F)")
-                        .on_hover_text("Поменять кадры A и B местами (клавиша F)")
-                        .clicked()
-                    {
-                        std::mem::swap(&mut self.shot_a, &mut self.shot_b);
-                        self.diff_cache = None;
-                    }
-                    if ui
-                        .button("×")
-                        .on_hover_text("Убрать кадр B и закрыть сравнение")
-                        .clicked()
-                    {
-                        self.clear_b();
-                    }
-                    if self.compare_mode && self.compare_view == CompareView::SideBySide {
-                        ui.checkbox(&mut self.sync_zoom, "Синхронный зум")
-                            .on_hover_text("Масштаб и сдвиг одинаковые сразу для обоих кадров");
-                    }
-                }
-
-                ui.separator();
-                if self.loading > 0 {
-                    ui.spinner();
-                }
-                ui.add(
-                    egui::Label::new(egui::RichText::new(&self.status).size(11.5).color(MUTED))
                         .truncate(),
-                );
+                    );
+                });
             });
+            if settings_button_at(ui, sb_rect, label).clicked() {
+                self.settings_open = !self.settings_open;
+                self.note = None;
+                self.confirm_delete_until = None;
+            }
         });
 
-        egui::Panel::right("feedback")
+        let mut right_expanded = !self.right_panel_collapsed;
+        let mut right_tab_clicked = false;
+        let right_collapsed_panel = egui::Panel::right("right_panel_collapsed")
+            .resizable(false)
+            .exact_size(32.0);
+        let right_expanded_panel = egui::Panel::right("right_panel_expanded")
             .resizable(true)
-            .default_size(330.0)
-            .show(root_ui, |ui| {
+            .default_size(330.0);
+
+        egui::Panel::show_switched(
+            root_ui,
+            &mut right_expanded,
+            right_collapsed_panel,
+            right_expanded_panel,
+            |ui, show_cards| {
+                if !show_cards {
+                    let inner = ui.available_rect_before_wrap();
+                    let handle_rect = Rect::from_center_size(
+                        pos2(inner.center().x.round(), inner.top() + 62.0),
+                        Vec2::new(24.0, 100.0),
+                    );
+                    let resp = ui.interact(
+                        handle_rect,
+                        ui.scope_id().with("right_collapsed_handle"),
+                        Sense::click(),
+                    );
+                    if resp.clicked() {
+                        right_tab_clicked = true;
+                    }
+                    if resp.hovered() {
+                        ctx.set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let painter = ui.painter();
+                    painter.rect_filled(
+                        handle_rect,
+                        9.0,
+                        if resp.hovered() {
+                            Color32::from_rgb(44, 46, 54)
+                        } else {
+                            Color32::from_rgb(33, 35, 41)
+                        },
+                    );
+                    painter.rect_stroke(
+                        handle_rect,
+                        9.0,
+                        Stroke::new(
+                            1.0,
+                            ACCENT.gamma_multiply(if resp.hovered() { 0.85 } else { 0.4 }),
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    let cx = handle_rect.center().x;
+                    let ty = handle_rect.top() + 18.0;
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![pos2(cx - 3.5, ty), pos2(cx + 3.0, ty - 4.5), pos2(cx + 3.0, ty + 4.5)],
+                        ACCENT,
+                        Stroke::NONE,
+                    ));
+                    for idx in 0..3 {
+                        let ly = (handle_rect.top() + 42.0 + idx as f32 * 9.0).round();
+                        painter.line_segment(
+                            [pos2(cx - 5.5, ly), pos2(cx + 5.5, ly)],
+                            Stroke::new(1.8, if idx == 0 { ACCENT } else { INK.gamma_multiply(0.8) }),
+                        );
+                    }
+                    if resp.hovered() {
+                        resp.on_hover_text(tr(lang, "right_expand_tip"));
+                    }
+                    return;
+                }
+
+                let inner = ui.available_rect_before_wrap();
+                let tab_label = tr(lang, "panel_title");
+                let tab_w = painter_tab_width(ui, tab_label);
+                let tab_rect = Rect::from_center_size(
+                    pos2(inner.center().x, inner.top() + 12.0),
+                    Vec2::new(tab_w, 20.0),
+                );
+                let tab_resp = ui.interact(
+                    tab_rect,
+                    ui.scope_id().with("right_drawer_tab"),
+                    Sense::click(),
+                );
+                if tab_resp.clicked() {
+                    right_tab_clicked = true;
+                }
+                if tab_resp.hovered() {
+                    ctx.set_cursor_icon(CursorIcon::PointingHand);
+                }
+                let painter = ui.painter();
+                painter.rect_filled(
+                    tab_rect,
+                    10.0,
+                    if tab_resp.hovered() {
+                        Color32::from_rgb(44, 46, 54)
+                    } else {
+                        Color32::from_rgb(33, 35, 41)
+                    },
+                );
+                painter.rect_stroke(
+                    tab_rect,
+                    10.0,
+                    Stroke::new(
+                        1.0,
+                        ACCENT.gamma_multiply(if tab_resp.hovered() { 0.85 } else { 0.4 }),
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    pos2(tab_rect.left() + 14.0, tab_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    tab_label,
+                    FontId::proportional(11.5),
+                    INK,
+                );
+                let ax = tab_rect.right() - 15.0;
+                let ay = tab_rect.center().y;
+                // Collapse button points right (panel collapses to the right)
+                painter.add(egui::Shape::convex_polygon(
+                    vec![pos2(ax + 3.0, ay), pos2(ax - 3.5, ay - 4.5), pos2(ax - 3.5, ay + 4.5)],
+                    ACCENT,
+                    Stroke::NONE,
+                ));
+                if tab_resp.hovered() {
+                    tab_resp.on_hover_text(tr(lang, "right_collapse_tip"));
+                }
+
+                let content_top = (tab_rect.bottom() + 8.0).round();
+                let content_rect = Rect::from_min_max(
+                    pos2(inner.left(), content_top),
+                    pos2(inner.right(), inner.bottom()),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                ui.heading("Разбор");
+
+                ui.heading(tr(lang, "panel_title"));
                 ui.separator();
                 ui.label(
-                    egui::RichText::new("Подсветка потерянных деталей на кадре")
+                    egui::RichText::new(tr(lang, "clip_section"))
                         .size(11.5)
                         .color(MUTED),
                 );
-                ui.checkbox(&mut self.clip_hi_overlay, "Пересветы")
-                    .on_hover_text(
-                        "Выжженные пересветы (все каналы ≥250 из 255) подсвечиваются красным поверх фото.\nЗажатие K показывает их, пока клавиша нажата (или скрывает, если галочка уже стоит).",
-                    );
-                ui.checkbox(&mut self.clip_sh_overlay, "Провалы теней")
-                    .on_hover_text(
-                        "Проваленные тени (все каналы ≤5 из 255) подсвечиваются синим поверх фото.\nЗажатие L показывает их, пока клавиша нажата (или скрывает, если галочка уже стоит).",
-                    );
+                ui.checkbox(&mut self.clip_hi_overlay, tr(lang, "m_highlights"))
+                    .on_hover_text(tr(lang, "clip_hi_tip"));
+                ui.checkbox(&mut self.clip_sh_overlay, tr(lang, "m_shadows"))
+                    .on_hover_text(tr(lang, "clip_sh_tip"));
                 ui.label(
-                    egui::RichText::new("Зажатие: K — пересветы, L — тени · J — переключить обе")
+                    egui::RichText::new(tr(lang, "clip_hold_hint"))
                         .size(10.5)
                         .color(MUTED),
                 );
-                ui.checkbox(&mut self.color_probe, "Пипетка цвета под курсором")
-                    .on_hover_text("Показывает цвет точки под курсором (RGB, HEX и яркость). Если открыт второй кадр — сравнивает ту же точку в A и B. Клавиша C копирует HEX в буфер.");
+                if ui
+                    .checkbox(&mut self.settings.color_probe, tr(lang, "probe_cb"))
+                    .on_hover_text(tr(lang, "probe_tip"))
+                    .changed()
+                {
+                    self.save_settings();
+                }
                 ui.separator();
 
                 let compare_both = self.compare_mode && self.shot_a.is_some() && self.shot_b.is_some();
@@ -1406,7 +2334,7 @@ impl eframe::App for SecondLookApp {
                     let a = self.shot_a.as_ref().unwrap();
                     let b = self.shot_b.as_ref().unwrap();
                     ui.label(
-                        egui::RichText::new("Подробный разбор каждого кадра и сравнение изменений — в панели снизу")
+                        egui::RichText::new(tr(lang, "compare_panel_hint"))
                             .size(11.5)
                             .color(MUTED),
                     );
@@ -1417,7 +2345,7 @@ impl eframe::App for SecondLookApp {
                         .spacing(Vec2::new(10.0, 5.0))
                         .striped(true)
                         .show(ui, |ui| {
-                            for header in ["Метрика", "A", "B", "B−A"] {
+                            for header in [tr(lang, "grid_metric"), "A", "B", "B−A"] {
                                 ui.label(
                                     egui::RichText::new(header).size(11.5).color(ACCENT).strong(),
                                 );
@@ -1426,19 +2354,19 @@ impl eframe::App for SecondLookApp {
 
                             let rows: [(String, String, String, String); 6] = [
                                 (
-                                    "Экспозиция (EV)".to_string(),
+                                    tr(lang, "m_exposure_ev").to_string(),
                                     format!("{:+.2}", a.feedback.ev_offset()),
                                     format!("{:+.2}", b.feedback.ev_offset()),
                                     format!("{:+.2}", b.feedback.ev_offset() - a.feedback.ev_offset()),
                                 ),
                                 (
-                                    "Баланс белого".to_string(),
+                                    tr(lang, "m_wb").to_string(),
                                     format!("{:.2}", a.feedback.warmth),
                                     format!("{:.2}", b.feedback.warmth),
                                     format!("{:+.2}", b.feedback.warmth - a.feedback.warmth),
                                 ),
                                 (
-                                    "Контраст".to_string(),
+                                    tr(lang, "m_contrast").to_string(),
                                     format!("{:.3}", a.feedback.contrast_std),
                                     format!("{:.3}", b.feedback.contrast_std),
                                     format!(
@@ -1447,7 +2375,7 @@ impl eframe::App for SecondLookApp {
                                     ),
                                 ),
                                 (
-                                    "Насыщенность".to_string(),
+                                    tr(lang, "m_sat").to_string(),
                                     format!("{:.0}%", a.feedback.saturation_mean * 100.0),
                                     format!("{:.0}%", b.feedback.saturation_mean * 100.0),
                                     format!(
@@ -1457,7 +2385,7 @@ impl eframe::App for SecondLookApp {
                                     ),
                                 ),
                                 (
-                                    "Провалы теней".to_string(),
+                                    tr(lang, "m_shadows").to_string(),
                                     format!("{:.2}%", a.feedback.crushed_shadows * 100.0),
                                     format!("{:.2}%", b.feedback.crushed_shadows * 100.0),
                                     format!(
@@ -1467,7 +2395,7 @@ impl eframe::App for SecondLookApp {
                                     ),
                                 ),
                                 (
-                                    "Пересветы".to_string(),
+                                    tr(lang, "m_highlights").to_string(),
                                     format!("{:.2}%", a.feedback.clipped_highlights * 100.0),
                                     format!("{:.2}%", b.feedback.clipped_highlights * 100.0),
                                     format!(
@@ -1487,7 +2415,7 @@ impl eframe::App for SecondLookApp {
                         });
                         ui.add_space(4.0);
                         ui.label(
-                            egui::RichText::new("Столбец «B−A» — насколько кадр B изменился относительно A. Баланс белого здесь — отношение красного канала к синему на нейтральных участках (1.00 — нейтрально).")
+                            egui::RichText::new(tr(lang, "grid_note"))
                                 .size(10.5)
                                 .color(MUTED),
                         );
@@ -1495,19 +2423,19 @@ impl eframe::App for SecondLookApp {
                     if self.compare_view == CompareView::Difference {
                         ui.separator();
                         ui.label(
-                            egui::RichText::new("Как работает «Разница»")
+                            egui::RichText::new(tr(lang, "diff_how_title"))
                                 .size(12.5)
                                 .color(ACCENT)
                                 .strong(),
                         );
                         ui.label(
-                            egui::RichText::new("Для каждого пикселя из яркости кадра B вычитается кадр A и берётся модуль разницы. Где кадры одинаковые — чёрное. Чем сильнее цвет или тон изменился, тем ярче пятно. Оба кадра перед расчётом уменьшаются до ~1024 пикселей.")
+                            egui::RichText::new(tr(lang, "diff_how_body"))
                                 .size(11.0)
                                 .color(INK.gamma_multiply(0.9)),
                         );
                         ui.add_space(6.0);
                         ui.label(
-                            egui::RichText::new("Усиление яркости разницы")
+                            egui::RichText::new(tr(lang, "diff_gain_label"))
                                 .size(12.0)
                                 .color(INK),
                         );
@@ -1518,25 +2446,21 @@ impl eframe::App for SecondLookApp {
                                     g,
                                     format!("{}×", g as u32),
                                 )
-                                .on_hover_text("Умножить яркость пятен разницы для просмотра — помогает увидеть мелкие правки цвета или тона");
+                                .on_hover_text(tr(lang, "diff_gain_tip"));
                             }
                         });
                         ui.add_space(4.0);
                         ui.label(
-                            egui::RichText::new("Работает лучше всего между исходником и отредактированной версией одного кадра: сразу видно места ретуши. Для двух разных фото разница размазана по всей сцене — это ожидаемо.")
+                            egui::RichText::new(tr(lang, "diff_note"))
                                 .size(11.0)
                                 .color(MUTED),
                         );
                     }
 
                     ui.separator();
-                    ui.small("F — поменять A и B местами.");
-                    ui.small("Колесо мыши — зум, перетаскивание — сдвиг кадра.");
-                    ui.small("Двойной клик — вернуть масштаб 100%.");
-                    ui.small("Перетаскивание 2 файлов в окно — сразу в A и B.");
-                    ui.small("1 файл с зажатым Shift — сразу в слот B.");
-                    ui.small("← / → — листать кадры в папке (с Shift — в B).");
-                    ui.small("F11 — полный экран, Esc — выйти из него.");
+                    for line in tr(lang, "help_compare").lines() {
+                        ui.small(line);
+                    }
                 } else if let Some(a_ref) = &self.shot_a {
                     let a = if space_held {
                         self.shot_b.as_ref().unwrap_or(a_ref)
@@ -1547,93 +2471,52 @@ impl eframe::App for SecondLookApp {
                         ui.allocate_exact_size(Vec2::new(ui.available_width(), 115.0), Sense::hover());
                     paint_histogram(ui.painter(), hrect, &a.feedback, 1.0);
                     ui.label(
-                        egui::RichText::new("Гистограмма: слева тени, справа свет. Треугольники — потеря деталей в тенях или пересветах")
+                        egui::RichText::new(tr(lang, "hist_caption"))
                             .size(10.5)
                             .color(MUTED),
                     );
                     ui.add_space(8.0);
-                    for line in a.feedback.full_advice() {
+                    for line in a.feedback.full_advice(lang) {
                         ui.label(egui::RichText::new(line).size(12.5).color(INK));
                         ui.add_space(6.0);
                     }
                     ui.separator();
-                    ui.label(format!(
-                        "Медианная яркость: {:.2} · средняя яркость: {:.3}",
-                        a.feedback.luma_median, a.feedback.luma_mean_linear
+                    ui.label(trf(
+                        lang,
+                        "stat_median_line",
+                        &[
+                            ("med", &format!("{:.2}", a.feedback.luma_median)),
+                            ("mean", &format!("{:.3}", a.feedback.luma_mean_linear)),
+                        ],
                     ));
-                    ui.label(format!(
-                        "Контраст: {:.3} · насыщенность цвета: {:.0}%",
-                        a.feedback.contrast_std,
-                        a.feedback.saturation_mean * 100.0
+                    ui.label(trf(
+                        lang,
+                        "stat_contrast_line",
+                        &[
+                            ("contrast", &format!("{:.3}", a.feedback.contrast_std)),
+                            ("sat", &format!("{:.0}", a.feedback.saturation_mean * 100.0)),
+                        ],
                     ));
                     if self.shot_b.is_some() {
                         ui.separator();
                         ui.label(
-                            egui::RichText::new("Зажми Space, чтобы посмотреть кадр B вместо A.")
+                            egui::RichText::new(tr(lang, "space_hint"))
                                 .size(12.0)
                                 .color(ACCENT),
                         );
-                        ui.small("F меняет A и B местами, «Сравнение» открывает оба кадра.");
+                        ui.small(tr(lang, "space_note"));
                     }
                 } else {
-                    ui.label("Загрузи кадр или перетащи его прямо в окно.");
-                }
-
-                ui.separator();
-                ui.label(
-                    egui::RichText::new("Запуск из Проводника")
-                        .size(11.5)
-                        .color(MUTED),
-                );
-                let btn_text = if self.ctx_menu_registered {
-                    "Убрать из контекстного меню"
-                } else {
-                    "Добавить в контекстное меню"
-                };
-                if ui
-                    .button(btn_text)
-                    .on_hover_text(
-                        "Добавляет пункт «Открыть с помощью secondlook» для JPG, PNG, WEBP, TIFF, BMP и RAW-файлов (CR2, CR3, NEF, ARW, DNG и др.) с иконкой secondlook.\nТолько для твоего пользователя (HKCU), права администратора не нужны.\nЕсли выделить 2 кадра — откроются в A и B.\nНа Windows 11 пункт находится в «Показать дополнительные параметры» (или Shift+F10).\nЕсли перенесёшь secondlook.exe в другое место — нажми ещё раз, чтобы обновить путь.",
-                    )
-                    .clicked()
-                {
-                    let target = !self.ctx_menu_registered;
-                    match ctx_menu_set_registered(target) {
-                        Ok(()) => {
-                            self.ctx_menu_registered = ctx_menu_is_registered();
-                            self.ctx_menu_note = if self.ctx_menu_registered {
-                                "Добавлено в контекстное меню картинок.".to_string()
-                            } else {
-                                "Убрано из контекстного меню.".to_string()
-                            };
-                        }
-                        Err(err) => {
-                            self.ctx_menu_note = format!("Не вышло: {err}");
-                        }
-                    }
-                }
-                if !self.ctx_menu_note.is_empty() {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(&self.ctx_menu_note).size(10.5).color(MUTED),
-                        )
-                        .wrap(),
-                    );
-                }
-                if ui
-                    .small_button("Открыть папку логов")
-                    .on_hover_text(format!(
-                        "Логи хранятся в {}\nФайл secondlook.log пишется постоянно, при переполнении (~3 МБ) старый переименовывается в secondlook.prev.log. Если программа упадёт или закроется — пришли мне secondlook.log.",
-                        logging::log_dir().display()
-                    ))
-                    .clicked()
-                {
-                    let dir = logging::log_dir();
-                    logging::log("user opened logs folder via button");
-                    let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+                    ui.label(tr(lang, "empty_right"));
                 }
                 });
-            });
+                });
+            },
+        );
+        if right_tab_clicked {
+            right_expanded = !right_expanded;
+        }
+        self.right_panel_collapsed = !right_expanded;
 
         if self.compare_mode {
             if let (Some(a), Some(b)) = (&self.shot_a, &self.shot_b) {
@@ -1644,7 +2527,7 @@ impl eframe::App for SecondLookApp {
                     .exact_size(32.0);
                 let expanded_panel = egui::Panel::bottom("compare_bottom_expanded")
                     .resizable(false)
-                    .default_size(258.0);
+                    .exact_size(264.0);
 
                 egui::Panel::show_switched(
                     root_ui,
@@ -1658,7 +2541,7 @@ impl eframe::App for SecondLookApp {
                             let mid_w = (inner.width() * 0.25).clamp(270.0, 330.0);
                             let card_w = ((inner.width() - mid_w - gap * 2.0) / 2.0).max(140.0);
                             let card_top = inner.top() + 26.0;
-                            let card_bottom = inner.bottom() - 4.0;
+                            let card_bottom = inner.bottom() - 3.0;
 
                             let rect_a = Rect::from_min_max(
                                 pos2(inner.left(), card_top),
@@ -1682,8 +2565,9 @@ impl eframe::App for SecondLookApp {
                                     &a.name,
                                     a.original_size,
                                     &a.feedback,
+                                    lang,
                                 );
-                                draw_delta_panel(ui, rect_mid, &a.feedback, &b.feedback);
+                                draw_delta_panel(ui, rect_mid, &a.feedback, &b.feedback, lang);
                                 draw_analysis_card(
                                     ui,
                                     rect_b,
@@ -1692,14 +2576,17 @@ impl eframe::App for SecondLookApp {
                                     &b.name,
                                     b.original_size,
                                     &b.feedback,
+                                    lang,
                                 );
                             });
                         }
 
                         let tab_h = inner.height().min(26.0);
+                        let tab_text = tr(lang, "bottom_tab");
+                        let tab_w = painter_tab_width(ui, tab_text);
                         let tab_rect = Rect::from_center_size(
                             pos2(inner.center().x, inner.top() + tab_h * 0.5),
-                            Vec2::new(172.0, 20.0),
+                            Vec2::new(tab_w, 20.0),
                         );
                         let tab_resp = ui.interact(
                             tab_rect,
@@ -1735,7 +2622,7 @@ impl eframe::App for SecondLookApp {
                         painter.text(
                             pos2(tab_rect.left() + 14.0, tab_rect.center().y),
                             egui::Align2::LEFT_CENTER,
-                            "Разбор кадров",
+                            tab_text,
                             FontId::proportional(11.5),
                             INK,
                         );
@@ -1760,6 +2647,7 @@ impl eframe::App for SecondLookApp {
         egui::CentralPanel::default().show(root_ui, |ui| {
             let mut view_a = self.view_a;
             let mut view_b = self.view_b;
+            let mut view_diff = self.view_diff;
             let clip_hi_on = self.clip_hi_overlay ^ hold_hi;
             let clip_sh_on = self.clip_sh_overlay ^ hold_sh;
             let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
@@ -1785,7 +2673,7 @@ impl eframe::App for SecondLookApp {
                         let resp_b =
                             ui.interact(r_b, ui.scope_id().with("compare_pane_b"), Sense::click_and_drag());
 
-                        if self.sync_zoom {
+                        if self.settings.sync_zoom {
                             let mut shared = view_a;
                             shared.handle_input(ui, &resp_a, r_a, base_a);
                             shared.handle_input(ui, &resp_b, r_b, base_b);
@@ -1824,7 +2712,7 @@ impl eframe::App for SecondLookApp {
                                 1.0,
                             );
                         }
-                        if self.color_probe && loading_amount < 0.01 {
+                        if self.settings.color_probe && loading_amount < 0.01 {
                             let p = paint_color_probe(ui, r_a, draw_a, full_uv(), pointer_pos, a, "A", Some((b, "B")));
                             let q = paint_color_probe(ui, r_b, draw_b, full_uv(), pointer_pos, b, "B", Some((a, "A")));
                             hovered_hex = p.or(q);
@@ -1834,7 +2722,7 @@ impl eframe::App for SecondLookApp {
                                 ui.painter(),
                                 full.center().x,
                                 full.bottom() - 4.0,
-                                "F — A/B местами · колесо — зум · двойной клик — сброс",
+                                tr(lang, "chip_side_hint"),
                                 1.0,
                             );
                         }
@@ -1866,28 +2754,17 @@ impl eframe::App for SecondLookApp {
                                     ((ptr.x - pane.left()) / pane.width()).clamp(0.03, 0.97);
                                 split_x = pane.left() + pane.width() * self.wipe_pos;
                             }
-                        } else {
-                            view_a.apply_wheel(ui, pane_resp.hovered(), pane_resp.hover_pos(), pane);
-                            if pane_resp.double_clicked() {
-                                view_a.reset();
+                        } else if pane_resp.dragged() {
+                            if let Some(ptr) = ctx.input(|i| i.pointer.interact_pos()) {
+                                self.wipe_pos =
+                                    ((ptr.x - pane.left()) / pane.width()).clamp(0.03, 0.97);
+                                split_x = pane.left() + pane.width() * self.wipe_pos;
                             }
-                            if pane_resp.dragged() {
-                                if view_a.zoom > 1.0005 {
-                                    view_a.pan += pane_resp.drag_delta();
-                                } else if let Some(ptr) = ctx.input(|i| i.pointer.interact_pos()) {
-                                    self.wipe_pos =
-                                        ((ptr.x - pane.left()) / pane.width()).clamp(0.03, 0.97);
-                                    split_x = pane.left() + pane.width() * self.wipe_pos;
-                                }
-                            }
-                        }
-                        if view_a.zoom <= 1.0005 {
-                            view_a.zoom = 1.0;
-                            view_a.pan = Vec2::ZERO;
                         }
 
-                        let draw_full_b = view_draw_rect(pane, base_b, &view_a);
-                        let draw_full_a = view_draw_rect(pane, base_a, &view_a);
+                        let fit_view = ViewTransform::default();
+                        let draw_full_b = view_draw_rect(pane, base_b, &fit_view);
+                        let draw_full_a = view_draw_rect(pane, base_a, &fit_view);
                         paint_shot(ui, b, draw_full_b, full_uv(), pane, loading_amount, clip_hi_on, clip_sh_on);
 
                         let u_max =
@@ -1945,7 +2822,7 @@ impl eframe::App for SecondLookApp {
                             &format!("B · {}", b.name),
                             Some(SLOT_B_COLOR),
                         );
-                        if self.color_probe && loading_amount < 0.01 {
+                        if self.settings.color_probe && loading_amount < 0.01 {
                             let over_a = pointer_pos.map(|p| p.x < split_x).unwrap_or(true);
                             let (ms, ml, os, ol, dr) = if over_a {
                                 (a, "A", b, "B", draw_full_a)
@@ -1959,7 +2836,7 @@ impl eframe::App for SecondLookApp {
                                 ui.painter(),
                                 pane.center().x,
                                 pane.bottom() - 2.0,
-                                "Тяни кадр или разделитель · колесо — зум · двойной клик — сброс",
+                                tr(lang, "chip_wipe_hint"),
                                 1.0,
                             );
                         }
@@ -1980,7 +2857,11 @@ impl eframe::App for SecondLookApp {
                                 Some((a.texture.id(), b.texture.id(), gain_key, tex));
                         }
                         let diff_tex = self.diff_cache.as_ref().unwrap().3.clone();
-                        let (draw_rect, _) = fit_rect(full, tex_size(&diff_tex), 1.0);
+                        let (_, base) = fit_rect(full, tex_size(&diff_tex), 1.0);
+                        let resp =
+                            ui.interact(full, ui.scope_id().with("diff_pane"), Sense::click_and_drag());
+                        view_diff.handle_input(ui, &resp, full, base);
+                        let draw_rect = view_draw_rect(full, base, &view_diff);
                         ui.painter().with_clip_rect(full).image(
                             diff_tex.id(),
                             draw_rect,
@@ -1990,15 +2871,28 @@ impl eframe::App for SecondLookApp {
                         paint_chip_at(
                             ui.painter(),
                             full.min + Vec2::new(10.0, 10.0),
-                            &format!("Разница B − A · усиление {}×", self.diff_gain as u32),
+                            &trf(
+                                lang,
+                                "chip_diff_fmt",
+                                &[("g", &format!("{}", self.diff_gain as u32))],
+                            ),
                             Some(ACCENT),
                             1.0,
                         );
+                        if view_diff.zoom > 1.02 {
+                            paint_chip_at(
+                                ui.painter(),
+                                pos2(full.left() + 10.0, full.bottom() - 34.0),
+                                &format!("{:.0}%", view_diff.zoom * 100.0),
+                                None,
+                                1.0,
+                            );
+                        }
                         paint_chip_bottom(
                             ui.painter(),
                             full.center().x,
                             full.bottom() - 6.0,
-                            "Светлые пятна = отличия пикселей · усиление настраивается в панели справа",
+                            tr(lang, "chip_diff_bottom"),
                             1.0,
                         );
                     }
@@ -2018,7 +2912,10 @@ impl eframe::App for SecondLookApp {
                     let draw_rect = view_draw_rect(full, base, &view_a);
                     paint_shot(ui, shown, draw_rect, full_uv(), full, loading_amount, clip_hi_on, clip_sh_on);
                     let (badge_text, badge_color) = if peek_b {
-                        (format!("B · {} (отпусти Space для A)", shown.name), SLOT_B_COLOR)
+                        (
+                            trf(lang, "peek_b_fmt", &[("name", &shown.name)]),
+                            SLOT_B_COLOR,
+                        )
                     } else {
                         (format!("A · {}", shown.name), SLOT_A_COLOR)
                     };
@@ -2038,18 +2935,16 @@ impl eframe::App for SecondLookApp {
                             1.0,
                         );
                     }
-                    if self.color_probe && loading_amount < 0.01 {
+                    if self.settings.color_probe && loading_amount < 0.01 {
                         hovered_hex = paint_color_probe(ui, full, draw_rect, full_uv(), pointer_pos, shown, if peek_b { "B" } else { "A" }, None);
                     }
                 }
                 _ => {
                     ui.centered_and_justified(|ui| {
                         ui.label(
-                            egui::RichText::new(
-                                "Нажми «Открыть» или перетащи 1–2 файла прямо в окно\nJPG · PNG · WEBP · TIFF · BMP · RAW (CR2 · CR3 · NEF · ARW · DNG и др.)",
-                            )
-                            .size(16.0)
-                            .color(MUTED),
+                            egui::RichText::new(tr(lang, "empty_center"))
+                                .size(16.0)
+                                .color(MUTED),
                         )
                     });
                 }
@@ -2057,10 +2952,11 @@ impl eframe::App for SecondLookApp {
 
             self.view_a = view_a;
             self.view_b = view_b;
+            self.view_diff = view_diff;
             if copy_requested {
                 if let Some(hex) = hovered_hex {
                     ctx.copy_text(hex.clone());
-                    self.status = format!("Цвет {hex} скопирован в буфер обмена");
+                    self.status = AppStatus::ColorCopied(hex);
                 }
             }
         });
@@ -2087,7 +2983,7 @@ impl eframe::App for SecondLookApp {
                     p.text(
                         screen.center(),
                         egui::Align2::CENTER_CENTER,
-                        "Отпусти: 1 файл — в A (с Shift в B), 2 файла — сразу в A и B",
+                        tr(lang, "drop_overlay"),
                         FontId::proportional(20.0),
                         INK,
                     );
@@ -2095,7 +2991,16 @@ impl eframe::App for SecondLookApp {
         }
 
         if self.loading_fx.is_visible() {
-            self.loading_fx.paint(&ctx);
+            let op_text = loading_op_text(lang, &self.in_flight_paths);
+            if self
+                .loading_fx
+                .paint(&ctx, lang, self.settings.beautiful_animations, &op_text)
+            {
+                self.loading_fx.dismiss();
+            }
+        }
+        if self.settings_open {
+            self.paint_settings(&ctx);
         }
         if self.loading > 0
             || self.loading_fx.is_visible()

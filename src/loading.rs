@@ -1,4 +1,6 @@
 use crate::branding;
+use crate::i18n::tr;
+use crate::settings::Language;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2, pos2};
 
 const BACKGROUND: Color32 = Color32::from_rgb(11, 15, 21);
@@ -22,6 +24,7 @@ pub struct LoadingAnimation {
     progress: f32,
     wave_peak: usize,
     was_active: bool,
+    dismissed: bool,
 }
 
 impl LoadingAnimation {
@@ -32,12 +35,43 @@ impl LoadingAnimation {
             progress: 0.0,
             wave_peak: 1,
             was_active: false,
+            dismissed: false,
         }
     }
 
-    pub fn update(&mut self, active: bool, dt: f32, remaining: usize) {
+    pub fn dismiss(&mut self) {
+        self.dismissed = true;
+        self.amount = 0.0;
+    }
+
+    pub fn wake(&mut self) {
+        self.dismissed = false;
+    }
+
+    pub fn update(&mut self, active: bool, dt: f32, remaining: usize, beautiful: bool) {
+        if !beautiful {
+            if active && !self.was_active {
+                self.progress = 0.0;
+                self.elapsed = 0.0;
+                self.dismissed = false;
+            }
+            self.was_active = active;
+            if active {
+                self.elapsed += dt;
+                self.progress = (0.88 - 0.88 * (-self.elapsed * 1.8).exp()).clamp(0.03, 0.88);
+                self.amount = if self.dismissed { 0.0 } else { 1.0 };
+            } else {
+                self.amount = 0.0;
+                self.progress = 0.0;
+                self.elapsed = 0.0;
+                self.dismissed = false;
+            }
+            return;
+        }
+
         if !active && self.was_active {
             self.was_active = false;
+            self.dismissed = false;
         }
         if active {
             if !self.was_active {
@@ -45,6 +79,7 @@ impl LoadingAnimation {
                 self.progress = 0.0;
                 self.elapsed = 0.0;
                 self.wave_peak = remaining.max(1);
+                self.dismissed = false;
             }
             self.wave_peak = self.wave_peak.max(remaining).max(1);
             self.amount = (self.amount + dt / 0.35).clamp(0.0, 1.0);
@@ -61,6 +96,9 @@ impl LoadingAnimation {
                 self.progress += (target - self.progress) * (1.0 - (-dt * 14.0).exp());
             }
             self.progress = self.progress.clamp(0.0, 0.93);
+            if self.dismissed {
+                self.amount = 0.0;
+            }
         } else if self.amount > 0.0 {
             let sprint = 1.0 - (-dt * 13.0).exp();
             self.progress = (self.progress + (1.0 - self.progress) * sprint).clamp(0.0, 1.0);
@@ -74,11 +112,13 @@ impl LoadingAnimation {
                 self.progress = 0.0;
                 self.elapsed = 0.0;
                 self.wave_peak = 1;
+                self.dismissed = false;
             }
         } else {
             self.progress = 0.0;
             self.wave_peak = 1;
             self.elapsed = 0.0;
+            self.dismissed = false;
         }
     }
 
@@ -91,10 +131,14 @@ impl LoadingAnimation {
         self.amount > 0.0
     }
 
-    pub fn paint(&self, ctx: &egui::Context) {
+    pub fn paint(&self, ctx: &egui::Context, lang: Language, beautiful: bool, op_text: &str) -> bool {
         let opacity = self.amount();
         if opacity <= 0.0 {
-            return;
+            return false;
+        }
+
+        if !beautiful {
+            return self.paint_fast(ctx, opacity, lang, op_text);
         }
 
         let screen = ctx.content_rect();
@@ -123,7 +167,7 @@ impl LoadingAnimation {
                     card,
                     18.0 * unit,
                     Stroke::new(1.0, MUTED.gamma_multiply(opacity * 0.22)),
-                    egui::StrokeKind::Middle,
+                    egui::StrokeKind::Inside,
                 );
 
                 let clipped = painter.with_clip_rect(card.shrink(1.0));
@@ -179,25 +223,32 @@ impl LoadingAnimation {
                     * (1.0 - smoothstep01((self.progress - 0.94) / 0.06));
                 if tip_vis > 0.001 {
                     let tip_angle = ring_start + std::f32::consts::TAU * self.progress;
-                    let tip = mark_center
-                        + egui::Vec2::angled(tip_angle) * ring_radius;
-                    painter.circle_filled(tip, 2.2 * unit, Color32::from_rgb(235, 222, 255).gamma_multiply(opacity * tip_vis));
-                    painter.circle_filled(tip, 6.0 * unit, ACCENT.gamma_multiply(opacity * tip_vis * 0.25));
+                    let tip = mark_center + egui::Vec2::angled(tip_angle) * ring_radius;
+                    painter.circle_filled(
+                        tip,
+                        2.2 * unit,
+                        Color32::from_rgb(235, 222, 255).gamma_multiply(opacity * tip_vis),
+                    );
+                    painter.circle_filled(
+                        tip,
+                        6.0 * unit,
+                        ACCENT.gamma_multiply(opacity * tip_vis * 0.25),
+                    );
                 }
                 branding::paint_mark(
                     painter,
-                    Rect::from_center_size(mark_center, Vec2::splat(94.0 * unit)),
+                    Rect::from_center_size(mark_center, Vec2::splat(84.0 * unit)),
                     opacity,
                     1.0,
                 );
 
                 let font = FontId::proportional(22.0 * unit);
-                let base_word = "декодирую";
+                let base_word = tr(lang, "load_word");
                 let base_chars: Vec<char> = base_word.chars().collect();
                 let full_layout = painter.layout_no_wrap(base_word.to_string(), font.clone(), INK);
                 let base_w = full_layout.size().x;
                 let text_left = card_center.x - base_w / 2.0 - 5.0 * unit;
-                let text_y = card_center.y + 48.0 * unit;
+                let text_y = card_center.y + 52.0 * unit;
                 let typed_count = ((self.elapsed * 16.0).floor() as usize).min(base_chars.len());
                 let typed_str: String = base_chars[..typed_count].iter().collect();
                 painter.text(
@@ -219,8 +270,104 @@ impl LoadingAnimation {
                 }
 
                 paint_symbols(painter, card_center, self.elapsed, unit, opacity);
-            });
+
+                let close_rect = Rect::from_center_size(
+                    pos2(card.right() - 20.0 * unit, card.top() + 20.0 * unit),
+                    Vec2::splat(24.0 * unit),
+                );
+                paint_close_button(ui, close_rect, opacity)
+            })
+            .inner
     }
+
+    fn paint_fast(&self, ctx: &egui::Context, opacity: f32, _lang: Language, op_text: &str) -> bool {
+        let screen = ctx.content_rect();
+        egui::Area::new(egui::Id::unique("secondlook_decoding_fast"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .default_size(screen.size())
+            .fade_in(false)
+            .show(ctx, |ui| {
+                ui.allocate_rect(screen, Sense::click());
+                let painter = ui.painter();
+                painter.rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(8, 10, 14, 55));
+
+                let card_center = screen.center();
+                let card = Rect::from_center_size(card_center, Vec2::new(360.0, 138.0));
+                painter.rect_filled(card, 12.0, SURFACE.gamma_multiply(opacity));
+                painter.rect_stroke(
+                    card,
+                    12.0,
+                    Stroke::new(1.0, MUTED.gamma_multiply(opacity * 0.28)),
+                    egui::StrokeKind::Inside,
+                );
+
+                painter.text(
+                    pos2(card_center.x, card.top() + 36.0),
+                    Align2::CENTER_CENTER,
+                    "secondlook",
+                    FontId::proportional(21.0),
+                    INK.gamma_multiply(opacity),
+                );
+
+                let dots = ".".repeat(1 + ((self.elapsed * 2.6) as usize % 3));
+                painter.text(
+                    pos2(card_center.x, card.top() + 70.0),
+                    Align2::CENTER_CENTER,
+                    format!("{op_text}{dots}"),
+                    FontId::proportional(14.5),
+                    MUTED.gamma_multiply(opacity * 1.2),
+                );
+
+                let bar = Rect::from_center_size(
+                    pos2(card_center.x, card.bottom() - 28.0),
+                    Vec2::new(card.width() - 48.0, 3.5),
+                );
+                painter.rect_filled(bar, 2.0, MUTED.gamma_multiply(opacity * 0.18));
+                let fill_w = bar.width() * self.progress.clamp(0.02, 1.0);
+                if fill_w > 0.5 {
+                    painter.rect_filled(
+                        Rect::from_min_size(bar.min, Vec2::new(fill_w, bar.height())),
+                        2.0,
+                        ACCENT.gamma_multiply(opacity * 0.95),
+                    );
+                }
+                let sweep_t = (self.elapsed * 1.1).fract();
+                let sweep_w = bar.width() * 0.22;
+                let sweep_x = bar.left() - sweep_w + (bar.width() + sweep_w * 2.0) * sweep_t;
+                let sweep_rect = Rect::from_min_max(
+                    pos2(sweep_x.max(bar.left()), bar.top()),
+                    pos2((sweep_x + sweep_w).min(bar.right()), bar.bottom()),
+                );
+                if sweep_rect.width() > 0.5 {
+                    painter.rect_filled(sweep_rect, 2.0, ACCENT.gamma_multiply(opacity * 0.55));
+                }
+
+                let close_rect = Rect::from_center_size(
+                    pos2(card.right() - 20.0, card.top() + 20.0),
+                    Vec2::splat(24.0),
+                );
+                paint_close_button(ui, close_rect, opacity)
+            })
+            .inner
+    }
+}
+
+fn paint_close_button(ui: &mut egui::Ui, rect: Rect, opacity: f32) -> bool {
+    let resp = ui.interact(rect, ui.scope_id().with("loading_close"), Sense::click());
+    let painter = ui.painter();
+    let color = if resp.hovered() { INK } else { MUTED };
+    let c = rect.center();
+    let r = 4.5;
+    painter.line_segment(
+        [pos2(c.x - r, c.y - r), pos2(c.x + r, c.y + r)],
+        Stroke::new(1.5, color.gamma_multiply(opacity)),
+    );
+    painter.line_segment(
+        [pos2(c.x + r, c.y - r), pos2(c.x - r, c.y + r)],
+        Stroke::new(1.5, color.gamma_multiply(opacity)),
+    );
+    resp.clicked()
 }
 
 const SYMBOLS: &[&str] = &[
@@ -235,7 +382,7 @@ fn paint_symbols(
     opacity: f32,
 ) {
     let count = 19;
-    let y = card_center.y + 96.0 * unit;
+    let y = card_center.y + 98.0 * unit;
     for index in 0..count {
         let symbol = SYMBOLS[(index * 7) % SYMBOLS.len()];
         let wave = (elapsed * 3.0 - index as f32 * 0.48).sin();

@@ -3,6 +3,9 @@ use std::sync::LazyLock;
 use eframe::egui::{self, Color32, Rect, Stroke, Vec2, pos2};
 use image::RgbaImage;
 
+use crate::i18n::{tr, trf};
+use crate::settings::Language;
+
 pub const HIST_BINS: usize = 64;
 pub const SHADOW_CLIP_LEVEL: u8 = 5;
 pub const HIGHLIGHT_CLIP_LEVEL: u8 = 250;
@@ -151,106 +154,105 @@ impl Feedback {
         (self.luma_mean_linear / MID_GRAY_LINEAR).max(1e-4).log2()
     }
 
-    pub fn exposure_tag(&self) -> (&'static str, Color32) {
+    pub fn exposure_tag(&self, lang: Language) -> (&'static str, Color32) {
         let ev = self.ev_offset();
         if ev < -1.0 {
-            ("темновато", COOL)
+            (tr(lang, "tag_dark"), COOL)
         } else if ev > 1.0 {
-            ("ярковато", WARN)
+            (tr(lang, "tag_bright"), WARN)
         } else {
-            ("в норме", GOOD)
+            (tr(lang, "tag_ok"), GOOD)
         }
     }
 
-    pub fn wb_tag(&self) -> (&'static str, Color32) {
+    pub fn wb_tag(&self, lang: Language) -> (&'static str, Color32) {
         if self.warmth > 1.25 {
-            ("тёплый", WARN)
+            (tr(lang, "tag_warm"), WARN)
         } else if self.warmth < 0.80 {
-            ("холодный", COOL)
+            (tr(lang, "tag_cool"), COOL)
         } else {
-            ("нейтральный", GOOD)
+            (tr(lang, "tag_neutral"), GOOD)
         }
     }
 
-    pub fn contrast_tag(&self) -> (&'static str, Color32) {
+    pub fn contrast_tag(&self, lang: Language) -> (&'static str, Color32) {
         if self.contrast_std < 0.12 {
-            ("мягкий", MUTED)
+            (tr(lang, "tag_soft"), MUTED)
         } else if self.contrast_std > 0.24 {
-            ("жёсткий", WARN)
+            (tr(lang, "tag_hard"), WARN)
         } else {
-            ("норма", GOOD)
+            (tr(lang, "tag_norm"), GOOD)
         }
     }
 
-    pub fn card_tips(&self) -> Vec<String> {
+    pub fn card_tips(&self, lang: Language) -> Vec<String> {
         let mut tips = Vec::new();
         let ev = self.ev_offset();
         let hi_pct = self.clipped_highlights * 100.0;
         let sh_pct = self.crushed_shadows * 100.0;
 
         if ev < -1.0 && hi_pct > 1.5 {
-            tips.push(format!(
-                "Кадр тёмный, но света уже режутся ({hi_pct:.1}%) — поднимай тени, а не экспозицию."
+            tips.push(trf(
+                lang,
+                "ct_dark_hi",
+                &[("hi", &format!("{hi_pct:.1}"))],
             ));
         } else if ev < -1.0 {
-            tips.push(format!(
-                "Темновато относительно эталона: можно поднять экспозицию на ~{:.1} EV{}",
-                (-ev * 0.5).clamp(0.3, 2.0),
-                if sh_pct > 8.0 {
-                    " или приподнять тени."
-                } else {
-                    "."
-                }
-            ));
+            let ev_str = format!("{:.1}", (-ev * 0.5).clamp(0.3, 2.0));
+            tips.push(if sh_pct > 8.0 {
+                trf(lang, "ct_dark_sh", &[("ev", &ev_str)])
+            } else {
+                trf(lang, "ct_dark", &[("ev", &ev_str)])
+            });
         } else if ev > 1.0 && hi_pct > 1.0 {
-            tips.push(format!(
-                "Ярковато при наличии пересветов ({hi_pct:.1}%): попробуй снизить экспозицию на {:.1} EV.",
-                -ev * 0.5
+            tips.push(trf(
+                lang,
+                "ct_bright_hi",
+                &[
+                    ("hi", &format!("{hi_pct:.1}")),
+                    ("ev", &format!("{:.1}", -ev * 0.5)),
+                ],
             ));
         } else if hi_pct > 3.0 {
-            tips.push(format!(
-                "Средняя яркость в норме, но пересветы занимают {hi_pct:.1}% кадра — проверь света."
+            tips.push(trf(
+                lang,
+                "ct_hi_only",
+                &[("hi", &format!("{hi_pct:.1}"))],
             ));
         } else if sh_pct > 10.0 {
-            tips.push(format!(
-                "Экспозиция близка к норме, но тени провалены ({sh_pct:.1}% кадра)."
+            tips.push(trf(
+                lang,
+                "ct_sh_only",
+                &[("sh", &format!("{sh_pct:.1}"))],
             ));
         } else {
-            tips.push("Экспозиция близка к эталонному диапазону.".to_string());
+            tips.push(tr(lang, "ct_neutral_exp").to_string());
         }
 
         if self.wb_sample_share < 0.03 {
-            tips.push(
-                "Баланс белого оценён приблизительно: мало серых или белых участков.".to_string(),
-            );
+            tips.push(tr(lang, "ct_wb_approx").to_string());
         } else if self.warmth > 1.25 {
-            tips.push(
-                "Баланс белого тёплый: попробуй сдвинуть температуру в холодную сторону.".to_string(),
-            );
+            tips.push(tr(lang, "ct_wb_warm").to_string());
         } else if self.warmth < 0.80 {
-            tips.push("Баланс белого холодный: можно чуть добавить тепла в цветах.".to_string());
+            tips.push(tr(lang, "ct_wb_cool").to_string());
         } else {
-            tips.push("Баланс белого близок к нейтральному.".to_string());
+            tips.push(tr(lang, "ct_wb_neutral").to_string());
         }
         tips
     }
 
-    pub fn full_advice(&self) -> Vec<String> {
-        let mut lines = self.card_tips();
-        let (ctag, _) = self.contrast_tag();
-        match ctag {
-            "мягкий" => lines.push(
-                "Контраст мягкий: лёгкая S-кривая или добавление контраста дадут плотность."
-                    .to_string(),
-            ),
-            "жёсткий" => lines.push(
-                "Контраст жёсткий: следи, чтобы тени не проваливались, а света не выгорали."
-                    .to_string(),
-            ),
-            _ => lines.push(format!(
-                "Контраст в умеренном диапазоне, насыщенность цвета {:.0}%.",
-                self.saturation_mean * 100.0
-            )),
+    pub fn full_advice(&self, lang: Language) -> Vec<String> {
+        let mut lines = self.card_tips(lang);
+        if self.contrast_std < 0.12 {
+            lines.push(tr(lang, "ct_contrast_soft").to_string());
+        } else if self.contrast_std > 0.24 {
+            lines.push(tr(lang, "ct_contrast_hard").to_string());
+        } else {
+            lines.push(trf(
+                lang,
+                "ct_contrast_ok",
+                &[("sat", &format!("{:.0}", self.saturation_mean * 100.0))],
+            ));
         }
         lines
     }
@@ -425,7 +427,7 @@ pub fn draw_metric_row(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
         ui.label(egui::RichText::new(label).size(11.5).color(MUTED));
-        ui.label(egui::RichText::new(value).size(12.0).color(value_color));
+        ui.label(egui::RichText::new(value).size(11.5).color(value_color));
         if let Some((tag_text, tag_color)) = tag {
             ui.label(egui::RichText::new(tag_text).size(11.5).color(tag_color));
         }
@@ -441,6 +443,7 @@ pub fn draw_analysis_card(
     name: &str,
     size: (u32, u32),
     fb: &Feedback,
+    lang: Language,
 ) {
     let painter = ui.painter();
     painter.rect_filled(rect, 10.0, CARD_BG);
@@ -451,8 +454,9 @@ pub fn draw_analysis_card(
         egui::StrokeKind::Inside,
     );
 
-    ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink(10.0)), |ui| {
-        ui.spacing_mut().item_spacing.y = 3.0;
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink(9.0)), |ui| {
+        ui.set_clip_rect(rect.shrink(3.0));
+        ui.spacing_mut().item_spacing.y = 2.5;
 
         ui.horizontal(|ui| {
             let (brect, _) = ui.allocate_exact_size(Vec2::new(22.0, 19.0), egui::Sense::hover());
@@ -466,106 +470,93 @@ pub fn draw_analysis_card(
             );
             let title = format!("{name} · {}×{}", size.0, size.1);
             ui.add(
-                egui::Label::new(egui::RichText::new(title).size(12.5).color(INK).strong())
-                    .truncate(),
+                egui::Label::new(egui::RichText::new(title).size(12.5).color(INK).strong()).truncate(),
             );
         });
 
-        ui.add_space(3.0);
-        let avail_w = ui.available_width();
-        let hist_w = (avail_w * 0.38).clamp(105.0, 250.0);
-        let block_h = 102.0;
-
+        let hist_h = 100.0;
         ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let hist_w = (ui.available_width() * 0.34).clamp(96.0, 240.0);
             let (hist_rect, _) =
-                ui.allocate_exact_size(Vec2::new(hist_w, block_h), egui::Sense::hover());
+                ui.allocate_exact_size(Vec2::new(hist_w, hist_h), egui::Sense::hover());
             paint_histogram(ui.painter(), hist_rect, fb, 1.0);
-            ui.add_space(10.0);
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.5;
-                let (etag, ecol) = fb.exposure_tag();
+                ui.spacing_mut().item_spacing.y = 0.5;
+                let (etag, ecol) = fb.exposure_tag(lang);
                 draw_metric_row(
                     ui,
-                    "Экспозиция",
+                    tr(lang, "m_exposure"),
                     &format!("{:+.2} EV", fb.ev_offset()),
                     INK,
                     Some((etag, ecol)),
                 )
-                .on_hover_text(
-                    "Отклонение средней яркости от эталонного серого (18%). EV — ступень яркости: +1 EV = вдвое светлее, −1 EV = вдвое темнее.",
-                );
+                .on_hover_text(tr(lang, "tip_exposure"));
 
                 let sh_col = if fb.crushed_shadows > 0.05 { ALERT } else { INK };
                 draw_metric_row(
                     ui,
-                    "Провалы теней",
+                    tr(lang, "m_shadows"),
                     &format!("{:.1}%", fb.crushed_shadows * 100.0),
                     sh_col,
                     None,
                 )
-                .on_hover_text(
-                    "Доля пикселей, где все каналы почти в чистом чёрном (≤5 из 255) — детали теней потеряны. На кадре подсвечиваются синим (чекбокс справа или клавиша J).",
-                );
+                .on_hover_text(tr(lang, "tip_shadows"));
 
                 let hi_col = if fb.clipped_highlights > 0.02 { ALERT } else { INK };
                 draw_metric_row(
                     ui,
-                    "Пересветы",
+                    tr(lang, "m_highlights"),
                     &format!("{:.1}%", fb.clipped_highlights * 100.0),
                     hi_col,
                     None,
                 )
-                .on_hover_text(
-                    "Доля пикселей, где все три канала выжжены почти в чистый белый (≥250 из 255) — детали светов потеряны. На кадре подсвечиваются красным (клавиша J).",
-                );
+                .on_hover_text(tr(lang, "tip_highlights"));
 
-                let (wtag, wcol) = fb.wb_tag();
-                draw_metric_row(ui, "Баланс белого", wtag, wcol, None).on_hover_text(format!(
-                    "Считается по нейтральным серым/белым участкам, а не по цветной одежде. Отношение красного к синему каналу: {:.2} (1.00 — нейтрально).",
-                    fb.warmth
+                let (wtag, wcol) = fb.wb_tag(lang);
+                draw_metric_row(ui, tr(lang, "m_wb"), wtag, wcol, None).on_hover_text(trf(
+                    lang,
+                    "tip_wb_fmt",
+                    &[("w", &format!("{:.2}", fb.warmth))],
                 ));
 
-                let (ctag, ccol) = fb.contrast_tag();
+                let (ctag, ccol) = fb.contrast_tag(lang);
                 draw_metric_row(
                     ui,
-                    "Контраст",
+                    tr(lang, "m_contrast"),
                     &format!("{:.2}", fb.contrast_std),
                     INK,
                     Some((ctag, ccol)),
                 )
-                .on_hover_text(
-                    "Разброс яркости между тенями и светами: до 0.12 — мягкий кадр, выше 0.24 — жёсткий контраст.",
-                );
+                .on_hover_text(tr(lang, "tip_contrast"));
 
                 draw_metric_row(
                     ui,
-                    "Насыщенность",
+                    tr(lang, "m_sat"),
                     &format!("{:.0}%", fb.saturation_mean * 100.0),
                     INK,
                     None,
                 )
-                .on_hover_text(
-                    "Средняя насыщенность цвета: 0% — чёрно-белое фото, 100% — максимально чистые и плотные цвета.",
-                );
+                .on_hover_text(tr(lang, "tip_sat"));
             });
         });
 
-        ui.add_space(4.0);
-        let tips = fb.card_tips();
-        for tip in tips.iter().take(2) {
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(tip)
-                        .size(11.5)
-                        .color(INK.gamma_multiply(0.88)),
-                )
-                .wrap(),
-            );
-        }
+        ui.add_space(3.0);
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            for tip in fb.card_tips(lang).iter().take(2) {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(tip).size(11.5).color(INK.gamma_multiply(0.88)),
+                    )
+                    .wrap(),
+                );
+            }
+        });
     });
 }
 
-pub fn draw_delta_panel(ui: &mut egui::Ui, rect: Rect, a: &Feedback, b: &Feedback) {
+pub fn draw_delta_panel(ui: &mut egui::Ui, rect: Rect, a: &Feedback, b: &Feedback, lang: Language) {
     let painter = ui.painter();
     painter.rect_filled(rect, 10.0, Color32::from_rgb(21, 22, 25));
     painter.rect_stroke(
@@ -576,14 +567,14 @@ pub fn draw_delta_panel(ui: &mut egui::Ui, rect: Rect, a: &Feedback, b: &Feedbac
     );
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink(10.0)), |ui| {
-        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.set_clip_rect(rect.shrink(4.0));
+        ui.spacing_mut().item_spacing.y = 1.5;
         ui.label(
-            egui::RichText::new("Что изменилось (B − A)")
+            egui::RichText::new(tr(lang, "delta_title"))
                 .size(12.0)
                 .color(ACCENT)
                 .strong(),
         );
-        ui.add_space(2.0);
 
         let d_ev = b.ev_offset() - a.ev_offset();
         let d_warm_log = (b.warmth / a.warmth.max(0.01)).log2();
@@ -594,41 +585,40 @@ pub fn draw_delta_panel(ui: &mut egui::Ui, rect: Rect, a: &Feedback, b: &Feedbac
 
         delta_row(
             ui,
-            "Экспозиция",
+            tr(lang, "m_exposure"),
             &format!("{d_ev:+.2} EV"),
             if d_ev.abs() > 0.12 { ACCENT } else { MUTED },
         )
-        .on_hover_text(
-            "Изменение средней яркости в ступенях экспозиции (EV). Плюс — в B светлее, минус — темнее.",
-        );
+        .on_hover_text(tr(lang, "d_tip_ev"));
         let (wb_txt, wb_col) = if d_warm_log > 0.05 {
-            ("теплее".to_string(), WARN)
+            (tr(lang, "delta_warmer"), WARN)
         } else if d_warm_log < -0.05 {
-            ("холоднее".to_string(), COOL)
+            (tr(lang, "delta_cooler"), COOL)
         } else {
-            ("без сдвига".to_string(), MUTED)
+            (tr(lang, "delta_same"), MUTED)
         };
-        delta_row(ui, "Баланс белого", &wb_txt, wb_col)
-            .on_hover_text("Сдвиг цветовой температуры кадра B по сравнению с кадром A.");
+        delta_row(ui, tr(lang, "m_wb"), wb_txt, wb_col)
+            .on_hover_text(tr(lang, "d_tip_wb"));
         delta_row(
             ui,
-            "Контраст",
+            tr(lang, "m_contrast"),
             &format!("{d_contrast:+.3}"),
             if d_contrast.abs() > 0.015 { INK } else { MUTED },
         )
-        .on_hover_text(
-            "Изменение разброса яркости. Больше +0.02 — кадр стал заметно контрастнее, меньше −0.02 — мягче.",
-        );
+        .on_hover_text(tr(lang, "d_tip_contrast"));
         delta_row(
             ui,
-            "Насыщенность",
+            tr(lang, "m_sat"),
             &format!("{d_sat:+.1}%"),
             if d_sat.abs() > 1.0 { INK } else { MUTED },
         )
-        .on_hover_text(format!(
-            "Изменение средней насыщенности цвета: в A было {:.1}%, в B стало {:.1}%.",
-            a.saturation_mean * 100.0,
-            b.saturation_mean * 100.0
+        .on_hover_text(trf(
+            lang,
+            "d_tip_sat",
+            &[
+                ("a", &format!("{:.1}", a.saturation_mean * 100.0)),
+                ("b", &format!("{:.1}", b.saturation_mean * 100.0)),
+            ],
         ));
         let sh_col = if d_sh < -0.05 {
             GOOD
@@ -637,9 +627,13 @@ pub fn draw_delta_panel(ui: &mut egui::Ui, rect: Rect, a: &Feedback, b: &Feedbac
         } else {
             MUTED
         };
-        delta_row(ui, "Провалы теней", &format!("{d_sh:+.2}%"), sh_col).on_hover_text(
-            "Изменение доли чисто чёрных пикселей. Зелёный минус — проваленных теней стало меньше.",
-        );
+        delta_row(
+            ui,
+            tr(lang, "m_shadows"),
+            &format!("{d_sh:+.2}%"),
+            sh_col,
+        )
+        .on_hover_text(tr(lang, "d_tip_sh"));
         let hi_col = if d_hi < -0.05 {
             GOOD
         } else if d_hi > 0.05 {
@@ -647,14 +641,19 @@ pub fn draw_delta_panel(ui: &mut egui::Ui, rect: Rect, a: &Feedback, b: &Feedbac
         } else {
             MUTED
         };
-        delta_row(ui, "Пересветы", &format!("{d_hi:+.2}%"), hi_col).on_hover_text(
-            "Изменение доли выжженных белых пикселей. Зелёный минус — пересветов стало меньше.",
-        );
+        delta_row(
+            ui,
+            tr(lang, "m_highlights"),
+            &format!("{d_hi:+.2}%"),
+            hi_col,
+        )
+        .on_hover_text(tr(lang, "d_tip_hi"));
 
-        ui.add_space(3.0);
+        ui.add_space(5.0);
         ui.add(
             egui::Label::new(
                 egui::RichText::new(overall_phrase(
+                    lang,
                     d_ev, d_warm_log, d_contrast, d_sat, d_hi, d_sh,
                 ))
                 .size(11.5)
@@ -675,6 +674,7 @@ fn delta_row(ui: &mut egui::Ui, label: &str, value: &str, color: Color32) -> egu
 }
 
 fn overall_phrase(
+    lang: Language,
     d_ev: f32,
     d_warm_log: f32,
     d_contrast: f32,
@@ -682,74 +682,92 @@ fn overall_phrase(
     d_hi: f32,
     d_sh: f32,
 ) -> String {
-    let mut sentences: Vec<String> = Vec::new();
+    let mut candidates: Vec<(f32, String)> = Vec::new();
 
     if d_ev.abs() >= 0.15 {
-        let dir = if d_ev > 0.0 { "светлее" } else { "темнее" };
-        if d_ev.abs() < 0.35 {
-            sentences.push(format!("Кадр стал чуть {dir}."));
+        let key = if d_ev > 0.0 {
+            if d_ev < 0.35 {
+                "ph_ev_slight_pos"
+            } else if d_ev >= 0.8 {
+                "ph_ev_strong_pos"
+            } else {
+                "ph_ev_pos"
+            }
+        } else if d_ev.abs() < 0.35 {
+            "ph_ev_slight_neg"
         } else if d_ev.abs() >= 0.8 {
-            sentences.push(format!("Кадр стал заметно {dir}."));
+            "ph_ev_strong_neg"
         } else {
-            sentences.push(format!("Кадр стал {dir}."));
-        }
+            "ph_ev_neg"
+        };
+        candidates.push((d_ev.abs() / 0.5, tr(lang, key).to_string()));
     }
     if d_warm_log.abs() >= 0.05 {
-        let dir = if d_warm_log > 0.0 { "теплее" } else { "холоднее" };
-        if d_warm_log.abs() < 0.12 {
-            sentences.push(format!("Баланс белого чуть {dir}."));
+        let key = if d_warm_log > 0.0 {
+            if d_warm_log < 0.12 { "ph_wb_slight_w" } else { "ph_wb_w" }
+        } else if d_warm_log.abs() < 0.12 {
+            "ph_wb_slight_c"
         } else {
-            sentences.push(format!("Баланс белого {dir}."));
-        }
+            "ph_wb_c"
+        };
+        candidates.push((d_warm_log.abs() / 0.2, tr(lang, key).to_string()));
     }
     if d_contrast.abs() > 0.015 {
-        if d_contrast.abs() < 0.04 {
-            let dir = if d_contrast > 0.0 { "выше" } else { "ниже" };
-            sentences.push(format!("Контраст чуть {dir}."));
+        let key = if d_contrast > 0.0 {
+            if d_contrast < 0.04 { "ph_c_slight_hi" } else { "ph_c_hi" }
+        } else if d_contrast.abs() < 0.04 {
+            "ph_c_slight_lo"
         } else {
-            let dir = if d_contrast > 0.0 { "выше" } else { "ниже" };
-            sentences.push(format!("Контраст {dir}."));
-        }
+            "ph_c_lo"
+        };
+        candidates.push((d_contrast.abs() / 0.05, tr(lang, key).to_string()));
     }
     if d_sat.abs() > 1.0 {
-        let dir = if d_sat > 0.0 { "выше" } else { "ниже" };
-        if d_sat.abs() < 3.0 {
-            sentences.push(format!("Насыщенность чуть {dir}."));
+        let key = if d_sat > 0.0 {
+            if d_sat < 3.0 { "ph_sat_slight_hi" } else { "ph_sat_hi" }
+        } else if d_sat.abs() < 3.0 {
+            "ph_sat_slight_lo"
         } else {
-            sentences.push(format!("Насыщенность {dir}."));
-        }
+            "ph_sat_lo"
+        };
+        candidates.push((d_sat.abs() / 12.0, tr(lang, key).to_string()));
     }
     if d_sh.abs() >= 0.2 {
-        let phrase = if d_sh < 0.0 {
+        let key = if d_sh < 0.0 {
             if d_sh.abs() < 0.8 {
-                "Провалы теней стали чуть меньше."
+                "ph_sh_less_slight"
             } else if d_sh <= -2.5 {
-                "Провалы теней стали заметно меньше."
+                "ph_sh_less_strong"
             } else {
-                "Провалы теней стали меньше."
+                "ph_sh_less"
             }
         } else if d_sh < 0.8 {
-            "Провалы теней стали чуть больше."
+            "ph_sh_more_slight"
         } else if d_sh >= 2.5 {
-            "Провалы теней стали заметно больше."
+            "ph_sh_more_strong"
         } else {
-            "Провалы теней стали больше."
+            "ph_sh_more"
         };
-        sentences.push(phrase.to_string());
+        candidates.push((d_sh.abs() / 2.0, tr(lang, key).to_string()));
     }
     if d_hi.abs() >= 0.15 {
-        let phrase = match (d_hi < 0.0, d_hi.abs() < 0.5) {
-            (true, true) => "Пересветов стало чуть меньше.",
-            (true, false) => "Пересветов стало меньше.",
-            (false, true) => "Пересветов стало чуть больше.",
-            (false, false) => "Пересветов стало больше.",
+        let key = match (d_hi < 0.0, d_hi.abs() < 0.5) {
+            (true, true) => "ph_hi_less_slight",
+            (true, false) => "ph_hi_less",
+            (false, true) => "ph_hi_more_slight",
+            (false, false) => "ph_hi_more",
         };
-        sentences.push(phrase.to_string());
+        candidates.push((d_hi.abs() / 1.5, tr(lang, key).to_string()));
     }
 
-    if sentences.is_empty() {
-        "Заметных различий по метрикам почти нет.".to_string()
-    } else {
-        sentences.join(" ")
+    if candidates.is_empty() {
+        return tr(lang, "ph_none").to_string();
     }
+    candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let top: Vec<String> = candidates
+        .into_iter()
+        .take(3)
+        .map(|(_, s)| s)
+        .collect();
+    top.join(" ")
 }
