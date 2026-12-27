@@ -12,6 +12,7 @@ const INK: Color32 = Color32::from_rgb(245, 245, 245);
 const MUTED: Color32 = Color32::from_rgb(125, 140, 151);
 const ACCENT: Color32 = Color32::from_rgb(0xa2, 0x84, 0xdb);
 const TILE_BG: Color32 = Color32::from_rgb(0x21, 0x16, 0x2f);
+const GLYPH_STROKE_WIDTH: f32 = 9.8;
 const TITLE: &str = "secondlook";
 
 fn smoothstep(value: f32) -> f32 {
@@ -162,14 +163,14 @@ pub fn paint_mark(painter: &Painter, rect: Rect, opacity: f32, assembly: f32) {
         painter,
         &s,
         smoothstep(assembly / 0.68),
-        8.8 * scale,
+        GLYPH_STROKE_WIDTH * scale,
         ACCENT.gamma_multiply(opacity),
     );
     paint_path(
         painter,
         &l,
         smoothstep((assembly - 0.35) / 0.65),
-        8.8 * scale,
+        GLYPH_STROKE_WIDTH * scale,
         ACCENT.gamma_multiply(opacity),
     );
 }
@@ -472,8 +473,8 @@ pub fn app_icon() -> IconData {
                 18.5,
             );
             blend(&mut rgb, ACCENT, stroke_coverage(border_d, 0.75) * 0.85);
-            blend(&mut rgb, ACCENT, stroke_coverage(path_distance(p, &s), 4.4));
-            blend(&mut rgb, ACCENT, stroke_coverage(path_distance(p, &l), 4.4));
+            blend(&mut rgb, ACCENT, stroke_coverage(path_distance(p, &s), GLYPH_STROKE_WIDTH * 0.5));
+            blend(&mut rgb, ACCENT, stroke_coverage(path_distance(p, &l), GLYPH_STROKE_WIDTH * 0.5));
 
             let index = ((y * size + x) * 4) as usize;
             rgba[index] = rgb[0].round() as u8;

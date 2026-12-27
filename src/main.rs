@@ -2,6 +2,7 @@
 
 mod analysis;
 mod branding;
+mod glass;
 mod i18n;
 mod loading;
 mod logging;
@@ -31,6 +32,7 @@ use settings::{AppSettings, Language};
 const MAX_PREVIEW_SIDE: u32 = 2048;
 const GRAY_MAX_SIDE: u32 = 1280;
 const BLUR_PYRAMID_MAX_SIDE: u32 = 420;
+const GLASS_BLUR_MAX_SIDE: u32 = 768;
 const DIFF_MAX_SIDE: u32 = 1024;
 const MAX_PARALLEL_DECODES: usize = 3;
 
@@ -40,6 +42,8 @@ const SLOT_B_COLOR: Color32 = Color32::from_rgb(0xa2, 0x84, 0xdb);
 struct Shot {
     name: String,
     texture: TextureHandle,
+    texture_nearest: TextureHandle,
+    glass_blur: Option<Arc<glass::GlassTexture>>,
     gray: TextureHandle,
     blurs: Vec<TextureHandle>,
     clip_sh: TextureHandle,
@@ -54,6 +58,7 @@ struct DecodedShot {
     name: String,
     original_size: (u32, u32),
     preview: RgbaImage,
+    glass_blur: RgbaImage,
     gray: RgbaImage,
     blurs: Vec<RgbaImage>,
     clip_masks: analysis::ClipMasks,
@@ -183,10 +188,23 @@ fn decode_shot(path: &Path, gate: &Arc<DecodeGate>) -> Result<DecodedShot, Strin
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "кадр".to_string());
 
+    let glass_blur = {
+        let (gw, gh) = analysis::fit_within(
+            preview.width(),
+            preview.height(),
+            GLASS_BLUR_MAX_SIDE,
+            GLASS_BLUR_MAX_SIDE,
+        );
+        let small =
+            image::imageops::resize(&preview, gw.max(1), gh.max(1), image::imageops::FilterType::Triangle);
+        image::imageops::blur(&small, 1.8)
+    };
+
     Ok(DecodedShot {
         name,
         original_size,
         preview,
+        glass_blur,
         gray,
         blurs,
         clip_masks,
@@ -617,7 +635,14 @@ struct SecondLookApp {
     compare_mode: bool,
     compare_view: CompareView,
     diff_gain: f32,
-    diff_cache: Option<(egui::TextureId, egui::TextureId, u32, TextureHandle)>,
+    diff_cache: Option<(
+        egui::TextureId,
+        egui::TextureId,
+        u32,
+        TextureHandle,
+        Option<Arc<glass::GlassTexture>>,
+        TextureHandle,
+    )>,
     wipe_pos: f32,
     view_a: ViewTransform,
     view_b: ViewTransform,
@@ -692,9 +717,16 @@ fn paint_shot(
     loading_amount: f32,
     clip_hi_on: bool,
     clip_sh_on: bool,
+    nearest_on: bool,
 ) {
+    let nearest_on = nearest_on && loading_amount <= 0.001;
+    let tex_id = if nearest_on {
+        shot.texture_nearest.id()
+    } else {
+        shot.texture.id()
+    };
     let painter = ui.painter().with_clip_rect(clip_rect);
-    painter.image(shot.texture.id(), draw_rect, uv, Color32::WHITE);
+    painter.image(tex_id, draw_rect, uv, Color32::WHITE);
     if loading_amount <= 0.001 {
         if clip_sh_on {
             painter.image(shot.clip_sh.id(), draw_rect, uv, Color32::WHITE);
@@ -775,6 +807,8 @@ fn paint_chip_at(
     text: &str,
     accent: Option<Color32>,
     alpha: f32,
+    glass_scene: Option<&glass::GlassScene>,
+    glass_tag: &'static str,
 ) -> Rect {
     let font = FontId::proportional(12.0);
     let galley = painter.layout_no_wrap(text.to_string(), font, INK);
@@ -782,11 +816,15 @@ fn paint_chip_at(
     let size =
         galley.size() + pad * 2.0 + Vec2::new(if accent.is_some() { 12.0 } else { 0.0 }, 0.0);
     let rect = Rect::from_min_size(top_left, size);
-    painter.rect_filled(
-        rect,
-        6.0,
-        Color32::from_rgba_unmultiplied(13, 14, 17, (210.0 * alpha) as u8),
-    );
+    if glass::is_enabled() {
+        glass::paint(painter, rect, glass_scene, egui::Id::unique(glass_tag), alpha);
+    } else {
+        painter.rect_filled(
+            rect,
+            6.0,
+            Color32::from_rgba_unmultiplied(13, 14, 17, (210.0 * alpha) as u8),
+        );
+    }
     let mut text_x = rect.left() + pad.x;
     if let Some(accent) = accent {
         let bar = Rect::from_center_size(
@@ -809,6 +847,8 @@ fn paint_chip_right(
     top_right: Pos2,
     text: &str,
     accent: Option<Color32>,
+    glass_scene: Option<&glass::GlassScene>,
+    glass_tag: &'static str,
 ) -> Rect {
     let galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(12.0), INK);
     let width = galley.size().x + 18.0 + if accent.is_some() { 12.0 } else { 0.0 };
@@ -818,6 +858,8 @@ fn paint_chip_right(
         text,
         accent,
         1.0,
+        glass_scene,
+        glass_tag,
     )
 }
 
@@ -827,12 +869,14 @@ fn paint_chip_bottom(
     bottom_y: f32,
     text: &str,
     alpha: f32,
+    glass_scene: Option<&glass::GlassScene>,
+    glass_tag: &'static str,
 ) {
     let galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(11.5), MUTED);
     let width = galley.size().x + 22.0;
     let left = center_x - width / 2.0;
     let top = bottom_y - (galley.size().y + 10.0);
-    paint_chip_at(painter, pos2(left, top), text, None, alpha);
+    paint_chip_at(painter, pos2(left, top), text, None, alpha, glass_scene, glass_tag);
 }
 
 fn sample_shot_rgb(shot: &Shot, u: f32, v: f32) -> [u8; 3] {
@@ -853,6 +897,7 @@ fn paint_color_probe(
     main_shot: &Shot,
     main_label: &str,
     other: Option<(&Shot, &str)>,
+    glass_scene: Option<&glass::GlassScene>,
 ) -> Option<String> {
     let pos = pos_opt?;
     if !draw_rect.contains(pos) || !pane_rect.contains(pos) || draw_rect.width() < 4.0 {
@@ -895,13 +940,23 @@ fn paint_color_probe(
     origin.y = origin.y.max(inner.top());
     let card = Rect::from_min_size(origin, Vec2::new(card_w, card_h));
 
-    painter.rect_filled(card, 8.0, Color32::from_rgba_unmultiplied(18, 19, 23, 244));
-    painter.rect_stroke(
-        card,
-        8.0,
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
-        egui::StrokeKind::Inside,
-    );
+    if glass::is_enabled() {
+        glass::paint(
+            &painter,
+            card,
+            glass_scene,
+            egui::Id::unique("color_probe_card").with(main_label),
+            1.0,
+        );
+    } else {
+        painter.rect_filled(card, 8.0, Color32::from_rgba_unmultiplied(18, 19, 23, 244));
+        painter.rect_stroke(
+            card,
+            8.0,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
+            egui::StrokeKind::Inside,
+        );
+    }
 
     draw_probe_row(&painter, card, 0, main_label, [r1, g1, b1]);
     if let Some((oshot, olabel)) = other {
@@ -939,7 +994,12 @@ fn draw_probe_row(painter: &egui::Painter, card: Rect, idx: usize, label: &str, 
     );
 }
 
-fn compute_diff_texture(ctx: &egui::Context, a: &Shot, b: &Shot, gain: f32) -> TextureHandle {
+fn compute_diff_texture(
+    ctx: &egui::Context,
+    a: &Shot,
+    b: &Shot,
+    gain: f32,
+) -> (TextureHandle, TextureHandle, Option<Arc<glass::GlassTexture>>) {
     let max_w = a.rgba.width().max(b.rgba.width());
     let max_h = a.rgba.height().max(b.rgba.height());
     let (w, h) = analysis::fit_within(max_w, max_h, DIFF_MAX_SIDE, DIFF_MAX_SIDE);
@@ -952,15 +1012,28 @@ fn compute_diff_texture(ctx: &egui::Context, a: &Shot, b: &Shot, gain: f32) -> T
         }
         po[3] = 255;
     }
-    ctx.load_texture(
-        "secondlook_difference",
-        ColorImage::from_rgba_unmultiplied([w as usize, h as usize], out.as_raw()),
-        TextureOptions::LINEAR,
-    )
+    let glass_tex = {
+        let (gw, gh) = analysis::fit_within(w, h, GLASS_BLUR_MAX_SIDE, GLASS_BLUR_MAX_SIDE);
+        let small =
+            image::imageops::resize(&out, gw.max(1), gh.max(1), image::imageops::FilterType::Triangle);
+        let blurred = image::imageops::blur(&small, 1.8);
+        glass::GlassTexture::from_rgba(&blurred)
+    };
+    let color_img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], out.as_raw());
+    let tex = ctx.load_texture("secondlook_difference", color_img.clone(), TextureOptions::LINEAR);
+    let tex_near = ctx.load_texture(
+        "secondlook_difference / nearest",
+        color_img,
+        TextureOptions::NEAREST,
+    );
+    (tex, tex_near, glass_tex)
 }
 
 impl SecondLookApp {
     fn new(cc: &eframe::CreationContext<'_>, initial_paths: Vec<PathBuf>, ipc_listener: Option<TcpListener>) -> Self {
+        if let Some(rs) = &cc.wgpu_render_state {
+            glass::init(rs);
+        }
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         cc.egui_ctx.all_styles_mut(|style| {
             style.interaction.selectable_labels = false;
@@ -971,6 +1044,7 @@ impl SecondLookApp {
         });
         let (tx, rx) = mpsc::channel();
         let settings = AppSettings::load();
+        glass::sync_params(&settings.glass);
         let mut tip_seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
@@ -1076,20 +1150,24 @@ impl SecondLookApp {
 
         let p = ui.painter();
         let label_text = tr(lang, "empty_tip_label");
-        p.rect_filled(card_rect, 10.0, Color32::from_rgb(23, 24, 30));
-        p.rect_stroke(
-            card_rect,
-            10.0,
-            Stroke::new(
-                1.0,
-                if tip_resp.hovered() {
-                    ACCENT.gamma_multiply(0.65)
-                } else {
-                    Color32::from_rgba_unmultiplied(0xcd, 0xbd, 0xf0, 38)
-                },
-            ),
-            egui::StrokeKind::Inside,
-        );
+        if glass::is_enabled() {
+            glass::paint(p, card_rect, None, egui::Id::unique("empty_tip_glass_card"), 1.0);
+        } else {
+            p.rect_filled(card_rect, 10.0, Color32::from_rgb(23, 24, 30));
+            p.rect_stroke(
+                card_rect,
+                10.0,
+                Stroke::new(
+                    1.0,
+                    if tip_resp.hovered() {
+                        ACCENT.gamma_multiply(0.65)
+                    } else {
+                        Color32::from_rgba_unmultiplied(0xcd, 0xbd, 0xf0, 38)
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+        }
         p.text(
             pos2(card_rect.center().x, card_rect.top() + 11.0),
             egui::Align2::CENTER_TOP,
@@ -1395,7 +1473,7 @@ impl SecondLookApp {
         }
     }
 
-    fn paint_settings(&mut self, ctx: &egui::Context) {
+    fn paint_settings(&mut self, ctx: &egui::Context, scene: Option<&glass::GlassScene>) {
         let screen = ctx.content_rect();
         let mut lang = self.settings.language;
         let title = tr(lang, "set_title");
@@ -1414,17 +1492,23 @@ impl SecondLookApp {
                 );
             });
 
-        let mut win_open = true;
         let mut close_by_us = false;
-        egui::Window::new(title)
-            .id(egui::Id::unique("secondlook_settings_window"))
+        egui::Area::new(egui::Id::unique("secondlook_settings_window"))
             .order(egui::Order::Foreground)
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .open(&mut win_open)
+            .fade_in(false)
             .show(ctx, |ui| {
+                let bg_idx = ui.painter().add(egui::Shape::Noop);
+                let frame = if glass::is_enabled() {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::same(7))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(14.0)
+                } else {
+                    egui::Frame::window(ui.style()).inner_margin(egui::Margin::same(7))
+                };
+                let frame_resp = frame.show(ui, |ui| {
                 let content_w = 496.0f32;
                 ui.set_width(content_w);
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -1559,6 +1643,66 @@ impl SecondLookApp {
                         .wrap()
                         .halign(egui::Align::Center),
                 );
+
+                ui.add_space(12.0);
+                ui.add(egui::Separator::default().horizontal().shrink(0.0));
+                ui.add_space(12.0);
+
+                let r = snap_center_rect(ui, content_w, 20.0);
+                ui.put(
+                    r,
+                    egui::Label::new(
+                        egui::RichText::new(tr(lang, "glass_section")).size(font_hdr).color(Color32::WHITE).strong(),
+                    )
+                    .truncate()
+                    .halign(egui::Align::Center),
+                );
+                ui.add_space(6.0);
+                let cb_row = snap_center_rect(ui, content_w, 24.0);
+                let mut glass_dirty = false;
+                if centered_glass_checkbox(
+                    ui,
+                    cb_row,
+                    tr(lang, "glass_enable_cb"),
+                    tr(lang, "glass_cb_tip"),
+                    &mut self.settings.glass.enabled,
+                ) {
+                    glass_dirty = true;
+                }
+
+                if self.settings.glass.enabled {
+                    ui.add_space(8.0);
+                    let br = snap_center_rect(ui, 250.0, 28.0);
+                    if ui
+                        .put(br, egui::Button::new(tr(lang, "glass_reset_btn")))
+                        .on_hover_text(tr(lang, "glass_reset_tip"))
+                        .clicked()
+                    {
+                        let en = self.settings.glass.enabled;
+                        self.settings.glass = settings::GlassParams::default();
+                        self.settings.glass.enabled = en;
+                        glass_dirty = true;
+                    }
+                    ui.add_space(8.0);
+
+                    let avail_h = ctx.content_rect().height();
+                    let scroll_h = (avail_h - 735.0).clamp(170.0, 320.0).round();
+                    egui::ScrollArea::vertical()
+                        .max_height(scroll_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            let gw = (content_w - 26.0).max(100.0);
+                            ui.set_width(gw);
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            glass_dirty |= glass_params_widgets(ui, lang, gw, &mut self.settings.glass);
+                        });
+                }
+
+                if glass_dirty {
+                    glass::sync_params(&self.settings.glass);
+                    self.save_settings();
+                    ctx.request_repaint();
+                }
 
                 ui.add_space(12.0);
                 ui.add(egui::Separator::default().horizontal().shrink(0.0));
@@ -1747,9 +1891,22 @@ impl SecondLookApp {
                     egui::Label::new(egui::RichText::new(cfg_text).size(10.5).color(MUTED))
                         .truncate(),
                 );
+                });
+                let win_rect = frame_resp.response.rect;
+                if glass::is_enabled() {
+                    ui.painter().set(
+                        bg_idx,
+                        glass::make_shape(
+                            win_rect,
+                            scene,
+                            egui::Id::unique("settings_modal_glass"),
+                            1.0,
+                        ),
+                    );
+                }
             });
 
-        if !win_open || close_by_us {
+        if close_by_us {
             self.settings_open = false;
             self.confirm_delete_until = None;
         }
@@ -1795,8 +1952,16 @@ impl SecondLookApp {
                     let h = decoded.preview.height() as usize;
                     let color_image =
                         ColorImage::from_rgba_unmultiplied([w, h], decoded.preview.as_raw());
-                    let texture =
-                        ctx.load_texture(decoded.name.clone(), color_image, TextureOptions::LINEAR);
+                    let texture = ctx.load_texture(
+                        decoded.name.clone(),
+                        color_image.clone(),
+                        TextureOptions::LINEAR,
+                    );
+                    let texture_nearest = ctx.load_texture(
+                        format!("{} / nearest", decoded.name),
+                        color_image,
+                        TextureOptions::NEAREST,
+                    );
                     let gw = decoded.gray.width() as usize;
                     let gh = decoded.gray.height() as usize;
                     let gray = ctx.load_texture(
@@ -1835,9 +2000,12 @@ impl SecondLookApp {
                         ),
                         TextureOptions::LINEAR,
                     );
+                    let glass_blur = glass::GlassTexture::from_rgba(&decoded.glass_blur);
                     let shot = Shot {
                         name: decoded.name,
                         texture,
+                        texture_nearest,
+                        glass_blur,
                         gray,
                         blurs,
                         clip_sh,
@@ -2001,6 +2169,234 @@ fn pair_row(ui: &mut egui::Ui, bw: f32, bh: f32) -> (Rect, Rect) {
     let r1 = Rect::from_min_size(row.min, Vec2::new(bw, bh));
     let r2 = Rect::from_min_size(pos2(row.min.x + bw + gap, row.min.y), Vec2::new(bw, bh));
     (r1, r2)
+}
+
+fn centered_glass_checkbox(
+    ui: &mut egui::Ui,
+    row: Rect,
+    label: &str,
+    tip: &str,
+    value: &mut bool,
+) -> bool {
+    let font = FontId::proportional(12.0);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, INK);
+    let icon_s = 15.0f32;
+    let gap = 8.0f32;
+    let total_w = icon_s + gap + galley.size().x;
+    let origin_x = (row.center().x - total_w * 0.5).round();
+    let cy = row.center().y.round();
+    let full = Rect::from_min_max(
+        pos2(origin_x, cy - 11.0),
+        pos2(origin_x + total_w, cy + 11.0),
+    );
+    let resp = ui.interact(full, ui.scope_id().with("glass_enable_checkbox"), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let clicked = resp.clicked();
+    if clicked {
+        *value = !*value;
+    }
+
+    let icon_rect = Rect::from_center_size(
+        pos2(origin_x + icon_s * 0.5, cy).round(),
+        Vec2::splat(icon_s),
+    );
+    if *value {
+        ui.painter().rect_filled(icon_rect, 4.0, Color32::from_rgb(0xcd, 0xbd, 0xf0));
+        let dark = Color32::from_rgb(0x2b, 0x22, 0x3a);
+        ui.painter().line_segment(
+            [pos2(icon_rect.left() + 3.8, cy + 0.3), pos2(icon_rect.left() + 6.5, cy + 3.0)],
+            Stroke::new(1.8, dark),
+        );
+        ui.painter().line_segment(
+            [pos2(icon_rect.left() + 6.5, cy + 3.0), pos2(icon_rect.left() + 11.2, cy - 2.8)],
+            Stroke::new(1.8, dark),
+        );
+    } else {
+        let bg = if resp.hovered() {
+            Color32::from_rgb(46, 48, 56)
+        } else {
+            Color32::from_rgb(35, 37, 44)
+        };
+        ui.painter().rect_filled(icon_rect, 4.0, bg);
+        ui.painter().rect_stroke(
+            icon_rect,
+            4.0,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    ui.painter().text(
+        pos2(icon_rect.right() + gap, cy),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.0),
+        INK,
+    );
+    let _ = resp.on_hover_text(tip);
+    clicked
+}
+
+fn glass_row(ui: &mut egui::Ui, w: f32, h: f32) -> Rect {
+    let avail = ui.available_rect_before_wrap();
+    let rw = w.min(avail.width());
+    let x = (avail.center().x - rw * 0.5).round();
+    let r = Rect::from_min_size(pos2(x, avail.top()), Vec2::new(rw, h));
+    ui.allocate_rect(r, Sense::hover());
+    r
+}
+
+fn glass_group_header(ui: &mut egui::Ui, text: &str, w: f32) {
+    ui.add_space(6.0);
+    let r = glass_row(ui, w, 18.0);
+    ui.painter().text(
+        pos2(r.left(), r.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        FontId::proportional(11.0),
+        ACCENT,
+    );
+}
+
+fn glass_slider_row(ui: &mut egui::Ui, w: f32, label: &str, tip: &str, id_salt: &str) -> (Rect, bool) {
+    let r = glass_row(ui, w, 26.0);
+    let label_w = (w * 0.46).clamp(140.0, 225.0);
+    let label_rect = Rect::from_min_max(r.min, pos2(r.left() + label_w, r.bottom()));
+    ui.painter().with_clip_rect(label_rect).text(
+        pos2(label_rect.left(), label_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(11.5),
+        INK,
+    );
+    let slider_rect = Rect::from_min_max(
+        pos2(label_rect.right() + 10.0, r.top()),
+        pos2(r.right(), r.bottom()),
+    );
+    ui.interact(r, ui.scope_id().with(id_salt).with("glass_slider_tip"), Sense::hover())
+        .on_hover_text(tip);
+    (slider_rect, true)
+}
+
+fn glass_slider_f32(
+    ui: &mut egui::Ui,
+    w: f32,
+    lang: Language,
+    key: &str,
+    tip_key: &str,
+    val: &mut f32,
+    min: f32,
+    max: f32,
+    decimals: usize,
+) -> bool {
+    let (slider_rect, _) = glass_slider_row(ui, w, tr(lang, key), tr(lang, tip_key), key);
+    let track_w = (slider_rect.width() - 68.0).max(80.0);
+    let mut out = false;
+    ui.scope_builder(egui::UiBuilder::new().max_rect(slider_rect), |ui| {
+        ui.spacing_mut().slider_width = track_w;
+        out = ui
+            .add(
+                egui::Slider::new(val, min..=max)
+                    .fixed_decimals(decimals)
+                    .show_value(true),
+            )
+            .changed();
+    });
+    out
+}
+
+fn glass_slider_u32(
+    ui: &mut egui::Ui,
+    w: f32,
+    lang: Language,
+    key: &str,
+    tip_key: &str,
+    val: &mut u32,
+    min: u32,
+    max: u32,
+) -> bool {
+    let (slider_rect, _) = glass_slider_row(ui, w, tr(lang, key), tr(lang, tip_key), key);
+    let track_w = (slider_rect.width() - 56.0).max(80.0);
+    let mut out = false;
+    ui.scope_builder(egui::UiBuilder::new().max_rect(slider_rect), |ui| {
+        ui.spacing_mut().slider_width = track_w;
+        out = ui
+            .add(
+                egui::Slider::new(val, min..=max)
+                    .fixed_decimals(0)
+                    .show_value(true),
+            )
+            .changed();
+    });
+    out
+}
+
+fn glass_params_widgets(ui: &mut egui::Ui, lang: Language, w: f32, p: &mut settings::GlassParams) -> bool {
+    let mut changed = false;
+
+    glass_group_header(ui, tr(lang, "glass_grp_shape"), w);
+    changed |= glass_slider_f32(ui, w, lang, "g_radius", "g_radius_tip", &mut p.radius, 0.0, 40.0, 1);
+    changed |= glass_slider_f32(ui, w, lang, "g_bevel", "g_bevel_tip", &mut p.bevel, 1.0, 50.0, 1);
+    changed |= glass_slider_f32(ui, w, lang, "g_rim_width", "g_rim_width_tip", &mut p.rim_width, 0.2, 3.0, 2);
+
+    glass_group_header(ui, tr(lang, "glass_grp_optics"), w);
+    changed |= glass_slider_f32(ui, w, lang, "g_refraction", "g_refraction_tip", &mut p.refraction, 0.0, 60.0, 1);
+    changed |= glass_slider_f32(ui, w, lang, "g_dispersion", "g_dispersion_tip", &mut p.dispersion, 0.0, 0.5, 3);
+    changed |= glass_slider_f32(ui, w, lang, "g_center_ca", "g_center_ca_tip", &mut p.center_ca, 0.0, 5.0, 2);
+
+    glass_group_header(ui, tr(lang, "glass_grp_blur"), w);
+    changed |= glass_slider_f32(ui, w, lang, "g_blur_radius", "g_blur_radius_tip", &mut p.blur_radius, 0.0, 20.0, 2);
+    changed |= glass_slider_u32(ui, w, lang, "g_blur_samples", "g_blur_samples_tip", &mut p.blur_samples, 1, 32);
+
+    glass_group_header(ui, tr(lang, "glass_grp_tint"), w);
+    {
+        let r = glass_row(ui, w, 28.0);
+        let label_w = (w * 0.46).clamp(140.0, 225.0);
+        let label_rect = Rect::from_min_max(r.min, pos2(r.left() + label_w, r.bottom()));
+        ui.painter().with_clip_rect(label_rect).text(
+            pos2(label_rect.left(), label_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            tr(lang, "glass_tint_color"),
+            FontId::proportional(11.5),
+            INK,
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(Rect::from_min_size(
+                pos2(label_rect.right() + 10.0, r.top()),
+                Vec2::new(60.0, r.height()),
+            )),
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let mut c = Color32::from_rgb(p.tint[0], p.tint[1], p.tint[2]);
+                if ui.color_edit_button_srgba(&mut c).changed() {
+                    p.tint = [c.r(), c.g(), c.b()];
+                    changed = true;
+                }
+            },
+        );
+        ui.interact(r, ui.scope_id().with("glass_tint_tip_row"), Sense::hover())
+            .on_hover_text(tr(lang, "glass_tint_tip"));
+    }
+    changed |= glass_slider_f32(ui, w, lang, "g_tint_alpha", "g_tint_alpha_tip", &mut p.tint_alpha, 0.0, 1.0, 2);
+    changed |= glass_slider_f32(ui, w, lang, "g_saturation", "g_saturation_tip", &mut p.saturation, 0.0, 2.0, 2);
+    changed |= glass_slider_f32(ui, w, lang, "g_brightness", "g_brightness_tip", &mut p.brightness, 0.2, 1.8, 2);
+
+    glass_group_header(ui, tr(lang, "glass_grp_light"), w);
+    changed |= glass_slider_f32(ui, w, lang, "g_rim_alpha", "g_rim_alpha_tip", &mut p.rim_alpha, 0.0, 1.0, 2);
+    changed |= glass_slider_f32(ui, w, lang, "g_highlight", "g_highlight_tip", &mut p.highlight, 0.0, 1.5, 2);
+    changed |= glass_slider_f32(ui, w, lang, "g_highlight_offset", "g_highlight_offset_tip", &mut p.highlight_offset, 0.0, 15.0, 1);
+    changed |= glass_slider_f32(ui, w, lang, "g_highlight_width", "g_highlight_width_tip", &mut p.highlight_width, 0.3, 15.0, 1);
+    changed |= glass_slider_f32(ui, w, lang, "g_inner_shade", "g_inner_shade_tip", &mut p.inner_shade, 0.0, 0.5, 2);
+    changed |= glass_slider_f32(ui, w, lang, "g_sheen", "g_sheen_tip", &mut p.sheen, 0.0, 0.15, 3);
+    changed |= glass_slider_f32(ui, w, lang, "g_light_angle", "g_light_angle_tip", &mut p.light_angle, -180.0, 180.0, 1);
+
+    glass_group_header(ui, tr(lang, "glass_grp_shadow"), w);
+    changed |= glass_slider_f32(ui, w, lang, "g_shadow", "g_shadow_tip", &mut p.shadow, 0.0, 1.0, 2);
+    changed |= glass_slider_f32(ui, w, lang, "g_shadow_blur", "g_shadow_blur_tip", &mut p.shadow_blur, 1.0, 30.0, 1);
+    changed |= glass_slider_f32(ui, w, lang, "g_shadow_offset", "g_shadow_offset_tip", &mut p.shadow_offset, 0.0, 20.0, 1);
+
+    changed
 }
 
 fn loading_op_text(lang: Language, paths: &[PathBuf]) -> String {
@@ -2180,6 +2576,8 @@ impl eframe::App for SecondLookApp {
         if !dropped_paths.is_empty() && !self.settings_open {
             self.enqueue_paths(dropped_paths, shift_held);
         }
+
+        glass::sync_params(&self.settings.glass);
 
         egui::Panel::top("top").show(root_ui, |ui| {
             let lang_now = self.settings.language;
@@ -2436,6 +2834,13 @@ impl eframe::App for SecondLookApp {
                 if ui
                     .checkbox(&mut self.settings.color_probe, tr(lang, "probe_cb"))
                     .on_hover_text(tr(lang, "probe_tip"))
+                    .changed()
+                {
+                    self.save_settings();
+                }
+                if ui
+                    .checkbox(&mut self.settings.pixel_zoom, tr(lang, "pixel_zoom_cb"))
+                    .on_hover_text(tr(lang, "pixel_zoom_tip"))
                     .changed()
                 {
                     self.save_settings();
@@ -2757,7 +3162,9 @@ impl eframe::App for SecondLookApp {
             }
         }
 
+        let mut center_scene: Option<glass::GlassScene> = None;
         egui::CentralPanel::default().show(root_ui, |ui| {
+            let panel_bg = ui.visuals().panel_fill;
             let mut view_a = self.view_a;
             let mut view_b = self.view_b;
             let mut view_diff = self.view_diff;
@@ -2799,8 +3206,30 @@ impl eframe::App for SecondLookApp {
 
                         let draw_a = view_draw_rect(r_a, base_a, &view_a);
                         let draw_b = view_draw_rect(r_b, base_b, &view_b);
-                        paint_shot(ui, a, draw_a, full_uv(), r_a, loading_amount, clip_hi_on, clip_sh_on);
-                        paint_shot(ui, b, draw_b, full_uv(), r_b, loading_amount, clip_hi_on, clip_sh_on);
+                        paint_shot(ui, a, draw_a, full_uv(), r_a, loading_amount, clip_hi_on, clip_sh_on, self.settings.pixel_zoom && view_a.zoom > 1.02);
+                        paint_shot(ui, b, draw_b, full_uv(), r_b, loading_amount, clip_hi_on, clip_sh_on, self.settings.pixel_zoom && view_b.zoom > 1.02);
+
+                        let scene = glass::GlassScene {
+                            base_bg: panel_bg,
+                            layer0: a.glass_blur.clone().map(|tex| glass::GlassLayer {
+                                tex,
+                                draw_rect: draw_a,
+                                uv: full_uv(),
+                                visible: draw_a.intersect(r_a),
+                            }),
+                            layer1: b.glass_blur.clone().map(|tex| glass::GlassLayer {
+                                tex,
+                                draw_rect: draw_b,
+                                uv: full_uv(),
+                                visible: draw_b.intersect(r_b),
+                            }),
+                            divider_x: None,
+                        };
+                        let scene_opt = if scene.layer0.is_some() || scene.layer1.is_some() {
+                            Some(&scene)
+                        } else {
+                            None
+                        };
 
                         paint_chip_at(
                             ui.painter(),
@@ -2808,6 +3237,8 @@ impl eframe::App for SecondLookApp {
                             &format!("A · {}", a.name),
                             Some(SLOT_A_COLOR),
                             1.0,
+                            scene_opt,
+                            "chip_a_side",
                         );
                         paint_chip_at(
                             ui.painter(),
@@ -2815,6 +3246,8 @@ impl eframe::App for SecondLookApp {
                             &format!("B · {}", b.name),
                             Some(SLOT_B_COLOR),
                             1.0,
+                            scene_opt,
+                            "chip_b_side",
                         );
                         if view_a.zoom > 1.02 {
                             paint_chip_at(
@@ -2823,11 +3256,13 @@ impl eframe::App for SecondLookApp {
                                 &format!("{:.0}%", view_a.zoom * 100.0),
                                 None,
                                 1.0,
+                                scene_opt,
+                                "chip_zoom_a",
                             );
                         }
                         if self.settings.color_probe && loading_amount < 0.01 {
-                            let p = paint_color_probe(ui, r_a, draw_a, full_uv(), pointer_pos, a, "A", Some((b, "B")));
-                            let q = paint_color_probe(ui, r_b, draw_b, full_uv(), pointer_pos, b, "B", Some((a, "A")));
+                            let p = paint_color_probe(ui, r_a, draw_a, full_uv(), pointer_pos, a, "A", Some((b, "B")), scene_opt);
+                            let q = paint_color_probe(ui, r_b, draw_b, full_uv(), pointer_pos, b, "B", Some((a, "A")), scene_opt);
                             hovered_hex = p.or(q);
                         }
                         if loading_amount < 0.01 {
@@ -2837,8 +3272,11 @@ impl eframe::App for SecondLookApp {
                                 full.bottom() - 4.0,
                                 tr(lang, "chip_side_hint"),
                                 1.0,
+                                scene_opt,
+                                "chip_hint_side",
                             );
                         }
+                        center_scene = Some(scene);
                     }
                     CompareView::Wipe => {
                         let full = ui.available_rect_before_wrap();
@@ -2878,10 +3316,11 @@ impl eframe::App for SecondLookApp {
                         let fit_view = ViewTransform::default();
                         let draw_full_b = view_draw_rect(pane, base_b, &fit_view);
                         let draw_full_a = view_draw_rect(pane, base_a, &fit_view);
-                        paint_shot(ui, b, draw_full_b, full_uv(), pane, loading_amount, clip_hi_on, clip_sh_on);
+                        paint_shot(ui, b, draw_full_b, full_uv(), pane, loading_amount, clip_hi_on, clip_sh_on, false);
 
                         let u_max =
                             ((split_x - draw_full_a.left()) / draw_full_a.width()).clamp(0.0, 1.0);
+                        let mut layer_a: Option<glass::GlassLayer> = None;
                         if u_max > 0.0005 {
                             let right_x = draw_full_a.left() + u_max * draw_full_a.width();
                             let rect_a_vis = Rect::from_min_max(
@@ -2889,8 +3328,31 @@ impl eframe::App for SecondLookApp {
                                 pos2(right_x, draw_full_a.bottom()),
                             );
                             let uv_a = Rect::from_min_max(pos2(0.0, 0.0), pos2(u_max, 1.0));
-                            paint_shot(ui, a, rect_a_vis, uv_a, pane, loading_amount, clip_hi_on, clip_sh_on);
+                            paint_shot(ui, a, rect_a_vis, uv_a, pane, loading_amount, clip_hi_on, clip_sh_on, false);
+                            layer_a = a.glass_blur.clone().map(|tex| glass::GlassLayer {
+                                tex,
+                                draw_rect: rect_a_vis,
+                                uv: uv_a,
+                                visible: rect_a_vis.intersect(pane),
+                            });
                         }
+
+                        let scene = glass::GlassScene {
+                            base_bg: panel_bg,
+                            layer0: b.glass_blur.clone().map(|tex| glass::GlassLayer {
+                                tex,
+                                draw_rect: draw_full_b,
+                                uv: full_uv(),
+                                visible: draw_full_b.intersect(pane),
+                            }),
+                            layer1: layer_a,
+                            divider_x: Some(split_x),
+                        };
+                        let scene_opt = if scene.layer0.is_some() || scene.layer1.is_some() {
+                            Some(&scene)
+                        } else {
+                            None
+                        };
 
                         ui.painter().line_segment(
                             [pos2(split_x, pane.top()), pos2(split_x, pane.bottom())],
@@ -2903,17 +3365,27 @@ impl eframe::App for SecondLookApp {
 
                         let handle_center = pos2(split_x, pane.center().y);
                         let handle_rect = Rect::from_center_size(handle_center, Vec2::splat(34.0));
-                        ui.painter().rect_filled(
-                            handle_rect,
-                            17.0,
-                            Color32::from_rgba_unmultiplied(20, 21, 24, 235),
-                        );
-                        ui.painter().rect_stroke(
-                            handle_rect,
-                            17.0,
-                            Stroke::new(1.5, ACCENT),
-                            egui::StrokeKind::Middle,
-                        );
+                        if glass::is_enabled() {
+                            glass::paint(
+                                ui.painter(),
+                                handle_rect,
+                                scene_opt,
+                                egui::Id::unique("wipe_glass_lens"),
+                                1.0,
+                            );
+                        } else {
+                            ui.painter().rect_filled(
+                                handle_rect,
+                                17.0,
+                                Color32::from_rgba_unmultiplied(20, 21, 24, 235),
+                            );
+                            ui.painter().rect_stroke(
+                                handle_rect,
+                                17.0,
+                                Stroke::new(1.5, ACCENT),
+                                egui::StrokeKind::Middle,
+                            );
+                        }
                         ui.painter().text(
                             handle_center,
                             egui::Align2::CENTER_CENTER,
@@ -2928,12 +3400,16 @@ impl eframe::App for SecondLookApp {
                             &format!("A · {}", a.name),
                             Some(SLOT_A_COLOR),
                             1.0,
+                            scene_opt,
+                            "chip_a_wipe",
                         );
                         paint_chip_right(
                             ui.painter(),
                             pos2(pane.right() - 8.0, pane.top() + 8.0),
                             &format!("B · {}", b.name),
                             Some(SLOT_B_COLOR),
+                            scene_opt,
+                            "chip_b_wipe",
                         );
                         if self.settings.color_probe && loading_amount < 0.01 {
                             let over_a = pointer_pos.map(|p| p.x < split_x).unwrap_or(true);
@@ -2942,7 +3418,7 @@ impl eframe::App for SecondLookApp {
                             } else {
                                 (b, "B", a, "A", draw_full_b)
                             };
-                            hovered_hex = paint_color_probe(ui, pane, dr, full_uv(), pointer_pos, ms, ml, Some((os, ol)));
+                            hovered_hex = paint_color_probe(ui, pane, dr, full_uv(), pointer_pos, ms, ml, Some((os, ol)), scene_opt);
                         }
                         if loading_amount < 0.01 {
                             paint_chip_bottom(
@@ -2951,25 +3427,33 @@ impl eframe::App for SecondLookApp {
                                 pane.bottom() - 2.0,
                                 tr(lang, "chip_wipe_hint"),
                                 1.0,
+                                scene_opt,
+                                "chip_hint_wipe",
                             );
                         }
+                        center_scene = Some(scene);
                     }
                     CompareView::Difference => {
                         let full = ui.available_rect_before_wrap();
                         ui.allocate_rect(full, Sense::hover());
                         let gain_key = (self.diff_gain * 10.0).round() as u32;
                         let need_update = match &self.diff_cache {
-                            Some((ta, tb, gk, _)) => {
+                            Some((ta, tb, gk, _, _, _)) => {
                                 *ta != a.texture.id() || *tb != b.texture.id() || *gk != gain_key
                             }
                             None => true,
                         };
                         if need_update {
-                            let tex = compute_diff_texture(&ctx, a, b, self.diff_gain);
+                            let (tex, tex_near, gtex) = compute_diff_texture(&ctx, a, b, self.diff_gain);
                             self.diff_cache =
-                                Some((a.texture.id(), b.texture.id(), gain_key, tex));
+                                Some((a.texture.id(), b.texture.id(), gain_key, tex, gtex, tex_near));
                         }
-                        let diff_tex = self.diff_cache.as_ref().unwrap().3.clone();
+                        let diff_tex = if self.settings.pixel_zoom && view_diff.zoom > 1.02 {
+                            self.diff_cache.as_ref().unwrap().5.clone()
+                        } else {
+                            self.diff_cache.as_ref().unwrap().3.clone()
+                        };
+                        let diff_glass = self.diff_cache.as_ref().unwrap().4.clone();
                         let (_, base) = fit_rect(full, tex_size(&diff_tex), 1.0);
                         let resp =
                             ui.interact(full, ui.scope_id().with("diff_pane"), Sense::click_and_drag());
@@ -2981,6 +3465,18 @@ impl eframe::App for SecondLookApp {
                             full_uv(),
                             Color32::WHITE,
                         );
+                        let scene = glass::GlassScene {
+                            base_bg: panel_bg,
+                            layer0: diff_glass.map(|tex| glass::GlassLayer {
+                                tex,
+                                draw_rect,
+                                uv: full_uv(),
+                                visible: draw_rect.intersect(full),
+                            }),
+                            layer1: None,
+                            divider_x: None,
+                        };
+                        let scene_opt = if scene.layer0.is_some() { Some(&scene) } else { None };
                         paint_chip_at(
                             ui.painter(),
                             full.min + Vec2::new(10.0, 10.0),
@@ -2991,6 +3487,8 @@ impl eframe::App for SecondLookApp {
                             ),
                             Some(ACCENT),
                             1.0,
+                            scene_opt,
+                            "chip_diff_fmt",
                         );
                         if view_diff.zoom > 1.02 {
                             paint_chip_at(
@@ -2999,6 +3497,8 @@ impl eframe::App for SecondLookApp {
                                 &format!("{:.0}%", view_diff.zoom * 100.0),
                                 None,
                                 1.0,
+                                scene_opt,
+                                "chip_zoom_diff",
                             );
                         }
                         paint_chip_bottom(
@@ -3007,7 +3507,10 @@ impl eframe::App for SecondLookApp {
                             full.bottom() - 6.0,
                             tr(lang, "chip_diff_bottom"),
                             1.0,
+                            scene_opt,
+                            "chip_hint_diff",
                         );
+                        center_scene = Some(scene);
                     }
                 },
                 (Some(a), _, _) => {
@@ -3023,7 +3526,7 @@ impl eframe::App for SecondLookApp {
                     let resp = ui.interact(full, ui.scope_id().with("single_pane"), Sense::click_and_drag());
                     view_a.handle_input(ui, &resp, full, base);
                     let draw_rect = view_draw_rect(full, base, &view_a);
-                    paint_shot(ui, shown, draw_rect, full_uv(), full, loading_amount, clip_hi_on, clip_sh_on);
+                    paint_shot(ui, shown, draw_rect, full_uv(), full, loading_amount, clip_hi_on, clip_sh_on, self.settings.pixel_zoom && view_a.zoom > 1.02);
                     let (badge_text, badge_color) = if peek_b {
                         (
                             trf(lang, "peek_b_fmt", &[("name", &shown.name)]),
@@ -3032,12 +3535,26 @@ impl eframe::App for SecondLookApp {
                     } else {
                         (format!("A · {}", shown.name), SLOT_A_COLOR)
                     };
+                    let scene = glass::GlassScene {
+                        base_bg: panel_bg,
+                        layer0: shown.glass_blur.clone().map(|tex| glass::GlassLayer {
+                            tex,
+                            draw_rect,
+                            uv: full_uv(),
+                            visible: draw_rect.intersect(full),
+                        }),
+                        layer1: None,
+                        divider_x: None,
+                    };
+                    let scene_opt = if scene.layer0.is_some() { Some(&scene) } else { None };
                     paint_chip_at(
                         ui.painter(),
                         full.min + Vec2::new(10.0, 10.0),
                         &badge_text,
                         Some(badge_color),
                         1.0,
+                        scene_opt,
+                        "chip_single_badge",
                     );
                     if view_a.zoom > 1.02 {
                         paint_chip_at(
@@ -3046,11 +3563,14 @@ impl eframe::App for SecondLookApp {
                             &format!("{:.0}%", view_a.zoom * 100.0),
                             None,
                             1.0,
+                            scene_opt,
+                            "chip_zoom_single",
                         );
                     }
                     if self.settings.color_probe && loading_amount < 0.01 {
-                        hovered_hex = paint_color_probe(ui, full, draw_rect, full_uv(), pointer_pos, shown, if peek_b { "B" } else { "A" }, None);
+                        hovered_hex = paint_color_probe(ui, full, draw_rect, full_uv(), pointer_pos, shown, if peek_b { "B" } else { "A" }, None, scene_opt);
                     }
+                    center_scene = Some(scene);
                 }
                 _ => {
                     self.paint_empty_screen(ui);
@@ -3099,15 +3619,18 @@ impl eframe::App for SecondLookApp {
 
         if self.loading_fx.is_visible() {
             let op_text = loading_op_text(lang, &self.in_flight_paths);
-            if self
-                .loading_fx
-                .paint(&ctx, lang, self.settings.beautiful_animations, &op_text)
-            {
+            if self.loading_fx.paint(
+                &ctx,
+                lang,
+                self.settings.beautiful_animations,
+                &op_text,
+                center_scene.as_ref(),
+            ) {
                 self.loading_fx.dismiss();
             }
         }
         if self.settings_open {
-            self.paint_settings(&ctx);
+            self.paint_settings(&ctx, center_scene.as_ref());
         }
         if self.loading > 0
             || self.loading_fx.is_visible()

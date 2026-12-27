@@ -1,4 +1,4 @@
-use crate::branding;
+use crate::{branding, glass};
 use crate::i18n::tr;
 use crate::settings::Language;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2, pos2};
@@ -131,14 +131,21 @@ impl LoadingAnimation {
         self.amount > 0.0
     }
 
-    pub fn paint(&self, ctx: &egui::Context, lang: Language, beautiful: bool, op_text: &str) -> bool {
+    pub fn paint(
+        &self,
+        ctx: &egui::Context,
+        lang: Language,
+        beautiful: bool,
+        op_text: &str,
+        scene: Option<&glass::GlassScene>,
+    ) -> bool {
         let opacity = self.amount();
         if opacity <= 0.0 {
             return false;
         }
 
         if !beautiful {
-            return self.paint_fast(ctx, opacity, lang, op_text);
+            return self.paint_fast(ctx, opacity, lang, op_text, scene);
         }
 
         let screen = ctx.content_rect();
@@ -158,17 +165,27 @@ impl LoadingAnimation {
                 let unit = base_unit * scale;
                 let card_center = screen.center();
                 let card = Rect::from_center_size(card_center, Vec2::new(370.0, 282.0) * unit);
-                painter.rect_filled(
-                    card,
-                    18.0 * unit,
-                    with_alpha(SURFACE, (250.0 * opacity) as u8),
-                );
-                painter.rect_stroke(
-                    card,
-                    18.0 * unit,
-                    Stroke::new(1.0, MUTED.gamma_multiply(opacity * 0.22)),
-                    egui::StrokeKind::Inside,
-                );
+                if glass::is_enabled() {
+                    glass::paint(
+                        painter,
+                        card,
+                        scene,
+                        egui::Id::unique("loading_beautiful_glass_card"),
+                        opacity,
+                    );
+                } else {
+                    painter.rect_filled(
+                        card,
+                        18.0 * unit,
+                        with_alpha(SURFACE, (250.0 * opacity) as u8),
+                    );
+                    painter.rect_stroke(
+                        card,
+                        18.0 * unit,
+                        Stroke::new(1.0, MUTED.gamma_multiply(opacity * 0.22)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
 
                 let clipped = painter.with_clip_rect(card.shrink(1.0));
                 let travel = card.width() + 260.0 * unit;
@@ -280,7 +297,14 @@ impl LoadingAnimation {
             .inner
     }
 
-    fn paint_fast(&self, ctx: &egui::Context, opacity: f32, _lang: Language, op_text: &str) -> bool {
+    fn paint_fast(
+        &self,
+        ctx: &egui::Context,
+        opacity: f32,
+        _lang: Language,
+        op_text: &str,
+        scene: Option<&glass::GlassScene>,
+    ) -> bool {
         let screen = ctx.content_rect();
         egui::Area::new(egui::Id::unique("secondlook_decoding_fast"))
             .order(egui::Order::Foreground)
@@ -294,13 +318,23 @@ impl LoadingAnimation {
 
                 let card_center = screen.center();
                 let card = Rect::from_center_size(card_center, Vec2::new(360.0, 138.0));
-                painter.rect_filled(card, 12.0, SURFACE.gamma_multiply(opacity));
-                painter.rect_stroke(
-                    card,
-                    12.0,
-                    Stroke::new(1.0, MUTED.gamma_multiply(opacity * 0.28)),
-                    egui::StrokeKind::Inside,
-                );
+                if glass::is_enabled() {
+                    glass::paint(
+                        painter,
+                        card,
+                        scene,
+                        egui::Id::unique("loading_fast_glass_card"),
+                        opacity,
+                    );
+                } else {
+                    painter.rect_filled(card, 12.0, SURFACE.gamma_multiply(opacity));
+                    painter.rect_stroke(
+                        card,
+                        12.0,
+                        Stroke::new(1.0, MUTED.gamma_multiply(opacity * 0.28)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
 
                 painter.text(
                     pos2(card_center.x, card.top() + 36.0),

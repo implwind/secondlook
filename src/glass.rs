@@ -1,0 +1,798 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+use crate::settings::GlassParams;
+use eframe::egui::{self, Color32, Rect, Shape};
+use eframe::egui_wgpu::{self, wgpu};
+
+const GLASS_WGSL: &str = r#"
+struct Uniforms {
+    rect: vec4<f32>,
+    screen: vec4<f32>,
+    optics: vec4<f32>,
+    tint: vec4<f32>,
+    style: vec4<f32>,
+    misc: vec4<f32>,
+    base_bg: vec4<f32>,
+    l0_draw: vec4<f32>,
+    l0_uv: vec4<f32>,
+    l0_vis: vec4<f32>,
+    l1_draw: vec4<f32>,
+    l1_uv: vec4<f32>,
+    l1_vis: vec4<f32>,
+    divider: vec4<f32>,
+    spec: vec4<f32>,
+    shadow_p: vec4<f32>,
+    light: vec4<f32>,
+};
+
+@group(0) @binding(0) var tex0: texture_2d<f32>;
+@group(0) @binding(1) var tex1: texture_2d<f32>;
+@group(0) @binding(2) var tex_sampler: sampler;
+@group(1) @binding(0) var<uniform> u: Uniforms;
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) pos_pt: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0)
+    );
+    let ndc = positions[vi];
+    var out: VsOut;
+    out.clip_pos = vec4<f32>(ndc, 0.0, 1.0);
+    out.pos_pt = vec2<f32>(
+        (ndc.x * 0.5 + 0.5) * u.screen.x,
+        (0.5 - ndc.y * 0.5) * u.screen.y
+    );
+    return out;
+}
+
+fn linear_from_gamma_rgb(srgb: vec3<f32>) -> vec3<f32> {
+    let cutoff = srgb < vec3<f32>(0.04045);
+    let lower = srgb / 12.92;
+    let higher = pow((srgb + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(higher, lower, cutoff);
+}
+
+fn sd_round_box(p: vec2<f32>, half_size: vec2<f32>, r: f32) -> f32 {
+    let rr = min(r, min(half_size.x, half_size.y));
+    let b = max(half_size - vec2<f32>(rr), vec2<f32>(0.0));
+    let q = abs(p) - b;
+    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - rr;
+}
+
+fn sdf_grad(p: vec2<f32>, half_size: vec2<f32>, r: f32) -> vec2<f32> {
+    let e = 1.25;
+    let dx = sd_round_box(p + vec2<f32>(e, 0.0), half_size, r) - sd_round_box(p - vec2<f32>(e, 0.0), half_size, r);
+    let dy = sd_round_box(p + vec2<f32>(0.0, e), half_size, r) - sd_round_box(p - vec2<f32>(0.0, e), half_size, r);
+    return normalize(vec2<f32>(dx, dy) + vec2<f32>(0.00001, 0.0));
+}
+
+fn sample_scene(q: vec2<f32>) -> vec3<f32> {
+    var col = u.base_bg.rgb;
+    if u.misc.y > 0.5 {
+        if u.l0_vis.z > u.l0_vis.x && u.l0_vis.w > u.l0_vis.y {
+            if q.x >= u.l0_vis.x && q.x <= u.l0_vis.z && q.y >= u.l0_vis.y && q.y <= u.l0_vis.w {
+                let f = (q - u.l0_draw.xy) / max(u.l0_draw.zw, vec2<f32>(1.0));
+                let uv = u.l0_uv.xy + f * u.l0_uv.zw;
+                col = textureSampleLevel(tex0, tex_sampler, uv, 0.0).rgb;
+            }
+        }
+        if u.l1_vis.z > u.l1_vis.x && u.l1_vis.w > u.l1_vis.y {
+            if q.x >= u.l1_vis.x && q.x <= u.l1_vis.z && q.y >= u.l1_vis.y && q.y <= u.l1_vis.w {
+                let f = (q - u.l1_draw.xy) / max(u.l1_draw.zw, vec2<f32>(1.0));
+                let uv = u.l1_uv.xy + f * u.l1_uv.zw;
+                col = textureSampleLevel(tex1, tex_sampler, uv, 0.0).rgb;
+            }
+        }
+    }
+    if u.divider.z > 0.5 {
+        let dx = abs(q.x - u.divider.x);
+        let dark = 1.0 - smoothstep(0.8, 2.1, dx);
+        let white_l = 1.0 - smoothstep(0.3, 0.95, dx);
+        col = mix(col, vec3<f32>(0.0), dark * 0.47);
+        col = mix(col, vec3<f32>(1.0), white_l * u.divider.y);
+    }
+    return col;
+}
+
+fn sat_boost(c: vec3<f32>, sat: f32) -> vec3<f32> {
+    let luma = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    return clamp(mix(vec3<f32>(luma), c, sat), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn ign(p: vec2<f32>) -> f32 {
+    return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let center = (u.rect.xy + u.rect.zw) * 0.5;
+    let half_size = max((u.rect.zw - u.rect.xy) * 0.5, vec2<f32>(0.5));
+    let radius = clamp(u.screen.z, 0.0, min(half_size.x, half_size.y));
+    let p = in.pos_pt - center;
+
+    let d = sd_round_box(p, half_size, radius);
+    let grad = sdf_grad(p, half_size, radius);
+
+    let coverage = 1.0 - smoothstep(-0.55, 0.55, d);
+
+    let shadow_strength = u.style.w;
+    var shadow_alpha = 0.0;
+    if shadow_strength > 0.001 {
+        let s_blur = max(u.shadow_p.x, 0.5);
+        let s_off = u.shadow_p.y;
+        let s_spread = max(u.shadow_p.z, 12.0);
+        let d_sh = sd_round_box(p - vec2<f32>(0.0, s_off), half_size, radius);
+        let outside = max(d_sh, 0.0);
+        shadow_alpha = shadow_strength * exp(-outside / s_blur) * (1.0 - smoothstep(s_spread - 10.0, s_spread, outside));
+    }
+
+    let opacity = clamp(u.style.z, 0.0, 1.0);
+
+    var glass_rgb = u.base_bg.rgb;
+    if coverage > 0.001 {
+        let bevel = max(u.screen.w, 1.0);
+        let u_depth = clamp(-d / bevel, 0.0, 1.0);
+        let lens_w = smoothstep(0.0, 1.0, 1.0 - u_depth);
+
+        let refr_pt = u.optics.x;
+        let disp = u.optics.y;
+        let center_ca = u.optics.w;
+
+        let half_diag = max(length(half_size), 1.0);
+        let radial = p / half_diag;
+        let refr_vec = -grad * (refr_pt * lens_w);
+
+        let q_r = in.pos_pt + refr_vec * (1.0 - disp) + radial * center_ca;
+        let q_g = in.pos_pt + refr_vec;
+        let q_b = in.pos_pt + refr_vec * (1.0 + disp) - radial * center_ca;
+
+        let blur_r = max(u.optics.z, 0.0);
+        let rot = ign(floor(in.pos_pt)) * 6.2831853;
+        let cr_rot = cos(rot);
+        let sr_rot = sin(rot);
+        let n_samp = clamp(u32(u.shadow_p.w + 0.5), 1u, 64u);
+        let nf = f32(n_samp);
+        var acc = vec3<f32>(0.0);
+        for (var i = 0u; i < n_samp; i = i + 1u) {
+            let fi = f32(i) + 0.5;
+            let rr = sqrt(fi / nf) * blur_r;
+            let a = f32(i) * 2.39996323;
+            let off0 = vec2<f32>(cos(a), sin(a)) * rr;
+            let off = vec2<f32>(off0.x * cr_rot - off0.y * sr_rot, off0.x * sr_rot + off0.y * cr_rot);
+            acc.x = acc.x + sample_scene(q_r + off).r;
+            acc.y = acc.y + sample_scene(q_g + off).g;
+            acc.z = acc.z + sample_scene(q_b + off).b;
+        }
+        var bg = acc / nf;
+        bg = sat_boost(bg, u.style.y);
+        bg = clamp(bg * u.base_bg.w, vec3<f32>(0.0), vec3<f32>(1.0));
+
+        let tint = u.tint;
+        glass_rgb = mix(bg, tint.rgb, tint.a);
+
+        let light_dir = vec2<f32>(u.light.x, u.light.y);
+        let ndl = dot(grad, light_dir);
+        let up_lit = clamp(ndl, 0.0, 1.0);
+        let down_lit = clamp(-ndl, 0.0, 1.0);
+
+        let t_edge = max(-d, 0.0);
+        let spec_env = pow(up_lit, 2.0) * 0.8 + 0.2 * pow(down_lit, 2.0);
+        let sx = (t_edge - u.spec.x) / max(u.spec.y, 0.05);
+        let spec_val = exp(-sx * sx) * spec_env * u.style.x;
+        glass_rgb = glass_rgb * (1.0 - spec_val * 0.25) + vec3<f32>(spec_val);
+
+        let shade_x = (t_edge - 1.6) / 3.8;
+        let inner_shade = exp(-shade_x * shade_x) * pow(down_lit, 1.4) * u.spec.z;
+        glass_rgb = glass_rgb * (1.0 - inner_shade);
+
+        let rim_base = u.misc.x;
+        let rim_bright = rim_base * (0.45 + 0.55 * clamp(0.5 + 0.5 * ndl, 0.0, 1.0));
+        let rw = max(u.spec.w, 0.15);
+        let rim_alpha = (1.0 - smoothstep(rw * 0.35, rw * 1.35, abs(d + rw * 0.8))) * rim_bright;
+        glass_rgb = mix(glass_rgb, vec3<f32>(1.0), rim_alpha);
+
+        let rel_y = clamp((in.pos_pt.y - u.rect.y) / max(u.rect.w - u.rect.y, 1.0), 0.0, 1.0);
+        let sheen = (1.0 - rel_y) * (1.0 - rel_y) * u.misc.w;
+        glass_rgb = clamp(glass_rgb + vec3<f32>(sheen), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+
+    var out_rgb = glass_rgb;
+    if u.misc.z > 0.5 {
+        out_rgb = linear_from_gamma_rgb(clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
+    }
+
+    let out_a = mix(shadow_alpha, 1.0, coverage) * opacity;
+    let premul_rgb = out_rgb * (coverage * opacity);
+    return vec4<f32>(premul_rgb, out_a);
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GlassUniforms {
+    rect: [f32; 4],
+    screen: [f32; 4],
+    optics: [f32; 4],
+    tint: [f32; 4],
+    style: [f32; 4],
+    misc: [f32; 4],
+    base_bg: [f32; 4],
+    l0_draw: [f32; 4],
+    l0_uv: [f32; 4],
+    l0_vis: [f32; 4],
+    l1_draw: [f32; 4],
+    l1_uv: [f32; 4],
+    l1_vis: [f32; 4],
+    divider: [f32; 4],
+    spec: [f32; 4],
+    shadow_p: [f32; 4],
+    light: [f32; 4],
+}
+
+impl GlassUniforms {
+    fn as_bytes(&self) -> &[u8] {
+        unsafe {
+            std::slice::from_raw_parts(
+                (self as *const GlassUniforms).cast::<u8>(),
+                std::mem::size_of::<GlassUniforms>(),
+            )
+        }
+    }
+}
+
+struct CachedInstance {
+    keys: (u64, u64),
+    uniform_buf: wgpu::Buffer,
+    tex_bg: wgpu::BindGroup,
+    params_bg: wgpu::BindGroup,
+}
+
+pub struct GlassShared {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pipeline: wgpu::RenderPipeline,
+    tex_bgl: wgpu::BindGroupLayout,
+    param_bgl: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    fallback_view: wgpu::TextureView,
+    output_is_srgb: bool,
+    cache: Mutex<HashMap<u64, CachedInstance>>,
+}
+
+static SHARED: OnceLock<Arc<GlassShared>> = OnceLock::new();
+static LIVE_PARAMS: OnceLock<RwLock<GlassParams>> = OnceLock::new();
+
+pub fn sync_params(p: &GlassParams) {
+    if let Some(lock) = LIVE_PARAMS.get() {
+        *lock.write().unwrap_or_else(|e| e.into_inner()) = *p;
+    } else {
+        let _ = LIVE_PARAMS.set(RwLock::new(*p));
+    }
+}
+
+fn current_params() -> GlassParams {
+    match LIVE_PARAMS.get() {
+        Some(lock) => *lock.read().unwrap_or_else(|e| e.into_inner()),
+        None => GlassParams::default(),
+    }
+}
+
+pub fn is_enabled() -> bool {
+    is_available() && current_params().enabled
+}
+
+pub fn init(render_state: &eframe::egui_wgpu::RenderState) {
+    if SHARED.get().is_some() {
+        return;
+    }
+    let device = &render_state.device;
+    let queue = &render_state.queue;
+    let target_format = render_state.target_format;
+    let output_is_srgb = target_format.is_srgb();
+
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("secondlook_liquid_glass"),
+        source: wgpu::ShaderSource::Wgsl(GLASS_WGSL.into()),
+    });
+
+    let tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("sl_glass_tex_bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+
+    let param_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("sl_glass_param_bgl"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("sl_glass_pl"),
+        bind_group_layouts: &[Some(&tex_bgl), Some(&param_bgl)],
+        immediate_size: 0,
+    });
+
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("sl_glass_pipeline"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            entry_point: Some("vs_main"),
+            module: &module,
+            buffers: &[],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            unclipped_depth: false,
+            conservative: false,
+            cull_mode: None,
+            front_face: wgpu::FrontFace::default(),
+            polygon_mode: wgpu::PolygonMode::default(),
+            strip_index_format: None,
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState {
+            alpha_to_coverage_enabled: false,
+            count: 1,
+            mask: !0,
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend: Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("sl_glass_sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        lod_min_clamp: 0.0,
+        lod_max_clamp: 0.0,
+        compare: None,
+        anisotropy_clamp: 1,
+        border_color: None,
+    });
+
+    let fallback_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("sl_glass_fallback_tex"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &fallback_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &[24, 25, 30, 255],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    let fallback_view = fallback_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let shared = Arc::new(GlassShared {
+        device: device.clone(),
+        queue: queue.clone(),
+        pipeline,
+        tex_bgl,
+        param_bgl,
+        sampler,
+        fallback_view,
+        output_is_srgb,
+        cache: Mutex::new(HashMap::new()),
+    });
+    let _ = SHARED.set(shared);
+}
+
+pub fn is_available() -> bool {
+    SHARED.get().is_some()
+}
+
+fn shared() -> Option<&'static Arc<GlassShared>> {
+    SHARED.get()
+}
+
+static NEXT_TEX_KEY: AtomicU64 = AtomicU64::new(1);
+
+pub struct GlassTexture {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    key: u64,
+}
+
+impl GlassTexture {
+    pub fn from_rgba(image: &image::RgbaImage) -> Option<Arc<Self>> {
+        let shared = shared()?;
+        let w = image.width().max(1);
+        let h = image.height().max(1);
+        let texture = shared.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sl_glass_backdrop_tex"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        shared.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            image.as_raw(),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * w),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Some(Arc::new(Self {
+            _texture: texture,
+            view,
+            key: NEXT_TEX_KEY.fetch_add(1, Ordering::Relaxed),
+        }))
+    }
+}
+
+#[derive(Clone)]
+pub struct GlassLayer {
+    pub tex: Arc<GlassTexture>,
+    pub draw_rect: Rect,
+    pub uv: Rect,
+    pub visible: Rect,
+}
+
+#[derive(Clone)]
+pub struct GlassScene {
+    pub base_bg: Color32,
+    pub layer0: Option<GlassLayer>,
+    pub layer1: Option<GlassLayer>,
+    pub divider_x: Option<f32>,
+}
+
+struct GlassCallback {
+    queue: wgpu::Queue,
+    pipeline: wgpu::RenderPipeline,
+    uniform_buf: wgpu::Buffer,
+    tex_bg: wgpu::BindGroup,
+    params_bg: wgpu::BindGroup,
+    uniforms: GlassUniforms,
+    outer_rect: Rect,
+}
+
+impl egui_wgpu::CallbackTrait for GlassCallback {
+    fn paint(
+        &self,
+        info: egui::PaintCallbackInfo,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        _callback_resources: &egui_wgpu::CallbackResources,
+    ) {
+        let clip = info.clip_rect.intersect(self.outer_rect);
+        let ppp = info.pixels_per_point;
+        let x0 = (clip.min.x * ppp).floor().max(0.0);
+        let y0 = (clip.min.y * ppp).floor().max(0.0);
+        let x1 = (clip.max.x * ppp).ceil().min(info.screen_size_px[0] as f32);
+        let y1 = (clip.max.y * ppp).ceil().min(info.screen_size_px[1] as f32);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+
+        let mut u = self.uniforms;
+        u.screen[0] = info.screen_size_px[0] as f32 / ppp;
+        u.screen[1] = info.screen_size_px[1] as f32 / ppp;
+        self.queue.write_buffer(&self.uniform_buf, 0, u.as_bytes());
+
+        render_pass.set_viewport(
+            0.0,
+            0.0,
+            info.screen_size_px[0] as f32,
+            info.screen_size_px[1] as f32,
+            0.0,
+            1.0,
+        );
+        render_pass.set_scissor_rect(x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32);
+        render_pass.set_pipeline(&self.pipeline);
+        render_pass.set_bind_group(0, &self.tex_bg, &[]);
+        render_pass.set_bind_group(1, &self.params_bg, &[]);
+        render_pass.draw(0..3, 0..1);
+    }
+}
+
+pub fn paint(
+    painter: &egui::Painter,
+    rect: Rect,
+    scene: Option<&GlassScene>,
+    id: egui::Id,
+    opacity: f32,
+) {
+    if !is_enabled() {
+        return;
+    }
+    painter.add(make_shape(rect, scene, id, opacity));
+}
+
+pub fn make_shape(
+    rect: Rect,
+    scene: Option<&GlassScene>,
+    id: egui::Id,
+    opacity: f32,
+) -> Shape {
+    if !is_enabled() || rect.width() < 2.0 || rect.height() < 2.0 {
+        return Shape::Noop;
+    }
+    let Some(shared) = shared() else {
+        return Shape::Noop;
+    };
+    let p = current_params();
+
+    let view0 = scene
+        .and_then(|s| s.layer0.as_ref())
+        .map(|l| &l.tex.view)
+        .unwrap_or(&shared.fallback_view);
+    let view1 = scene
+        .and_then(|s| s.layer1.as_ref())
+        .map(|l| &l.tex.view)
+        .unwrap_or(&shared.fallback_view);
+    let keys = (
+        scene
+            .and_then(|s| s.layer0.as_ref())
+            .map(|l| l.tex.key)
+            .unwrap_or(0),
+        scene
+            .and_then(|s| s.layer1.as_ref())
+            .map(|l| l.tex.key)
+            .unwrap_or(0),
+    );
+
+    let cache_key = id.value();
+    let (uniform_buf, tex_bg, params_bg) = {
+        let mut cache = shared.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let need_new = match cache.get(&cache_key) {
+            Some(inst) => inst.keys != keys,
+            None => true,
+        };
+        if need_new {
+            let uniform_buf = shared.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sl_glass_uniform"),
+                size: std::mem::size_of::<GlassUniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let params_bg = shared.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("sl_glass_params_bg"),
+                layout: &shared.param_bgl,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                }],
+            });
+            let tex_bg = shared.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("sl_glass_tex_bg"),
+                layout: &shared.tex_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(view0),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(view1),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&shared.sampler),
+                    },
+                ],
+            });
+            cache.insert(
+                cache_key,
+                CachedInstance {
+                    keys,
+                    uniform_buf,
+                    tex_bg,
+                    params_bg,
+                },
+            );
+        }
+        let inst = cache.get(&cache_key).unwrap();
+        (
+            inst.uniform_buf.clone(),
+            inst.tex_bg.clone(),
+            inst.params_bg.clone(),
+        )
+    };
+
+    let base_bg = scene.map(|s| s.base_bg).unwrap_or(Color32::from_rgb(20, 21, 25));
+    let (l0_draw, l0_uv, l0_vis) = layer_arrays(scene.and_then(|s| s.layer0.as_ref()));
+    let (l1_draw, l1_uv, l1_vis) = layer_arrays(scene.and_then(|s| s.layer1.as_ref()));
+
+    let ang = p.light_angle.to_radians();
+    let lx = ang.cos();
+    let ly = ang.sin();
+
+    let shadow_spread = (p.shadow_blur * 3.0 + p.shadow_offset + 12.0).clamp(15.0, 120.0);
+
+    let uniforms = GlassUniforms {
+        rect: rect_minmax(rect),
+        screen: [0.0, 0.0, p.radius, p.bevel],
+        optics: [p.refraction, p.dispersion, p.blur_radius, p.center_ca],
+        tint: [
+            p.tint[0] as f32 / 255.0,
+            p.tint[1] as f32 / 255.0,
+            p.tint[2] as f32 / 255.0,
+            p.tint_alpha.clamp(0.0, 1.0),
+        ],
+        style: [
+            p.highlight,
+            p.saturation,
+            opacity.clamp(0.0, 1.0),
+            p.shadow,
+        ],
+        misc: [
+            p.rim_alpha,
+            if scene.map(|s| s.layer0.is_some() || s.layer1.is_some() || s.divider_x.is_some()).unwrap_or(false) {
+                1.0
+            } else {
+                0.0
+            },
+            if shared.output_is_srgb { 1.0 } else { 0.0 },
+            p.sheen,
+        ],
+        base_bg: [base_bg.r() as f32 / 255.0, base_bg.g() as f32 / 255.0, base_bg.b() as f32 / 255.0, p.brightness],
+        l0_draw,
+        l0_uv,
+        l0_vis,
+        l1_draw,
+        l1_uv,
+        l1_vis,
+        divider: [
+            scene.and_then(|s| s.divider_x).unwrap_or(0.0),
+            1.0,
+            if scene.and_then(|s| s.divider_x).is_some() { 1.0 } else { 0.0 },
+            0.0,
+        ],
+        spec: [p.highlight_offset, p.highlight_width, p.inner_shade, p.rim_width],
+        shadow_p: [p.shadow_blur, p.shadow_offset, shadow_spread, p.blur_samples as f32],
+        light: [lx, ly, 0.0, 0.0],
+    };
+
+    let shadow_pad = if p.shadow > 0.01 {
+        shadow_spread * opacity.clamp(0.2, 1.0)
+    } else {
+        2.0
+    };
+    let outer_rect = rect.expand(shadow_pad);
+    let cb = GlassCallback {
+        queue: shared.queue.clone(),
+        pipeline: shared.pipeline.clone(),
+        uniform_buf,
+        tex_bg,
+        params_bg,
+        uniforms,
+        outer_rect,
+    };
+    let paint_cb = egui_wgpu::Callback::new_paint_callback(outer_rect, cb);
+    Shape::Callback(paint_cb)
+}
+
+fn layer_arrays(layer: Option<&GlassLayer>) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    match layer {
+        Some(l) if l.visible.width() > 0.0 && l.visible.height() > 0.0 => (
+            rect_xywh(l.draw_rect),
+            [
+                l.uv.min.x,
+                l.uv.min.y,
+                l.uv.width(),
+                l.uv.height(),
+            ],
+            rect_minmax(l.visible),
+        ),
+        _ => ([0.0; 4], [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0]),
+    }
+}
+
+fn rect_xywh(r: Rect) -> [f32; 4] {
+    [r.min.x, r.min.y, r.width(), r.height()]
+}
+
+fn rect_minmax(r: Rect) -> [f32; 4] {
+    [r.min.x, r.min.y, r.max.x, r.max.y]
+}
