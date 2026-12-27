@@ -14,10 +14,13 @@
 - Три режима сравнения: **«Рядом»**, **«Шторка»** (перетаскиваемый разделитель поверх одного кадра) и **«Разница»** (карта отличий пикселей с усилением 1×–16× для поиска ретуши и потери текстур).
 - Зум колесом мыши и панорамирование с синхронизацией между кадрами (двойной клик возвращает 100%), переключение A/B клавишей `F`, просмотр кадра B с удержанием `Space` в одиночном режиме.
 - Быстрый ввод: перетаскивание файлов прямо в окно (2 файла сразу в A и B, 1 файл с `Shift` — сразу в B), мультивыбор в диалоге, параллельный фоновый декод до 3 файлов с учётом EXIF-поворота, открытие файлов аргументами командной строки (`secondlook.exe a.jpg b.jpg`).
-- Анимация заставки с кольцом-прогрессбаром при запуске и плавная карточка состояния при декодировании изображений.
+- Листание кадров текущей папки стрелками `←` и `→` (в слот A, с зажатым `Shift` — в слот B). Защита от гонки потоков: при быстром перелистывании итоговым всегда остаётся последний запрошенный кадр.
+- Пипетка цвета при наведении на фото: свотч, RGB, HEX и яркость точки (отключается чекбоксом в правой панели). В сравнении показывает цвет одной и той же точки сразу в A и B. Клавиша `C` копирует HEX в буфер обмена.
+- Полноэкранный режим по `F11` (выход по `Esc` или повторному `F11`).
+- Анимация заставки с кольцом-прогрессбаром при запуске и карточка декодирования с таким же кольцом-прогрессбаром и процентами: кольцо растёт во время декода и добирает до 100% перед плавным закрытием окошка.
 - Интеграция с Проводником без прав администратора: кнопка в правой панели добавляет/убирает пункт «Открыть с помощью secondlook» (с иконкой программы) в контекстном меню картинок (HKCU). Одно окно на программу: повторный запуск или выбор из меню не плодит окна, а передаёт файл(ы) уже открытому окну и выводит его на передний план; 2 выбранных файла открываются сразу в A и B. На Windows 11 пункт доступен через «Показать дополнительные параметры» / Shift+F10.
 
-Горячие клавиши: `Ctrl+O` — открыть кадр, `F` — поменять A и B местами, удерживать `Space` — временно показать B. Поддерживаются JPG, PNG, WEBP, TIFF, BMP.
+Горячие клавиши: `Ctrl+O` — открыть кадр, `F` — поменять A и B местами, `←`/`→` — листать папку (`Shift` — в B), `C` — скопировать HEX пипетки, `F11` — полный экран, удерживать `Space` — временно показать B, `J`/`K`/`L` — подсветка пересветов и провалов теней. Поддерживаются JPG, PNG, WEBP, TIFF, BMP.
 
 ### Как считаются метрики
 
@@ -75,6 +78,9 @@ It helps review exposure, white balance/warmth, and contrast, and compare two ve
 - Three compare views: **Side by side**, **Wipe** (draggable split handle), and **Difference** (amplified 1x–16x pixel difference for spotting retouching and detail loss).
 - Mouse-wheel zoom and panning with sync option (double-click resets to 100%), `F` to swap A/B, hold `Space` to peek at frame B in single view.
 - Drag-and-drop files into the window (two files go straight to A and B, one file with `Shift` goes to B), multi-file picker, parallel background decoding of up to 3 files with EXIF orientation support, command-line file arguments (`secondlook.exe a.jpg b.jpg`).
+- Folder browsing with arrow keys: Left/Right loads previous/next image in the folder into A (with Shift into B), protected against out-of-order background decodes.
+- Color picker on hover: RGB, HEX and brightness readout (toggleable in the right panel). In compare mode shows the same point in A and B side by side; `C` copies the HEX to clipboard.
+- Fullscreen mode on `F11` (exit via `Esc` or `F11`).
 - Splash screen with a single progress-ring animation and a smooth decoding overlay card.
 - Optional Explorer context-menu item ("Открыть с помощью secondlook", with embedded icon) via a right-panel button — per-user registry (HKCU), no admin rights required. Single-instance app: re-opening files forwards them to the existing window (2 selected files go to A and B) and brings it to front (Windows 11: under "Show more options" / Shift+F10).
 

@@ -11,9 +11,16 @@ fn with_alpha(color: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
 
+fn smoothstep01(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 pub struct LoadingAnimation {
     amount: f32,
     elapsed: f32,
+    progress: f32,
+    wave_peak: usize,
 }
 
 impl LoadingAnimation {
@@ -21,15 +28,42 @@ impl LoadingAnimation {
         Self {
             amount: 0.0,
             elapsed: 0.0,
+            progress: 0.0,
+            wave_peak: 1,
         }
     }
 
-    pub fn update(&mut self, active: bool, dt: f32) {
-        let step = dt / if active { 0.45 } else { 0.6 };
-        self.amount = (self.amount + if active { step } else { -step }).clamp(0.0, 1.0);
-        if self.amount > 0.0 {
+    pub fn update(&mut self, active: bool, dt: f32, remaining: usize) {
+        if active {
+            self.wave_peak = self.wave_peak.max(remaining).max(1);
+            self.amount = (self.amount + dt / 0.35).clamp(0.0, 1.0);
             self.elapsed += dt;
+
+            let time_curve = (1.0 - (-self.elapsed * 1.5).exp()) * 0.90;
+            let real_done = if self.wave_peak > 0 {
+                1.0 - (remaining.min(self.wave_peak) as f32 / self.wave_peak as f32)
+            } else {
+                0.0
+            };
+            let target = (0.55 * time_curve + 0.45 * real_done).clamp(self.progress, 0.93);
+            self.progress += (target - self.progress) * (1.0 - (-dt * 14.0).exp());
+        } else if self.amount > 0.0 {
+            let sprint = 1.0 - (-dt * 13.0).exp();
+            self.progress = (self.progress + (1.0 - self.progress) * sprint).min(1.0);
+            if self.amount < 1.0 && self.progress < 0.85 {
+                self.amount = (self.amount + dt / 0.15).clamp(0.0, 1.0);
+            } else {
+                self.amount = (self.amount - dt / 0.42).clamp(0.0, 1.0);
+            }
+            self.elapsed += dt;
+            if self.amount <= 0.0 {
+                self.progress = 0.0;
+                self.elapsed = 0.0;
+                self.wave_peak = 1;
+            }
         } else {
+            self.progress = 0.0;
+            self.wave_peak = 1;
             self.elapsed = 0.0;
         }
     }
@@ -92,42 +126,49 @@ impl LoadingAnimation {
                 }
 
                 let bar_y = card.bottom() - 22.0 * unit;
-                let track_w = 240.0 * unit;
-                let seg_w = 72.0 * unit;
-                let track = Rect::from_center_size(
+                let pct = (self.progress * 100.0).round().clamp(0.0, 100.0) as u32;
+                painter.text(
                     pos2(card_center.x, bar_y),
-                    Vec2::new(track_w, 3.0 * unit),
+                    Align2::CENTER_CENTER,
+                    format!("{pct}%"),
+                    FontId::monospace(11.5 * unit),
+                    MUTED.gamma_multiply(opacity * 0.9),
                 );
-                painter.rect_filled(track, 2.0 * unit, with_alpha(MUTED, (opacity * 32.0) as u8));
-                let phase = 0.5 - 0.5 * (self.elapsed * 2.6).cos();
-                let seg_x = track.left() + (track_w - seg_w) * phase;
-                let seg_rect = Rect::from_min_max(
-                    pos2(seg_x, track.top()),
-                    pos2(seg_x + seg_w, track.bottom()),
-                );
-                painter.rect_filled(seg_rect, 2.0 * unit, with_alpha(ACCENT, (opacity * 210.0) as u8));
 
                 let mark_center = pos2(card_center.x, card_center.y - 43.0 * unit);
-                let vanish_t = (self.elapsed / 0.95).clamp(0.0, 1.0);
-                let ring_alpha = (1.0 - vanish_t * vanish_t * (3.0 - 2.0 * vanish_t)) * opacity;
-                if ring_alpha > 0.005 {
-                    let expand = 1.0 + vanish_t * 0.16;
+                let ring_radius = 66.0 * unit;
+                let ring_start = -std::f32::consts::TAU * 0.25;
+                painter.circle_stroke(
+                    mark_center,
+                    ring_radius,
+                    Stroke::new(2.0, MUTED.gamma_multiply(opacity * 0.16)),
+                );
+                if self.progress > 0.002 {
                     branding::paint_arc(
                         painter,
                         mark_center,
-                        72.0 * unit * expand,
-                        -std::f32::consts::TAU * 0.25 + self.elapsed * 0.8,
-                        std::f32::consts::TAU * 0.78,
-                        Stroke::new(1.1, INK.gamma_multiply(ring_alpha * 0.20)),
+                        ring_radius,
+                        ring_start,
+                        std::f32::consts::TAU * self.progress,
+                        Stroke::new(6.0, ACCENT.gamma_multiply(opacity * 0.10)),
                     );
                     branding::paint_arc(
                         painter,
                         mark_center,
-                        58.0 * unit * expand,
-                        std::f32::consts::TAU * 0.25 - self.elapsed * 1.1,
-                        -std::f32::consts::TAU * 0.70,
-                        Stroke::new(1.2, ACCENT.gamma_multiply(ring_alpha * 0.38)),
+                        ring_radius,
+                        ring_start,
+                        std::f32::consts::TAU * self.progress,
+                        Stroke::new(2.5, ACCENT.gamma_multiply(opacity * 0.95)),
                     );
+                }
+                let tip_vis = smoothstep01(self.progress / 0.03)
+                    * (1.0 - smoothstep01((self.progress - 0.94) / 0.06));
+                if tip_vis > 0.001 {
+                    let tip_angle = ring_start + std::f32::consts::TAU * self.progress;
+                    let tip = mark_center
+                        + egui::Vec2::angled(tip_angle) * ring_radius;
+                    painter.circle_filled(tip, 2.2 * unit, Color32::from_rgb(235, 222, 255).gamma_multiply(opacity * tip_vis));
+                    painter.circle_filled(tip, 6.0 * unit, ACCENT.gamma_multiply(opacity * tip_vis * 0.25));
                 }
                 branding::paint_mark(
                     painter,

@@ -40,6 +40,7 @@ struct Shot {
     clip_hi: TextureHandle,
     rgba: RgbaImage,
     original_size: (u32, u32),
+    source_path: PathBuf,
     feedback: Feedback,
 }
 
@@ -50,6 +51,7 @@ struct DecodedShot {
     gray: RgbaImage,
     blurs: Vec<RgbaImage>,
     clip_masks: analysis::ClipMasks,
+    source_path: PathBuf,
     feedback: Feedback,
 }
 
@@ -167,6 +169,7 @@ fn decode_shot(path: &Path, gate: &Arc<DecodeGate>) -> Result<DecodedShot, Strin
         gray,
         blurs,
         clip_masks,
+        source_path: path.to_path_buf(),
         feedback,
     })
 }
@@ -179,6 +182,7 @@ enum WorkerMsg {
     Loaded {
         decoded: Box<DecodedShot>,
         slot_second: bool,
+        req_id: u64,
     },
     Failed(String),
 }
@@ -396,6 +400,12 @@ struct SecondLookApp {
     ipc_listener: Option<TcpListener>,
     ipc_pending_paths: Vec<PathBuf>,
     ipc_flush_at: Option<Instant>,
+    slot_gen_a: u64,
+    slot_gen_b: u64,
+    slot_target_a: Option<PathBuf>,
+    slot_target_b: Option<PathBuf>,
+    color_probe: bool,
+    fullscreen: bool,
     splash_started: Instant,
     splash_done: bool,
     loading_fx: loading::LoadingAnimation,
@@ -577,6 +587,110 @@ fn paint_chip_bottom(
     paint_chip_at(painter, pos2(left, top), text, None, alpha);
 }
 
+fn sample_shot_rgb(shot: &Shot, u: f32, v: f32) -> [u8; 3] {
+    let w = shot.rgba.width().max(1);
+    let h = shot.rgba.height().max(1);
+    let x = ((u * w as f32) as i64).clamp(0, w as i64 - 1) as u32;
+    let y = ((v * h as f32) as i64).clamp(0, h as i64 - 1) as u32;
+    let px = shot.rgba.get_pixel(x, y).0;
+    [px[0], px[1], px[2]]
+}
+
+fn paint_color_probe(
+    ui: &egui::Ui,
+    pane_rect: Rect,
+    draw_rect: Rect,
+    uv: Rect,
+    pos_opt: Option<Pos2>,
+    main_shot: &Shot,
+    main_label: &str,
+    other: Option<(&Shot, &str)>,
+) -> Option<String> {
+    let pos = pos_opt?;
+    if !draw_rect.contains(pos) || !pane_rect.contains(pos) || draw_rect.width() < 4.0 {
+        return None;
+    }
+    let fx = ((pos.x - draw_rect.min.x) / draw_rect.width()).clamp(0.0, 1.0);
+    let fy = ((pos.y - draw_rect.min.y) / draw_rect.height()).clamp(0.0, 1.0);
+    let u = uv.min.x + fx * (uv.max.x - uv.min.x);
+    let v = uv.min.y + fy * (uv.max.y - uv.min.y);
+
+    let [r1, g1, b1] = sample_shot_rgb(main_shot, u, v);
+    let main_hex = format!("#{r1:02X}{g1:02X}{b1:02X}");
+
+    let painter = ui.painter().with_clip_rect(pane_rect);
+    painter.rect_stroke(
+        Rect::from_center_size(pos, Vec2::splat(14.0)),
+        2.0,
+        Stroke::new(2.5, Color32::from_rgba_unmultiplied(0, 0, 0, 150)),
+        egui::StrokeKind::Middle,
+    );
+    painter.rect_stroke(
+        Rect::from_center_size(pos, Vec2::splat(14.0)),
+        2.0,
+        Stroke::new(1.0, Color32::WHITE),
+        egui::StrokeKind::Middle,
+    );
+
+    let rows = if other.is_some() { 2 } else { 1 };
+    let card_w = 208.0;
+    let card_h = 12.0 + rows as f32 * 36.0;
+    let inner = pane_rect.shrink(6.0);
+    let mut origin = pos + Vec2::new(18.0, 18.0);
+    if origin.x + card_w > inner.right() {
+        origin.x = pos.x - card_w - 18.0;
+    }
+    if origin.y + card_h > inner.bottom() {
+        origin.y = pos.y - card_h - 18.0;
+    }
+    origin.x = origin.x.max(inner.left());
+    origin.y = origin.y.max(inner.top());
+    let card = Rect::from_min_size(origin, Vec2::new(card_w, card_h));
+
+    painter.rect_filled(card, 8.0, Color32::from_rgba_unmultiplied(18, 19, 23, 244));
+    painter.rect_stroke(
+        card,
+        8.0,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
+        egui::StrokeKind::Inside,
+    );
+
+    draw_probe_row(&painter, card, 0, main_label, [r1, g1, b1]);
+    if let Some((oshot, olabel)) = other {
+        let [r2, g2, b2] = sample_shot_rgb(oshot, u, v);
+        draw_probe_row(&painter, card, 1, olabel, [r2, g2, b2]);
+    }
+
+    Some(main_hex)
+}
+
+fn draw_probe_row(painter: &egui::Painter, card: Rect, idx: usize, label: &str, rgb: [u8; 3]) {
+    let top = card.top() + 6.0 + idx as f32 * 36.0;
+    let sw = Rect::from_min_size(pos2(card.left() + 8.0, top + 4.0), Vec2::new(26.0, 26.0));
+    painter.rect_filled(sw, 4.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+    painter.rect_stroke(
+        sw,
+        4.0,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 90)),
+        egui::StrokeKind::Middle,
+    );
+    painter.text(
+        pos2(sw.right() + 8.0, top + 9.0),
+        egui::Align2::LEFT_CENTER,
+        format!("{label}  {} {} {}", rgb[0], rgb[1], rgb[2]),
+        FontId::monospace(11.0),
+        INK,
+    );
+    let lum = ((0.2126 * rgb[0] as f32 + 0.7152 * rgb[1] as f32 + 0.0722 * rgb[2] as f32) / 2.55).round() as u32;
+    painter.text(
+        pos2(sw.right() + 8.0, top + 25.0),
+        egui::Align2::LEFT_CENTER,
+        format!("#{:02X}{:02X}{:02X} · {}%", rgb[0], rgb[1], rgb[2], lum),
+        FontId::monospace(10.0),
+        MUTED,
+    );
+}
+
 fn compute_diff_texture(ctx: &egui::Context, a: &Shot, b: &Shot, gain: f32) -> TextureHandle {
     let max_w = a.rgba.width().max(b.rgba.width());
     let max_h = a.rgba.height().max(b.rgba.height());
@@ -624,6 +738,12 @@ impl SecondLookApp {
             ipc_listener,
             ipc_pending_paths: Vec::new(),
             ipc_flush_at: None,
+            slot_gen_a: 0,
+            slot_gen_b: 0,
+            slot_target_a: None,
+            slot_target_b: None,
+            color_probe: true,
+            fullscreen: false,
             splash_started: Instant::now(),
             splash_done: false,
             loading_fx: loading::LoadingAnimation::new(),
@@ -670,6 +790,18 @@ impl SecondLookApp {
 
     fn spawn_decode(&mut self, path: PathBuf, slot_second: bool) {
         self.loading += 1;
+        if slot_second {
+            self.slot_target_b = Some(path.clone());
+        } else {
+            self.slot_target_a = Some(path.clone());
+        }
+        let req_id = if slot_second {
+            self.slot_gen_b += 1;
+            self.slot_gen_b
+        } else {
+            self.slot_gen_a += 1;
+            self.slot_gen_a
+        };
         let tx = self.tx.clone();
         let gate = self.gate.clone();
         thread::spawn(move || match decode_shot(&path, &gate) {
@@ -677,6 +809,7 @@ impl SecondLookApp {
                 let _ = tx.send(WorkerMsg::Loaded {
                     decoded: Box::new(decoded),
                     slot_second,
+                    req_id,
                 });
             }
             Err(err) => {
@@ -740,6 +873,54 @@ impl SecondLookApp {
         self.diff_cache = None;
     }
 
+    fn navigate_folder(&mut self, forward: bool, into_second: bool) {
+        let anchor = if into_second {
+            self.slot_target_b
+                .clone()
+                .or_else(|| self.shot_b.as_ref().map(|s| s.source_path.clone()))
+                .or_else(|| self.slot_target_a.clone())
+                .or_else(|| self.shot_a.as_ref().map(|s| s.source_path.clone()))
+        } else {
+            self.slot_target_a
+                .clone()
+                .or_else(|| self.shot_a.as_ref().map(|s| s.source_path.clone()))
+        };
+        let Some(anchor) = anchor else {
+            return;
+        };
+        let Some(dir) = anchor.parent() else {
+            return;
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut files: Vec<(String, PathBuf)> = entries
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .filter(|p| Self::is_supported_file(p))
+            .map(|p| {
+                let key = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                (key, p)
+            })
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        if files.len() < 2 {
+            return;
+        }
+        let pos = files
+            .iter()
+            .position(|(_, p)| p.file_name() == anchor.file_name())
+            .unwrap_or(0);
+        let next = if forward {
+            (pos + 1) % files.len()
+        } else {
+            (pos + files.len() - 1) % files.len()
+        };
+        self.spawn_decode(files[next].1.clone(), into_second);
+    }
+
     fn poll_ipc(&mut self, ctx: &egui::Context) {
         let mut streams = Vec::new();
         if let Some(listener) = self.ipc_listener.as_ref() {
@@ -800,8 +981,17 @@ impl SecondLookApp {
                 WorkerMsg::Loaded {
                     decoded,
                     slot_second,
+                    req_id,
                 } => {
                     self.loading = self.loading.saturating_sub(1);
+                    let current_gen = if slot_second {
+                        self.slot_gen_b
+                    } else {
+                        self.slot_gen_a
+                    };
+                    if req_id != current_gen {
+                        continue;
+                    }
                     let w = decoded.preview.width() as usize;
                     let h = decoded.preview.height() as usize;
                     let color_image =
@@ -855,6 +1045,7 @@ impl SecondLookApp {
                         clip_hi,
                         rgba: decoded.preview,
                         original_size: decoded.original_size,
+                        source_path: decoded.source_path,
                         feedback: decoded.feedback,
                     };
                     self.status = format!(
@@ -916,7 +1107,7 @@ impl eframe::App for SecondLookApp {
         }
 
         let dt = ctx.input(|input| input.stable_dt).min(0.05);
-        self.loading_fx.update(self.loading > 0, dt);
+        self.loading_fx.update(self.loading > 0, dt, self.loading);
         let loading_amount = self.loading_fx.amount();
 
         if self.shot_a.is_some() && self.shot_b.is_some() {
@@ -954,6 +1145,35 @@ impl eframe::App for SecondLookApp {
                 i.modifiers.shift,
             )
         });
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11)) {
+            self.fullscreen = !self.fullscreen;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+        }
+        if self.fullscreen && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.fullscreen = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+        let shift_nav = ctx.input(|i| i.modifiers.shift);
+        let nav_left = ctx.input(|i| {
+            i.events.iter().any(|ev| matches!(ev, egui::Event::Key { key: egui::Key::ArrowLeft, pressed: true, repeat: false, .. }))
+        });
+        let nav_right = ctx.input(|i| {
+            i.events.iter().any(|ev| matches!(ev, egui::Event::Key { key: egui::Key::ArrowRight, pressed: true, repeat: false, .. }))
+        });
+        ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft);
+            i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight);
+            i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowLeft);
+            i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowRight);
+        });
+        if nav_left {
+            self.navigate_folder(false, shift_nav);
+        } else if nav_right {
+            self.navigate_folder(true, shift_nav);
+        }
+        let copy_requested = self.color_probe
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::C));
+
         let (hold_hi, hold_sh) = ctx.input(|i| {
             (i.key_down(egui::Key::K), i.key_down(egui::Key::L))
         });
@@ -1039,6 +1259,7 @@ impl eframe::App for SecondLookApp {
             .resizable(true)
             .default_size(330.0)
             .show(root_ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.heading("Разбор");
                 ui.separator();
                 ui.label(
@@ -1059,6 +1280,8 @@ impl eframe::App for SecondLookApp {
                         .size(10.5)
                         .color(MUTED),
                 );
+                ui.checkbox(&mut self.color_probe, "Пипетка цвета под курсором")
+                    .on_hover_text("Показывает цвет точки под курсором (RGB, HEX и яркость). Если открыт второй кадр — сравнивает ту же точку в A и B. Клавиша C копирует HEX в буфер.");
                 ui.separator();
 
                 let compare_both = self.compare_mode && self.shot_a.is_some() && self.shot_b.is_some();
@@ -1195,6 +1418,8 @@ impl eframe::App for SecondLookApp {
                     ui.small("Двойной клик — вернуть масштаб 100%.");
                     ui.small("Перетаскивание 2 файлов в окно — сразу в A и B.");
                     ui.small("1 файл с зажатым Shift — сразу в слот B.");
+                    ui.small("← / → — листать кадры в папке (с Shift — в B).");
+                    ui.small("F11 — полный экран, Esc — выйти из него.");
                 } else if let Some(a_ref) = &self.shot_a {
                     let a = if space_held {
                         self.shot_b.as_ref().unwrap_or(a_ref)
@@ -1278,6 +1503,7 @@ impl eframe::App for SecondLookApp {
                         .wrap(),
                     );
                 }
+                });
             });
 
         if self.compare_mode {
@@ -1407,6 +1633,8 @@ impl eframe::App for SecondLookApp {
             let mut view_b = self.view_b;
             let clip_hi_on = self.clip_hi_overlay ^ hold_hi;
             let clip_sh_on = self.clip_sh_overlay ^ hold_sh;
+            let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+            let mut hovered_hex: Option<String> = None;
 
             match (&self.shot_a, &self.shot_b, self.compare_mode) {
                 (Some(a), Some(b), true) => match self.compare_view {
@@ -1466,6 +1694,11 @@ impl eframe::App for SecondLookApp {
                                 None,
                                 1.0,
                             );
+                        }
+                        if self.color_probe && loading_amount < 0.01 {
+                            let p = paint_color_probe(ui, r_a, draw_a, full_uv(), pointer_pos, a, "A", Some((b, "B")));
+                            let q = paint_color_probe(ui, r_b, draw_b, full_uv(), pointer_pos, b, "B", Some((a, "A")));
+                            hovered_hex = p.or(q);
                         }
                         if loading_amount < 0.01 {
                             paint_chip_bottom(
@@ -1583,6 +1816,15 @@ impl eframe::App for SecondLookApp {
                             &format!("B · {}", b.name),
                             Some(SLOT_B_COLOR),
                         );
+                        if self.color_probe && loading_amount < 0.01 {
+                            let over_a = pointer_pos.map(|p| p.x < split_x).unwrap_or(true);
+                            let (ms, ml, os, ol, dr) = if over_a {
+                                (a, "A", b, "B", draw_full_a)
+                            } else {
+                                (b, "B", a, "A", draw_full_b)
+                            };
+                            hovered_hex = paint_color_probe(ui, pane, dr, full_uv(), pointer_pos, ms, ml, Some((os, ol)));
+                        }
                         if loading_amount < 0.01 {
                             paint_chip_bottom(
                                 ui.painter(),
@@ -1667,6 +1909,9 @@ impl eframe::App for SecondLookApp {
                             1.0,
                         );
                     }
+                    if self.color_probe && loading_amount < 0.01 {
+                        hovered_hex = paint_color_probe(ui, full, draw_rect, full_uv(), pointer_pos, shown, if peek_b { "B" } else { "A" }, None);
+                    }
                 }
                 _ => {
                     ui.centered_and_justified(|ui| {
@@ -1683,6 +1928,12 @@ impl eframe::App for SecondLookApp {
 
             self.view_a = view_a;
             self.view_b = view_b;
+            if copy_requested {
+                if let Some(hex) = hovered_hex {
+                    ctx.copy_text(hex.clone());
+                    self.status = format!("Цвет {hex} скопирован в буфер обмена");
+                }
+            }
         });
 
         if hovered_files > 0 {
@@ -1726,6 +1977,46 @@ impl eframe::App for SecondLookApp {
     }
 }
 
+enum IpcStartup {
+    Primary(TcpListener),
+    Forwarded,
+    Standalone,
+}
+
+fn write_paths_to_primary(stream: &mut TcpStream, paths: &[PathBuf]) -> bool {
+    let mut payload = String::new();
+    for path in paths {
+        payload.push_str(&path.to_string_lossy());
+        payload.push('\n');
+    }
+    stream.write_all(payload.as_bytes()).is_ok() && stream.flush().is_ok()
+}
+
+fn acquire_ipc_listener(paths: &[PathBuf]) -> IpcStartup {
+    if let Ok(l) = TcpListener::bind(IPC_ADDR) {
+        let _ = l.set_nonblocking(true);
+        return IpcStartup::Primary(l);
+    }
+
+    let addr: std::net::SocketAddr = IPC_ADDR.parse().unwrap();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(4) {
+        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+            if write_paths_to_primary(&mut stream, paths) {
+                drop(stream);
+                return IpcStartup::Forwarded;
+            }
+        }
+        if let Ok(l) = TcpListener::bind(IPC_ADDR) {
+            let _ = l.set_nonblocking(true);
+            return IpcStartup::Primary(l);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    IpcStartup::Standalone
+}
+
 fn main() -> eframe::Result<()> {
     let initial_paths: Vec<PathBuf> = std::env::args_os()
         .skip(1)
@@ -1733,37 +2024,10 @@ fn main() -> eframe::Result<()> {
         .filter(|p| path_has_image_ext(p))
         .collect();
 
-    let listener = match TcpListener::bind(IPC_ADDR) {
-        Ok(l) => {
-            let _ = l.set_nonblocking(true);
-            Some(l)
-        }
-        Err(_) => {
-            let socket_addr: std::net::SocketAddr = IPC_ADDR.parse().unwrap();
-            let mut connected: Option<TcpStream> = None;
-            for _ in 0..25 {
-                match TcpStream::connect_timeout(&socket_addr, Duration::from_millis(200)) {
-                    Ok(s) => {
-                        connected = Some(s);
-                        break;
-                    }
-                    Err(_) => thread::sleep(Duration::from_millis(60)),
-                }
-            }
-            if let Some(mut stream) = connected {
-                let mut payload = String::new();
-                for path in &initial_paths {
-                    payload.push_str(&path.to_string_lossy());
-                    payload.push('\n');
-                }
-                if stream.write_all(payload.as_bytes()).is_ok() {
-                    let _ = stream.flush();
-                    drop(stream);
-                    return Ok(());
-                }
-            }
-            None
-        }
+    let listener = match acquire_ipc_listener(&initial_paths) {
+        IpcStartup::Primary(l) => Some(l),
+        IpcStartup::Forwarded => return Ok(()),
+        IpcStartup::Standalone => None,
     };
 
     let options = eframe::NativeOptions {
