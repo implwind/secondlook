@@ -14,13 +14,15 @@
 - Три режима сравнения: **«Рядом»**, **«Шторка»** (перетаскиваемый разделитель поверх одного кадра) и **«Разница»** (карта отличий пикселей с усилением 1×–16× для поиска ретуши и потери текстур).
 - Зум колесом мыши и панорамирование с синхронизацией между кадрами (двойной клик возвращает 100%), переключение A/B клавишей `F`, просмотр кадра B с удержанием `Space` в одиночном режиме.
 - Быстрый ввод: перетаскивание файлов прямо в окно (2 файла сразу в A и B, 1 файл с `Shift` — сразу в B), мультивыбор в диалоге, параллельный фоновый декод до 3 файлов с учётом EXIF-поворота, открытие файлов аргументами командной строки (`secondlook.exe a.jpg b.jpg`).
+- Поддержка RAW камер без внешних программ и DLL (всё вшито в один `secondlook.exe`): Canon `CR2`/`CR3`/`CRW` (включая C-RAW), Nikon `NEF`/`NRW`, Sony `ARW`/`SR2`/`SRF` (включая сжатый ARW6), универсальный `DNG` (включая ProRAW, lossless/lossy JPEG и JPEG XL), Fujifilm `RAF` (Bayer, X-Trans, SuperCCD, сжатый и несжатый), Panasonic/Leica `RW2`/`RWL`, Olympus/OM System `ORF`/`ORI`, Pentax `PEF`, Samsung `SRW`, Hasselblad `3FR`/`FFF`, Phase One/Leaf `IIQ`/`MOS`, Minolta `MRW`/`MDC`, Kodak `DCR`/`KDC`, Epson `ERF`, Mamiya `MEF`, Sigma `X3F`, GoPro `GPR` и другие. Разработка кадра по спецификации DNG: баланс белого с камеры, цветовые профили и тон-кривая, мягкий переход светов (без жёсткого среза яркостей), коррекция виньетки и EXIF-поворот. Особенность формата: Nikon в режиме High Efficiency (`HE` / `HE*`) хранит сенсорные данные по закрытой схеме, поэтому для них открывается встроенный в файл полноразмерный JPEG с камеры.
 - Листание кадров текущей папки стрелками `←` и `→` (в слот A, с зажатым `Shift` — в слот B). Защита от гонки потоков: при быстром перелистывании итоговым всегда остаётся последний запрошенный кадр.
 - Пипетка цвета при наведении на фото: свотч, RGB, HEX и яркость точки (отключается чекбоксом в правой панели). В сравнении показывает цвет одной и той же точки сразу в A и B. Клавиша `C` копирует HEX в буфер обмена.
 - Полноэкранный режим по `F11` (выход по `Esc` или повторному `F11`).
 - Анимация заставки с кольцом-прогрессбаром при запуске и карточка декодирования с таким же кольцом-прогрессбаром и процентами: кольцо растёт во время декода и добирает до 100% перед плавным закрытием окошка.
-- Интеграция с Проводником без прав администратора: кнопка в правой панели добавляет/убирает пункт «Открыть с помощью secondlook» (с иконкой программы) в контекстном меню картинок (HKCU). Одно окно на программу: повторный запуск или выбор из меню не плодит окна, а передаёт файл(ы) уже открытому окну и выводит его на передний план; 2 выбранных файла открываются сразу в A и B. На Windows 11 пункт доступен через «Показать дополнительные параметры» / Shift+F10.
+- Интеграция с Проводником без прав администратора: кнопка в правой панели добавляет/убирает пункт «Открыть с помощью secondlook» (с иконкой программы) в контекстном меню обычных картинок и RAW-файлов (HKCU). Одно окно на программу: повторный запуск или выбор из меню не плодит окна, а передаёт файл(ы) уже открытому окну и выводит его на передний план; 2 выбранных файла открываются сразу в A и B. На Windows 11 пункт доступен через «Показать дополнительные параметры» / Shift+F10.
+- Диагностика и логи: пишутся в `%LOCALAPPDATA%\secondlook\logs\secondlook.log` (с ротацией при переполнении ~3 МБ в `secondlook.prev.log`). Перехват паники сохраняет файл, строку, сообщение и бэктрейс; паники в фоновых потоках декодирования перехватываются (`catch_unwind`) и превращаются в сообщение об ошибке без падения всей программы. Кнопка «Открыть папку логов» в правой панели сразу открывает папку в Проводнике.
 
-Горячие клавиши: `Ctrl+O` — открыть кадр, `F` — поменять A и B местами, `←`/`→` — листать папку (`Shift` — в B), `C` — скопировать HEX пипетки, `F11` — полный экран, удерживать `Space` — временно показать B, `J`/`K`/`L` — подсветка пересветов и провалов теней. Поддерживаются JPG, PNG, WEBP, TIFF, BMP.
+Горячие клавиши: `Ctrl+O` — открыть кадр, `F` — поменять A и B местами, `←`/`→` — листать папку (`Shift` — в B), `C` — скопировать HEX пипетки, `F11` — полный экран, удерживать `Space` — временно показать B, `J`/`K`/`L` — подсветка пересветов и провалов теней. Поддерживаются JPG, PNG, WEBP, TIFF, BMP и RAW (CR2, CR3, CRW, NEF, NRW, ARW, SR2, SRF, DNG, RAF, RW2, RWL, ORF, ORI, PEF, SRW, IIQ, MOS, 3FR, FFF, MRW, MDC, DCR, KDC, ERF, MEF, STI, X3F, ARI, GPR, LRI).
 
 ### Как считаются метрики
 
@@ -59,7 +61,8 @@ cargo run --release
 ## Стек
 
 - Rust + `eframe` / `egui` — нативный интерфейс
-- `image` — декодирование изображений и расчёт метрик
+- `image` — декодирование обычных изображений и расчёт метрик
+- `fcs-raw` (MIT/Apache-2.0) — чистый Rust декодер и проявка RAW (CR2/CR3, NEF/NRW, ARW, DNG, RAF, ORF, RW2 и др.), без внешних DLL
 - `rfd` — нативный диалог выбора файлов
 
 ---
@@ -78,13 +81,14 @@ It helps review exposure, white balance/warmth, and contrast, and compare two ve
 - Three compare views: **Side by side**, **Wipe** (draggable split handle), and **Difference** (amplified 1x–16x pixel difference for spotting retouching and detail loss).
 - Mouse-wheel zoom and panning with sync option (double-click resets to 100%), `F` to swap A/B, hold `Space` to peek at frame B in single view.
 - Drag-and-drop files into the window (two files go straight to A and B, one file with `Shift` goes to B), multi-file picker, parallel background decoding of up to 3 files with EXIF orientation support, command-line file arguments (`secondlook.exe a.jpg b.jpg`).
+- Camera RAW support with no external tools or DLLs (everything linked into a single `secondlook.exe`): Canon `CR2`/`CR3`/`CRW` (incl. C-RAW), Nikon `NEF`/`NRW`, Sony `ARW`/`SR2`/`SRF` (incl. compressed ARW6), `DNG` (incl. ProRAW, lossless/lossy JPEG and JPEG XL), Fujifilm `RAF` (Bayer, X-Trans, SuperCCD, compressed/uncompressed), Panasonic/Leica `RW2`/`RWL`, Olympus/OM System `ORF`/`ORI`, Pentax `PEF`, Samsung `SRW`, Hasselblad `3FR`/`FFF`, Phase One/Leaf `IIQ`/`MOS`, Minolta `MRW`/`MDC`, Kodak `DCR`/`KDC`, Epson `ERF`, Mamiya `MEF`, Sigma `X3F`, GoPro `GPR` and more. Developed per the DNG spec: as-shot white balance, color profiles and tone curve, smooth highlight roll-off, vignette correction and EXIF orientation. Format note: Nikon High Efficiency (`HE` / `HE*`) uses a closed sensor encoding, so those files open via the full-resolution embedded camera JPEG.
 - Folder browsing with arrow keys: Left/Right loads previous/next image in the folder into A (with Shift into B), protected against out-of-order background decodes.
 - Color picker on hover: RGB, HEX and brightness readout (toggleable in the right panel). In compare mode shows the same point in A and B side by side; `C` copies the HEX to clipboard.
 - Fullscreen mode on `F11` (exit via `Esc` or `F11`).
 - Splash screen with a single progress-ring animation and a smooth decoding overlay card.
-- Optional Explorer context-menu item ("Открыть с помощью secondlook", with embedded icon) via a right-panel button — per-user registry (HKCU), no admin rights required. Single-instance app: re-opening files forwards them to the existing window (2 selected files go to A and B) and brings it to front (Windows 11: under "Show more options" / Shift+F10).
+- Optional Explorer context-menu item ("Открыть с помощью secondlook", with embedded icon) for standard images and RAW via a right-panel button — per-user registry (HKCU), no admin rights required. Single-instance app: re-opening files forwards them to the existing window (2 selected files go to A and B) and brings it to front (Windows 11: under "Show more options" / Shift+F10).
 
-Shortcuts: `Ctrl+O` open frame, `F` swap A/B, hold `Space` to peek at B. Supported formats: JPG, PNG, WEBP, TIFF, BMP.
+Shortcuts: `Ctrl+O` open frame, `F` swap A/B, hold `Space` to peek at B. Supported formats: JPG, PNG, WEBP, TIFF, BMP and RAW (CR2, CR3, CRW, NEF, NRW, ARW, SR2, SRF, DNG, RAF, RW2, RWL, ORF, ORI, PEF, SRW, IIQ, MOS, 3FR, FFF, MRW, MDC, DCR, KDC, ERF, MEF, STI, X3F, ARI, GPR, LRI).
 
 ### How the metrics work
 
@@ -121,5 +125,6 @@ The resulting executable is written to `target/release/secondlook.exe`.
 ### Stack
 
 - Rust + `eframe` / `egui` — native desktop UI
-- `image` — image decoding and frame metrics
+- `image` — standard image decoding and frame metrics
+- `fcs-raw` (MIT/Apache-2.0) — pure-Rust camera RAW decoder and developer (CR2/CR3, NEF/NRW, ARW, DNG, RAF, ORF, RW2, etc.), no external DLLs
 - `rfd` — native file dialogs

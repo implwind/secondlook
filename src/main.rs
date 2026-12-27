@@ -3,6 +3,8 @@
 mod analysis;
 mod branding;
 mod loading;
+mod logging;
+mod raw_support;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -53,6 +55,7 @@ struct DecodedShot {
     clip_masks: analysis::ClipMasks,
     source_path: PathBuf,
     feedback: Feedback,
+    partial_raw: bool,
 }
 
 fn smoothstep(t: f32) -> f32 {
@@ -80,16 +83,19 @@ struct GatePermit {
 
 impl Drop for GatePermit {
     fn drop(&mut self) {
-        let mut count = self.gate.count.lock().unwrap();
+        let mut count = self.gate.count.lock().unwrap_or_else(|e| e.into_inner());
         *count = count.saturating_sub(1);
-        self.gate.cv.notify_one();
+        self.gate.cv.notify_all();
     }
 }
 
 fn acquire_gate(gate: &Arc<DecodeGate>) -> GatePermit {
-    let mut count = gate.count.lock().unwrap();
+    let mut count = gate.count.lock().unwrap_or_else(|e| e.into_inner());
     while *count >= MAX_PARALLEL_DECODES {
-        count = gate.cv.wait(count).unwrap();
+        count = gate
+            .cv
+            .wait(count)
+            .unwrap_or_else(|e| e.into_inner());
     }
     *count += 1;
     GatePermit { gate: gate.clone() }
@@ -111,7 +117,18 @@ fn load_oriented_rgba(path: &Path) -> Result<RgbaImage, String> {
 
 fn decode_shot(path: &Path, gate: &Arc<DecodeGate>) -> Result<DecodedShot, String> {
     let _permit = acquire_gate(gate);
-    let rgba = load_oriented_rgba(path)?;
+    let (rgba, partial_raw) = if raw_support::is_raw_path(path) {
+        let decoded_raw = raw_support::decode_raw_rgba(path)?;
+        (decoded_raw.image, decoded_raw.partial)
+    } else {
+        match load_oriented_rgba(path) {
+            Ok(img) => (img, false),
+            Err(err) => match raw_support::decode_raw_rgba(path) {
+                Ok(decoded_raw) => (decoded_raw.image, decoded_raw.partial),
+                Err(_) => return Err(err),
+            },
+        }
+    };
     let original_size = rgba.dimensions();
     let feedback = Feedback::from_rgba(&rgba);
 
@@ -171,6 +188,7 @@ fn decode_shot(path: &Path, gate: &Arc<DecodeGate>) -> Result<DecodedShot, Strin
         clip_masks,
         source_path: path.to_path_buf(),
         feedback,
+        partial_raw,
     })
 }
 
@@ -275,19 +293,10 @@ impl ViewTransform {
 }
 
 
-const CTX_MENU_EXTS: [&str; 7] = [".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp"];
 const IPC_ADDR: &str = "127.0.0.1:41733";
 
 fn path_has_image_ext(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| {
-            matches!(
-                e.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff" | "bmp"
-            )
-        })
-        .unwrap_or(false)
+    raw_support::has_supported_ext(path)
 }
 
 fn reg_command(args: &[&str]) -> std::process::Command {
@@ -318,15 +327,21 @@ fn ctx_menu_points_to_current_exe() -> bool {
         Ok(p) => p.to_string_lossy().replace('/', "\\"),
         Err(_) => return true,
     };
-    let key = format!("{}\\command", ctx_menu_key(".jpg"));
-    match reg_command(&["query", &key, "/ve"]).output() {
-        Ok(out) if out.status.success() => {
-            String::from_utf8_lossy(&out.stdout)
-                .to_lowercase()
-                .contains(&exe.to_lowercase())
+    for probe_ext in [".jpg", ".cr3", ".dng"] {
+        let key = format!("{}\\command", ctx_menu_key(probe_ext));
+        let ok = match reg_command(&["query", &key, "/ve"]).output() {
+            Ok(out) if out.status.success() => {
+                String::from_utf8_lossy(&out.stdout)
+                    .to_lowercase()
+                    .contains(&exe.to_lowercase())
+            }
+            _ => false,
+        };
+        if !ok {
+            return false;
         }
-        _ => false,
     }
+    true
 }
 
 fn ctx_menu_set_registered(register: bool) -> Result<(), String> {
@@ -336,8 +351,8 @@ fn ctx_menu_set_registered(register: bool) -> Result<(), String> {
         let icon_val = format!("\"{exe_str}\"");
         let cmd_val = format!("\"{exe_str}\" \"%1\"");
 
-        for ext in CTX_MENU_EXTS {
-            let key = ctx_menu_key(ext);
+        for ext in raw_support::ctx_menu_exts() {
+            let key = ctx_menu_key(&ext);
             let cmd_key = format!("{key}\\command");
             let multi = ["add", &key, "/v", "MultiSelectModel", "/t", "REG_SZ", "/d", "Player", "/f"];
             let steps: [&[&str]; 4] = [
@@ -359,8 +374,8 @@ fn ctx_menu_set_registered(register: bool) -> Result<(), String> {
             }
         }
     } else {
-        for ext in CTX_MENU_EXTS {
-            let key = ctx_menu_key(ext);
+        for ext in raw_support::ctx_menu_exts() {
+            let key = ctx_menu_key(&ext);
             let _ = reg_command(&["delete", &key, "/f"]).output();
         }
     }
@@ -774,11 +789,14 @@ impl SecondLookApp {
         self.picking = true;
         let tx = self.tx.clone();
         thread::spawn(move || {
+            let all_exts = raw_support::all_dialog_exts();
+            let raw_exts: Vec<&str> = raw_support::RAW_EXTS.to_vec();
+            let std_exts: Vec<&str> = raw_support::STANDARD_EXTS.to_vec();
             let paths = rfd::FileDialog::new()
-                .add_filter(
-                    "Изображения",
-                    &["png", "jpg", "jpeg", "webp", "tif", "tiff", "bmp"],
-                )
+                .add_filter("Все поддерживаемые", &all_exts)
+                .add_filter("RAW камер", &raw_exts)
+                .add_filter("Обычные изображения", &std_exts)
+                .add_filter("Все файлы", &["*"])
                 .pick_files()
                 .unwrap_or_default();
             let _ = tx.send(WorkerMsg::Picked {
@@ -802,23 +820,64 @@ impl SecondLookApp {
             self.slot_gen_a += 1;
             self.slot_gen_a
         };
+        logging::log(&format!(
+            "spawn_decode slot={} req_id={req_id} path={}",
+            if slot_second { "B" } else { "A" },
+            path.display()
+        ));
         let tx = self.tx.clone();
         let gate = self.gate.clone();
-        thread::spawn(move || match decode_shot(&path, &gate) {
-            Ok(decoded) => {
-                let _ = tx.send(WorkerMsg::Loaded {
-                    decoded: Box::new(decoded),
-                    slot_second,
-                    req_id,
-                });
-            }
-            Err(err) => {
-                let _ = tx.send(WorkerMsg::Failed(format!(
-                    "Не удалось открыть {}: {err}",
-                    path.display()
-                )));
-            }
-        });
+        let spawn_res = thread::Builder::new()
+            .name(format!("decode-{}", if slot_second { "B" } else { "A" }))
+            .spawn(move || {
+                let started = Instant::now();
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    decode_shot(&path, &gate)
+                }));
+                match result {
+                    Ok(Ok(decoded)) => {
+                        logging::log(&format!(
+                            "decode ok req_id={req_id} {}x{} in {:?} path={}",
+                            decoded.original_size.0,
+                            decoded.original_size.1,
+                            started.elapsed(),
+                            path.display()
+                        ));
+                        let _ = tx.send(WorkerMsg::Loaded {
+                            decoded: Box::new(decoded),
+                            slot_second,
+                            req_id,
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        logging::log(&format!(
+                            "decode err req_id={req_id} in {:?} path={}: {err}",
+                            started.elapsed(),
+                            path.display()
+                        ));
+                        let _ = tx.send(WorkerMsg::Failed(format!(
+                            "Не удалось открыть {}: {err}",
+                            path.display()
+                        )));
+                    }
+                    Err(payload) => {
+                        let pmsg = logging::panic_message(&payload);
+                        logging::log(&format!(
+                            "decode PANIC caught req_id={req_id} path={}: {pmsg}",
+                            path.display()
+                        ));
+                        let _ = tx.send(WorkerMsg::Failed(format!(
+                            "Ошибка декодера при открытии {} (подробности в логе). Программа продолжает работу.",
+                            path.display()
+                        )));
+                    }
+                }
+            });
+        if let Err(err) = spawn_res {
+            self.loading = self.loading.saturating_sub(1);
+            logging::log(&format!("decode thread spawn failed: {err}"));
+            self.status = format!("Не удалось запустить поток загрузки: {err}");
+        }
     }
 
     fn is_supported_file(path: &Path) -> bool {
@@ -850,7 +909,8 @@ impl SecondLookApp {
     fn enqueue_paths(&mut self, raw_paths: Vec<PathBuf>, prefer_second: bool) {
         let paths = Self::expand_paths(raw_paths);
         if paths.is_empty() {
-            self.status = "Перетащи JPG, PNG, WEBP, TIFF или BMP".to_string();
+            self.status =
+                "Перетащи JPG, PNG, WEBP, TIFF, BMP или RAW (CR2, CR3, NEF, ARW, DNG и др.)".to_string();
             return;
         }
         let count = paths.len();
@@ -886,12 +946,15 @@ impl SecondLookApp {
                 .or_else(|| self.shot_a.as_ref().map(|s| s.source_path.clone()))
         };
         let Some(anchor) = anchor else {
+            logging::log(&format!("navigate forward={forward} into_b={into_second}: no anchor"));
             return;
         };
         let Some(dir) = anchor.parent() else {
+            logging::log(&format!("navigate: anchor has no parent: {}", anchor.display()));
             return;
         };
         let Ok(entries) = std::fs::read_dir(dir) else {
+            logging::log(&format!("navigate: read_dir failed for {}", dir.display()));
             return;
         };
         let mut files: Vec<(String, PathBuf)> = entries
@@ -907,6 +970,10 @@ impl SecondLookApp {
             .collect();
         files.sort_by(|a, b| a.0.cmp(&b.0));
         if files.len() < 2 {
+            logging::log(&format!(
+                "navigate: <2 supported files in {}",
+                dir.display()
+            ));
             return;
         }
         let pos = files
@@ -918,6 +985,11 @@ impl SecondLookApp {
         } else {
             (pos + files.len() - 1) % files.len()
         };
+        logging::log(&format!(
+            "navigate forward={forward} into_b={into_second} pos={pos}/{files_len} next={next} -> {}",
+            files[next].1.display(),
+            files_len = files.len()
+        ));
         self.spawn_decode(files[next].1.clone(), into_second);
     }
 
@@ -990,8 +1062,18 @@ impl SecondLookApp {
                         self.slot_gen_a
                     };
                     if req_id != current_gen {
+                        logging::log(&format!(
+                            "Loaded req_id={req_id} ignored (stale, current_gen={current_gen})"
+                        ));
                         continue;
                     }
+                    logging::log(&format!(
+                        "applying Loaded req_id={req_id} slot_b={slot_second} name={} tex={}x{} preview_len={}",
+                        decoded.name,
+                        decoded.preview.width(),
+                        decoded.preview.height(),
+                        decoded.preview.as_raw().len()
+                    ));
                     let w = decoded.preview.width() as usize;
                     let h = decoded.preview.height() as usize;
                     let color_image =
@@ -1048,10 +1130,17 @@ impl SecondLookApp {
                         source_path: decoded.source_path,
                         feedback: decoded.feedback,
                     };
-                    self.status = format!(
-                        "Загружен {} ({}×{})",
-                        shot.name, shot.original_size.0, shot.original_size.1
-                    );
+                    self.status = if decoded.partial_raw {
+                        format!(
+                            "Загружен {} ({}×{}) — RAW прочитан частично, часть данных повреждена",
+                            shot.name, shot.original_size.0, shot.original_size.1
+                        )
+                    } else {
+                        format!(
+                            "Загружен {} ({}×{})",
+                            shot.name, shot.original_size.0, shot.original_size.1
+                        )
+                    };
                     if slot_second {
                         self.shot_b = Some(shot);
                         self.compare_mode = true;
@@ -1061,6 +1150,7 @@ impl SecondLookApp {
                     self.diff_cache = None;
                 }
                 WorkerMsg::Failed(text) => {
+                    logging::log(&format!("WorkerMsg::Failed: {text}"));
                     self.loading = self.loading.saturating_sub(1);
                     self.status = text;
                 }
@@ -1072,9 +1162,36 @@ impl SecondLookApp {
     }
 }
 
+impl Drop for SecondLookApp {
+    fn drop(&mut self) {
+        logging::log("SecondLookApp::drop (штатное закрытие приложения)");
+    }
+}
+
 impl eframe::App for SecondLookApp {
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root_ui.ctx().clone();
+        ctx.input(|i| {
+            if i.viewport().close_requested() {
+                logging::log("viewport close_requested = true");
+            }
+            for ev in &i.events {
+                if let egui::Event::Key {
+                    key,
+                    physical_key,
+                    pressed,
+                    repeat,
+                    modifiers,
+                } = ev
+                    && *pressed
+                    && !*repeat
+                {
+                    logging::log(&format!(
+                        "KeyDown key={key:?} physical={physical_key:?} mods={modifiers:?}"
+                    ));
+                }
+            }
+        });
         self.poll_ipc(&ctx);
         if self.ipc_listener.is_some() {
             ctx.request_repaint_after(Duration::from_millis(120));
@@ -1476,7 +1593,7 @@ impl eframe::App for SecondLookApp {
                 if ui
                     .button(btn_text)
                     .on_hover_text(
-                        "Добавляет пункт «Открыть с помощью secondlook» для JPG, PNG, WEBP, TIFF и BMP (иконка secondlook).\nТолько для твоего пользователя (HKCU), права администратора не нужны.\nЕсли выделить 2 кадра — откроются в A и B.\nНа Windows 11 пункт находится в «Показать дополнительные параметры» (или Shift+F10).\nЕсли перенесёшь secondlook.exe в другое место — нажми ещё раз, чтобы обновить путь.",
+                        "Добавляет пункт «Открыть с помощью secondlook» для JPG, PNG, WEBP, TIFF, BMP и RAW-файлов (CR2, CR3, NEF, ARW, DNG и др.) с иконкой secondlook.\nТолько для твоего пользователя (HKCU), права администратора не нужны.\nЕсли выделить 2 кадра — откроются в A и B.\nНа Windows 11 пункт находится в «Показать дополнительные параметры» (или Shift+F10).\nЕсли перенесёшь secondlook.exe в другое место — нажми ещё раз, чтобы обновить путь.",
                     )
                     .clicked()
                 {
@@ -1502,6 +1619,18 @@ impl eframe::App for SecondLookApp {
                         )
                         .wrap(),
                     );
+                }
+                if ui
+                    .small_button("Открыть папку логов")
+                    .on_hover_text(format!(
+                        "Логи хранятся в {}\nФайл secondlook.log пишется постоянно, при переполнении (~3 МБ) старый переименовывается в secondlook.prev.log. Если программа упадёт или закроется — пришли мне secondlook.log.",
+                        logging::log_dir().display()
+                    ))
+                    .clicked()
+                {
+                    let dir = logging::log_dir();
+                    logging::log("user opened logs folder via button");
+                    let _ = std::process::Command::new("explorer").arg(&dir).spawn();
                 }
                 });
             });
@@ -1917,7 +2046,7 @@ impl eframe::App for SecondLookApp {
                     ui.centered_and_justified(|ui| {
                         ui.label(
                             egui::RichText::new(
-                                "Нажми «Открыть» или перетащи 1–2 файла прямо в окно\nJPG · PNG · WEBP · TIFF · BMP",
+                                "Нажми «Открыть» или перетащи 1–2 файла прямо в окно\nJPG · PNG · WEBP · TIFF · BMP · RAW (CR2 · CR3 · NEF · ARW · DNG и др.)",
                             )
                             .size(16.0)
                             .color(MUTED),
@@ -2018,6 +2147,9 @@ fn acquire_ipc_listener(paths: &[PathBuf]) -> IpcStartup {
 }
 
 fn main() -> eframe::Result<()> {
+    logging::init();
+    let raw_args: Vec<String> = std::env::args().collect();
+    logging::log(&format!("argv = {raw_args:?}"));
     let initial_paths: Vec<PathBuf> = std::env::args_os()
         .skip(1)
         .map(PathBuf::from)

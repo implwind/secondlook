@@ -21,6 +21,7 @@ pub struct LoadingAnimation {
     elapsed: f32,
     progress: f32,
     wave_peak: usize,
+    was_active: bool,
 }
 
 impl LoadingAnimation {
@@ -30,11 +31,21 @@ impl LoadingAnimation {
             elapsed: 0.0,
             progress: 0.0,
             wave_peak: 1,
+            was_active: false,
         }
     }
 
     pub fn update(&mut self, active: bool, dt: f32, remaining: usize) {
+        if !active && self.was_active {
+            self.was_active = false;
+        }
         if active {
+            if !self.was_active {
+                self.was_active = true;
+                self.progress = 0.0;
+                self.elapsed = 0.0;
+                self.wave_peak = remaining.max(1);
+            }
             self.wave_peak = self.wave_peak.max(remaining).max(1);
             self.amount = (self.amount + dt / 0.35).clamp(0.0, 1.0);
             self.elapsed += dt;
@@ -45,11 +56,14 @@ impl LoadingAnimation {
             } else {
                 0.0
             };
-            let target = (0.55 * time_curve + 0.45 * real_done).clamp(self.progress, 0.93);
-            self.progress += (target - self.progress) * (1.0 - (-dt * 14.0).exp());
+            let target = (0.55 * time_curve + 0.45 * real_done).clamp(0.0, 0.93);
+            if target > self.progress {
+                self.progress += (target - self.progress) * (1.0 - (-dt * 14.0).exp());
+            }
+            self.progress = self.progress.clamp(0.0, 0.93);
         } else if self.amount > 0.0 {
             let sprint = 1.0 - (-dt * 13.0).exp();
-            self.progress = (self.progress + (1.0 - self.progress) * sprint).min(1.0);
+            self.progress = (self.progress + (1.0 - self.progress) * sprint).clamp(0.0, 1.0);
             if self.amount < 1.0 && self.progress < 0.85 {
                 self.amount = (self.amount + dt / 0.15).clamp(0.0, 1.0);
             } else {
