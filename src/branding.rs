@@ -252,8 +252,6 @@ pub fn paint_splash(ctx: &egui::Context, elapsed: f32) {
                         / (SPLASH_DURATION_SECONDS - SPLASH_HOLD_SECONDS),
                 );
             let intro = smoothstep(elapsed / 0.55);
-            let outer_arc = smootherstep(elapsed / 1.15);
-            let inner_arc = smootherstep((elapsed - 0.08) / 1.07);
             let center = screen.center();
             let unit = (screen.width().min(screen.height()) / 700.0).clamp(0.72, 1.2);
             let mark_center = pos2(center.x, center.y - 73.0 * unit);
@@ -261,37 +259,49 @@ pub fn paint_splash(ctx: &egui::Context, elapsed: f32) {
             painter.rect_filled(screen, 0.0, BACKGROUND.gamma_multiply(opacity));
             paint_background_details(painter, screen, elapsed, opacity * intro);
 
-            let spin_outer = -TAU * 0.25 + 2.3 * (1.0 - (-1.7 * elapsed).exp());
-            let spin_inner = TAU * 0.25 - 2.0 * (1.0 - (-1.5 * elapsed).exp());
-            let breathe = (elapsed * 2.2).sin();
-            let outer_radius = (146.0 + breathe * 1.8) * unit;
-            let inner_radius = (112.0 - breathe * 1.4) * unit;
-            paint_arc(
-                painter,
+            let raw_p = (elapsed / SPLASH_HOLD_SECONDS).clamp(0.0, 1.0);
+            let progress = 0.35 * raw_p + 0.65 * smootherstep(raw_p);
+            let ring_radius = 100.0 * unit;
+            let ring_start = -TAU * 0.25;
+            let ring_in = smoothstep(elapsed / 0.25);
+
+            painter.circle_stroke(
                 mark_center,
-                outer_radius,
-                spin_outer,
-                TAU * 0.74 * outer_arc,
-                Stroke::new(1.2, INK.gamma_multiply(opacity * smoothstep(elapsed / 0.45) * 0.16)),
+                ring_radius,
+                Stroke::new(2.0, MUTED.gamma_multiply(opacity * ring_in * 0.14)),
             );
-            paint_arc(
-                painter,
-                mark_center,
-                inner_radius,
-                spin_inner,
-                -TAU * 0.66 * inner_arc,
-                Stroke::new(1.3, ACCENT.gamma_multiply(opacity * smoothstep(elapsed / 0.45) * 0.30)),
-            );
-            let comet_outer = spin_outer + TAU * 0.74 * outer_arc;
-            let comet_inner = spin_inner - TAU * 0.66 * inner_arc;
-            for (angle, radius, color, strength) in [
-                (comet_outer, outer_radius, INK, 0.34),
-                (comet_inner, inner_radius, ACCENT, 0.65),
-            ] {
-                let tip = mark_center + Vec2::angled(angle) * radius;
-                let glow = color.gamma_multiply(opacity * smoothstep(elapsed / 0.3) * strength);
-                painter.circle_filled(tip, 1.8 * unit, glow);
-                painter.circle_filled(tip, 4.2 * unit, color.gamma_multiply(glow.a() as f32 / 255.0 * 0.22));
+            if progress > 0.002 {
+                paint_arc(
+                    painter,
+                    mark_center,
+                    ring_radius,
+                    ring_start,
+                    TAU * progress,
+                    Stroke::new(6.0, ACCENT.gamma_multiply(opacity * ring_in * 0.09)),
+                );
+                paint_arc(
+                    painter,
+                    mark_center,
+                    ring_radius,
+                    ring_start,
+                    TAU * progress,
+                    Stroke::new(2.5, ACCENT.gamma_multiply(opacity * ring_in * 0.95)),
+                );
+            }
+            let tip_visibility = smoothstep(progress / 0.03) * (1.0 - smoothstep((progress - 0.94) / 0.06));
+            if tip_visibility > 0.001 {
+                let tip_angle = ring_start + TAU * progress;
+                let tip = mark_center + Vec2::angled(tip_angle) * ring_radius;
+                painter.circle_filled(
+                    tip,
+                    2.4 * unit,
+                    Color32::from_rgb(235, 222, 255).gamma_multiply(opacity * tip_visibility),
+                );
+                painter.circle_filled(
+                    tip,
+                    6.5 * unit,
+                    ACCENT.gamma_multiply(opacity * tip_visibility * 0.25),
+                );
             }
 
             paint_mark(

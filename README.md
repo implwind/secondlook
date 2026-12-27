@@ -14,7 +14,8 @@
 - Три режима сравнения: **«Рядом»**, **«Шторка»** (перетаскиваемый разделитель поверх одного кадра) и **«Разница»** (карта отличий пикселей с усилением 1×–16× для поиска ретуши и потери текстур).
 - Зум колесом мыши и панорамирование с синхронизацией между кадрами (двойной клик возвращает 100%), переключение A/B клавишей `F`, просмотр кадра B с удержанием `Space` в одиночном режиме.
 - Быстрый ввод: перетаскивание файлов прямо в окно (2 файла сразу в A и B, 1 файл с `Shift` — сразу в B), мультивыбор в диалоге, параллельный фоновый декод до 3 файлов с учётом EXIF-поворота, открытие файлов аргументами командной строки (`secondlook.exe a.jpg b.jpg`).
-- Анимация заставки при запуске и плавная карточка состояния при декодировании изображений.
+- Анимация заставки с кольцом-прогрессбаром при запуске и плавная карточка состояния при декодировании изображений.
+- Интеграция с Проводником без прав администратора: кнопка в правой панели добавляет/убирает пункт «Открыть с помощью secondlook» (с иконкой программы) в контекстном меню картинок (HKCU). Одно окно на программу: повторный запуск или выбор из меню не плодит окна, а передаёт файл(ы) уже открытому окну и выводит его на передний план; 2 выбранных файла открываются сразу в A и B. На Windows 11 пункт доступен через «Показать дополнительные параметры» / Shift+F10.
 
 Горячие клавиши: `Ctrl+O` — открыть кадр, `F` — поменять A и B местами, удерживать `Space` — временно показать B. Поддерживаются JPG, PNG, WEBP, TIFF, BMP.
 
@@ -74,7 +75,8 @@ It helps review exposure, white balance/warmth, and contrast, and compare two ve
 - Three compare views: **Side by side**, **Wipe** (draggable split handle), and **Difference** (amplified 1x–16x pixel difference for spotting retouching and detail loss).
 - Mouse-wheel zoom and panning with sync option (double-click resets to 100%), `F` to swap A/B, hold `Space` to peek at frame B in single view.
 - Drag-and-drop files into the window (two files go straight to A and B, one file with `Shift` goes to B), multi-file picker, parallel background decoding of up to 3 files with EXIF orientation support, command-line file arguments (`secondlook.exe a.jpg b.jpg`).
-- Animated splash screen and smooth decoding overlay card.
+- Splash screen with a single progress-ring animation and a smooth decoding overlay card.
+- Optional Explorer context-menu item ("Открыть с помощью secondlook", with embedded icon) via a right-panel button — per-user registry (HKCU), no admin rights required. Single-instance app: re-opening files forwards them to the existing window (2 selected files go to A and B) and brings it to front (Windows 11: under "Show more options" / Shift+F10).
 
 Shortcuts: `Ctrl+O` open frame, `F` swap A/B, hold `Space` to peek at B. Supported formats: JPG, PNG, WEBP, TIFF, BMP.
 

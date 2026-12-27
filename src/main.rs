@@ -4,6 +4,8 @@ mod analysis;
 mod branding;
 mod loading;
 
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -268,6 +270,113 @@ impl ViewTransform {
     }
 }
 
+
+const CTX_MENU_EXTS: [&str; 7] = [".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp"];
+const IPC_ADDR: &str = "127.0.0.1:41733";
+
+fn path_has_image_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff" | "bmp"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn reg_command(args: &[&str]) -> std::process::Command {
+    let mut cmd = std::process::Command::new("reg");
+    cmd.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
+fn ctx_menu_key(ext: &str) -> String {
+    format!("HKCU\\Software\\Classes\\SystemFileAssociations\\{ext}\\shell\\secondlook")
+}
+
+fn ctx_menu_is_registered() -> bool {
+    let key = ctx_menu_key(".jpg");
+    reg_command(&["query", &key, "/v", "MultiSelectModel"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn ctx_menu_points_to_current_exe() -> bool {
+    let exe = match std::env::current_exe() {
+        Ok(p) => p.to_string_lossy().replace('/', "\\"),
+        Err(_) => return true,
+    };
+    let key = format!("{}\\command", ctx_menu_key(".jpg"));
+    match reg_command(&["query", &key, "/ve"]).output() {
+        Ok(out) if out.status.success() => {
+            String::from_utf8_lossy(&out.stdout)
+                .to_lowercase()
+                .contains(&exe.to_lowercase())
+        }
+        _ => false,
+    }
+}
+
+fn ctx_menu_set_registered(register: bool) -> Result<(), String> {
+    if register {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe_str = exe.to_string_lossy().replace('/', "\\");
+        let icon_val = format!("\"{exe_str}\"");
+        let cmd_val = format!("\"{exe_str}\" \"%1\"");
+
+        for ext in CTX_MENU_EXTS {
+            let key = ctx_menu_key(ext);
+            let cmd_key = format!("{key}\\command");
+            let multi = ["add", &key, "/v", "MultiSelectModel", "/t", "REG_SZ", "/d", "Player", "/f"];
+            let steps: [&[&str]; 4] = [
+                &["add", &key, "/ve", "/t", "REG_SZ", "/d", "Открыть с помощью secondlook", "/f"],
+                &["add", &key, "/v", "Icon", "/t", "REG_SZ", "/d", &icon_val, "/f"],
+                &multi,
+                &["add", &cmd_key, "/ve", "/t", "REG_SZ", "/d", &cmd_val, "/f"],
+            ];
+            for args in steps.iter() {
+                let out = reg_command(args)
+                    .output()
+                    .map_err(|e| format!("Не удалось запустить reg.exe: {e}"))?;
+                if !out.status.success() {
+                    return Err(format!(
+                        "Ошибка записи реестра: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+            }
+        }
+    } else {
+        for ext in CTX_MENU_EXTS {
+            let key = ctx_menu_key(ext);
+            let _ = reg_command(&["delete", &key, "/f"]).output();
+        }
+    }
+    notify_shell_assoc_changed();
+    Ok(())
+}
+
+fn notify_shell_assoc_changed() {
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn SHChangeNotify(event_id: i32, flags: u32, item1: *const core::ffi::c_void, item2: *const core::ffi::c_void);
+        }
+        const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
+        const SHCNF_IDLIST: u32 = 0x0000;
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, core::ptr::null(), core::ptr::null());
+    }
+}
+
 struct SecondLookApp {
     shot_a: Option<Shot>,
     shot_b: Option<Shot>,
@@ -282,6 +391,11 @@ struct SecondLookApp {
     clip_hi_overlay: bool,
     clip_sh_overlay: bool,
     bottom_panel_collapsed: bool,
+    ctx_menu_registered: bool,
+    ctx_menu_note: String,
+    ipc_listener: Option<TcpListener>,
+    ipc_pending_paths: Vec<PathBuf>,
+    ipc_flush_at: Option<Instant>,
     splash_started: Instant,
     splash_done: bool,
     loading_fx: loading::LoadingAnimation,
@@ -484,7 +598,7 @@ fn compute_diff_texture(ctx: &egui::Context, a: &Shot, b: &Shot, gain: f32) -> T
 }
 
 impl SecondLookApp {
-    fn new(cc: &eframe::CreationContext<'_>, initial_paths: Vec<PathBuf>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, initial_paths: Vec<PathBuf>, ipc_listener: Option<TcpListener>) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         cc.egui_ctx.all_styles_mut(|style| {
             style.interaction.selectable_labels = false;
@@ -505,6 +619,11 @@ impl SecondLookApp {
             clip_hi_overlay: false,
             clip_sh_overlay: false,
             bottom_panel_collapsed: false,
+            ctx_menu_registered: ctx_menu_is_registered(),
+            ctx_menu_note: String::new(),
+            ipc_listener,
+            ipc_pending_paths: Vec::new(),
+            ipc_flush_at: None,
             splash_started: Instant::now(),
             splash_done: false,
             loading_fx: loading::LoadingAnimation::new(),
@@ -519,7 +638,11 @@ impl SecondLookApp {
             }),
         };
         if !initial_paths.is_empty() {
-            app.enqueue_paths(initial_paths, false);
+            app.ipc_pending_paths = initial_paths;
+            app.ipc_flush_at = Some(Instant::now() + Duration::from_millis(280));
+        }
+        if app.ctx_menu_registered && !ctx_menu_points_to_current_exe() {
+            let _ = ctx_menu_set_registered(true);
         }
         app
     }
@@ -566,17 +689,7 @@ impl SecondLookApp {
     }
 
     fn is_supported_file(path: &Path) -> bool {
-        path.is_file()
-            && path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| {
-                    matches!(
-                        e.to_ascii_lowercase().as_str(),
-                        "png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff" | "bmp"
-                    )
-                })
-                .unwrap_or(false)
+        path.is_file() && path_has_image_ext(path)
     }
 
     fn expand_paths(raw_paths: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -625,6 +738,53 @@ impl SecondLookApp {
         self.shot_b = None;
         self.compare_mode = false;
         self.diff_cache = None;
+    }
+
+    fn poll_ipc(&mut self, ctx: &egui::Context) {
+        let mut streams = Vec::new();
+        if let Some(listener) = self.ipc_listener.as_ref() {
+            for _ in 0..32 {
+                match listener.accept() {
+                    Ok((stream, _)) => streams.push(stream),
+                    Err(_) => break,
+                }
+            }
+        }
+
+        for stream in streams {
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+            let mut text = String::new();
+            let mut limited = stream.take(65_536);
+            if limited.read_to_string(&mut text).is_ok() {
+                for line in text.lines() {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let path = PathBuf::from(line);
+                    if path_has_image_ext(&path) && !self.ipc_pending_paths.contains(&path) {
+                        self.ipc_pending_paths.push(path);
+                    }
+                }
+            }
+            self.ipc_flush_at = Some(Instant::now() + Duration::from_millis(220));
+        }
+
+        if let Some(deadline) = self.ipc_flush_at {
+            if Instant::now() >= deadline {
+                self.ipc_flush_at = None;
+                let paths = std::mem::take(&mut self.ipc_pending_paths);
+                if !paths.is_empty() {
+                    self.enqueue_paths(paths, false);
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(30));
+            }
+        }
     }
 
     fn poll_workers(&mut self, ctx: &egui::Context) {
@@ -724,6 +884,10 @@ impl SecondLookApp {
 impl eframe::App for SecondLookApp {
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root_ui.ctx().clone();
+        self.poll_ipc(&ctx);
+        if self.ipc_listener.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
         self.poll_workers(&ctx);
 
         if !self.splash_done {
@@ -1071,6 +1235,48 @@ impl eframe::App for SecondLookApp {
                     }
                 } else {
                     ui.label("Загрузи кадр или перетащи его прямо в окно.");
+                }
+
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("Запуск из Проводника")
+                        .size(11.5)
+                        .color(MUTED),
+                );
+                let btn_text = if self.ctx_menu_registered {
+                    "Убрать из контекстного меню"
+                } else {
+                    "Добавить в контекстное меню"
+                };
+                if ui
+                    .button(btn_text)
+                    .on_hover_text(
+                        "Добавляет пункт «Открыть с помощью secondlook» для JPG, PNG, WEBP, TIFF и BMP (иконка secondlook).\nТолько для твоего пользователя (HKCU), права администратора не нужны.\nЕсли выделить 2 кадра — откроются в A и B.\nНа Windows 11 пункт находится в «Показать дополнительные параметры» (или Shift+F10).\nЕсли перенесёшь secondlook.exe в другое место — нажми ещё раз, чтобы обновить путь.",
+                    )
+                    .clicked()
+                {
+                    let target = !self.ctx_menu_registered;
+                    match ctx_menu_set_registered(target) {
+                        Ok(()) => {
+                            self.ctx_menu_registered = ctx_menu_is_registered();
+                            self.ctx_menu_note = if self.ctx_menu_registered {
+                                "Добавлено в контекстное меню картинок.".to_string()
+                            } else {
+                                "Убрано из контекстного меню.".to_string()
+                            };
+                        }
+                        Err(err) => {
+                            self.ctx_menu_note = format!("Не вышло: {err}");
+                        }
+                    }
+                }
+                if !self.ctx_menu_note.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&self.ctx_menu_note).size(10.5).color(MUTED),
+                        )
+                        .wrap(),
+                    );
                 }
             });
 
@@ -1521,7 +1727,45 @@ impl eframe::App for SecondLookApp {
 }
 
 fn main() -> eframe::Result<()> {
-    let initial_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let initial_paths: Vec<PathBuf> = std::env::args_os()
+        .skip(1)
+        .map(PathBuf::from)
+        .filter(|p| path_has_image_ext(p))
+        .collect();
+
+    let listener = match TcpListener::bind(IPC_ADDR) {
+        Ok(l) => {
+            let _ = l.set_nonblocking(true);
+            Some(l)
+        }
+        Err(_) => {
+            let socket_addr: std::net::SocketAddr = IPC_ADDR.parse().unwrap();
+            let mut connected: Option<TcpStream> = None;
+            for _ in 0..25 {
+                match TcpStream::connect_timeout(&socket_addr, Duration::from_millis(200)) {
+                    Ok(s) => {
+                        connected = Some(s);
+                        break;
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(60)),
+                }
+            }
+            if let Some(mut stream) = connected {
+                let mut payload = String::new();
+                for path in &initial_paths {
+                    payload.push_str(&path.to_string_lossy());
+                    payload.push('\n');
+                }
+                if stream.write_all(payload.as_bytes()).is_ok() {
+                    let _ = stream.flush();
+                    drop(stream);
+                    return Ok(());
+                }
+            }
+            None
+        }
+    };
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("secondlook")
@@ -1532,6 +1776,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "secondlook",
         options,
-        Box::new(move |cc| Ok(Box::new(SecondLookApp::new(cc, initial_paths.clone())))),
+        Box::new(move |cc| Ok(Box::new(SecondLookApp::new(cc, initial_paths.clone(), listener)))),
     )
 }
