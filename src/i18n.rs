@@ -199,6 +199,9 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
         ),
 
         "settings" => pick(lang, "Настройки", "Settings"),
+        "back_btn" => pick(lang, "Назад", "Back"),
+        "settings_btn_tip" => pick(lang, "Открыть настройки", "Open settings"),
+        "back_btn_tip" => pick(lang, "Вернуться к кадрам", "Back to photos"),
         "open_btn" => pick(lang, "Открыть (Ctrl+O)", "Open (Ctrl+O)"),
         "open_tip" => pick(
             lang,

@@ -649,6 +649,10 @@ struct SettingsDropState {
     glass_scroll_target: f32,
     glass_scroll_vel: f32,
     glass_content_h: f32,
+    btn_anim: f32,
+    btn_vel: f32,
+    btn_hover: f32,
+    btn_hover_vel: f32,
 }
 
 impl Default for SettingsDropState {
@@ -669,6 +673,10 @@ impl Default for SettingsDropState {
             glass_scroll_target: 0.0,
             glass_scroll_vel: 0.0,
             glass_content_h: 950.0,
+            btn_anim: 0.0,
+            btn_vel: 0.0,
+            btn_hover: 0.0,
+            btn_hover_vel: 0.0,
         }
     }
 }
@@ -1584,7 +1592,7 @@ impl SecondLookApp {
 
         let tab_label = tr(lang, "panel_title");
         let layer_id = egui::LayerId::new(
-            egui::Order::Foreground,
+            egui::Order::Middle,
             egui::Id::unique("review_tab_overlay_layer"),
         );
         let max_rect = pill_rect.expand(20.0);
@@ -1699,6 +1707,208 @@ impl SecondLookApp {
         }
     }
 
+
+    fn paint_settings_morph_button(
+        &mut self,
+        root_ui: &mut egui::Ui,
+        scene: Option<&glass::GlassScene>,
+        lang: Language,
+    ) {
+        let dt = root_ui.input(|i| i.stable_dt).min(0.05);
+        let target = if self.settings_open { 1.0 } else { 0.0 };
+        step_dd_spring(&mut self.settings_dd.btn_anim, &mut self.settings_dd.btn_vel, target, 265.0, 23.5, dt);
+
+        let screen = root_ui.ctx().content_rect();
+        let home = self.settings_dd.btn_rect.unwrap_or_else(|| {
+            Rect::from_center_size(pos2(screen.right() - 60.0, screen.top() + 18.0), Vec2::new(100.0, 26.0))
+        });
+
+        let label_set = tr(lang, "settings");
+        let label_back = tr(lang, "back_btn");
+        let font_set = FontId::proportional(12.5);
+        let font_back = FontId::proportional(13.0);
+        let g_set = root_ui.painter().layout_no_wrap(label_set.to_string(), font_set, INK);
+        let g_back = root_ui.painter().layout_no_wrap(label_back.to_string(), font_back, INK);
+
+        let s = self.settings_dd.btn_anim;
+        let sc = s.clamp(0.0, 1.0);
+
+        let w_set = (g_set.size().x + 46.0).max(90.0);
+        let w_back = (g_back.size().x + 46.0).max(80.0);
+        let w_base = (w_set * (1.0 - sc) + w_back * sc).max(72.0);
+        let grow = (1.0 + 0.17 * s) * (1.0 + 0.025 * self.settings_dd.btn_hover.clamp(0.0, 1.0));
+        let w = w_base * (1.0 + 0.05 * s) * (1.0 + 0.012 * self.settings_dd.btn_hover);
+        let h = (26.0 * grow).max(20.0);
+        let drop_y = 13.5 * s;
+        let right_edge = home.right().min(screen.right() - 8.0);
+        let cx = right_edge - w * 0.5;
+        let cy = home.center().y + drop_y;
+        let rect = Rect::from_center_size(pos2(cx, cy), Vec2::new(w, h));
+        let radius = rect.height() * 0.5;
+
+        let layer_id = egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("settings_dropdown_overlay_layer"),
+        );
+        let out = root_ui.scope_builder(
+            egui::UiBuilder::new()
+                .layer_id(layer_id)
+                .max_rect(screen)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+            |ui| {
+                ui.set_clip_rect(screen);
+                let resp = ui.interact(
+                    rect,
+                    egui::Id::unique("settings_morph_btn_hit"),
+                    Sense::click(),
+                );
+                let hovered = resp.hovered();
+                let painter = ui.painter();
+
+                if glass::is_enabled() {
+                    let over = glass::ShapeOverrides {
+                        radius: Some(radius),
+                        ..glass::ShapeOverrides::default()
+                    };
+                    painter.add(glass::make_shape_over(
+                        rect,
+                        scene,
+                        egui::Id::unique("settings_morph_btn_glass"),
+                        1.0,
+                        over,
+                    ));
+                    let rim_a = (0.22 * sc + if hovered { 0.22 } else { 0.0 }).min(0.55);
+                    if rim_a > 0.01 {
+                        painter.rect_stroke(
+                            rect.shrink(0.6),
+                            radius,
+                            Stroke::new(1.1, accent().gamma_multiply(rim_a)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                } else {
+                    let bg_off = if hovered {
+                        Color32::from_rgb(44, 46, 54)
+                    } else {
+                        Color32::from_rgb(31, 33, 39)
+                    };
+                    let bg_on = Color32::from_rgb(42, 39, 53);
+                    let bg = if sc < 0.5 { bg_off } else { bg_on };
+                    painter.rect_filled(rect, radius, bg);
+                    painter.rect_stroke(
+                        rect,
+                        radius,
+                        Stroke::new(
+                            1.0,
+                            if sc > 0.2 || hovered {
+                                accent().gamma_multiply((0.35 + 0.4 * sc).max(if hovered { 0.55 } else { 0.0 }))
+                            } else {
+                                Color32::from_white_alpha(16)
+                            },
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+
+                let ink = Color32::from_rgb(238, 239, 244);
+                let cy_c = rect.center().y;
+
+                let gear_alpha = (1.0 - sc / 0.48).clamp(0.0, 1.0);
+                if gear_alpha > 0.01 {
+                    let gx = rect.left() + 15.5;
+                    let gy = cy_c - (1.0 - gear_alpha) * 3.0;
+                    paint_gear_icon_rot(
+                        painter,
+                        pos2(gx, gy),
+                        s * 2.4,
+                        (1.0 - sc * 0.22).max(0.6),
+                        color_alpha_mul(ink, gear_alpha * 0.9),
+                    );
+                }
+
+                let arr_raw = ((sc - 0.34) / 0.56).clamp(0.0, 1.0);
+                let arr_e = 1.0 - (1.0 - arr_raw).powi(3);
+                if arr_e > 0.01 {
+                    let ax = rect.left() + 15.0 - (1.0 - arr_e) * 5.0;
+                    let col = color_alpha_mul(INK, arr_e);
+                    let st = Stroke::new(1.7, col);
+                    painter.line_segment([pos2(ax - 4.8, cy_c), pos2(ax + 5.4, cy_c)], st);
+                    painter.line_segment([pos2(ax - 4.8, cy_c), pos2(ax + 0.4, cy_c - 4.2)], st);
+                    painter.line_segment([pos2(ax - 4.8, cy_c), pos2(ax + 0.4, cy_c + 4.2)], st);
+                }
+
+                let txt_clip = Rect::from_min_max(
+                    pos2(rect.left() + 24.0, rect.top() + 1.5),
+                    pos2(rect.right() - 6.0, rect.bottom() - 1.5),
+                );
+                let txt_cx = txt_clip.center().x;
+                let tp = painter.with_clip_rect(txt_clip);
+
+                if sc < 0.56 {
+                    let out_t = (s / 0.50).clamp(0.0, 1.0);
+                    let sm = out_t * out_t * (3.0 - 2.0 * out_t);
+                    let alpha = (1.0 - out_t).clamp(0.0, 1.0);
+                    if alpha > 0.01 {
+                        let y_off = -sm * 12.0;
+                        tp.text(
+                            pos2(txt_cx, cy_c + y_off),
+                            egui::Align2::CENTER_CENTER,
+                            label_set,
+                            FontId::proportional(12.5),
+                            color_alpha_mul(INK, alpha),
+                        );
+                    }
+                }
+
+                if s > 0.22 {
+                    let in_raw = ((s - 0.24) / 0.74).clamp(0.0, 1.0);
+                    let in_e = 1.0 - (1.0 - in_raw).powi(3);
+                    let alpha = (in_raw * 1.6).clamp(0.0, 1.0);
+                    if alpha > 0.01 {
+                        let y_off = (1.0 - in_e) * 12.0;
+                        tp.text(
+                            pos2(txt_cx, cy_c + y_off),
+                            egui::Align2::CENTER_CENTER,
+                            label_back,
+                            FontId::proportional(13.0),
+                            color_alpha_mul(ink, alpha),
+                        );
+                    }
+                }
+
+                let tip = if self.settings_open {
+                    tr(lang, "back_btn_tip")
+                } else {
+                    tr(lang, "settings_btn_tip")
+                };
+                let resp = if hovered { resp.on_hover_text(tip) } else { resp };
+                (resp.clicked(), hovered)
+            },
+        );
+
+        let (clicked, hovered_now) = out.inner;
+        step_dd_spring(
+            &mut self.settings_dd.btn_hover,
+            &mut self.settings_dd.btn_hover_vel,
+            if hovered_now { 1.0 } else { 0.0 },
+            380.0,
+            28.0,
+            dt,
+        );
+
+        if clicked {
+            self.settings_open = !self.settings_open;
+            self.note = None;
+            self.confirm_delete_until = None;
+        }
+
+        if (self.settings_dd.btn_anim - target).abs() > 0.001
+            || self.settings_dd.btn_vel.abs() > 0.01
+            || (self.settings_dd.btn_hover - if hovered_now { 1.0 } else { 0.0 }).abs() > 0.01
+        {
+            root_ui.ctx().request_repaint();
+        }
+    }
 
     fn paint_settings(&mut self, root_ui: &mut egui::Ui, ctx: &egui::Context, scene: Option<&glass::GlassScene>) {
         let dt = ctx.input(|i| i.stable_dt).min(0.05);
@@ -2819,50 +3029,19 @@ fn note_slot_height(ui: &egui::Ui, lang: Language, w: f32, confirming: bool, not
     (g.size().y + 8.0).ceil().max(20.0)
 }
 
-fn paint_gear_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
-    let c = center.round();
+fn paint_gear_icon_rot(painter: &egui::Painter, center: Pos2, angle: f32, scale: f32, color: Color32) {
+    if color.a() <= 2 {
+        return;
+    }
     for i in 0..8 {
-        let angle = i as f32 * std::f32::consts::TAU / 8.0;
-        let dir = Vec2::angled(angle);
+        let a = i as f32 * std::f32::consts::TAU / 8.0 + angle;
+        let dir = Vec2::angled(a);
         painter.line_segment(
-            [c + dir * 3.6, c + dir * 5.5],
-            Stroke::new(2.2, color),
+            [center + dir * (3.6 * scale), center + dir * (5.5 * scale)],
+            Stroke::new(2.2 * scale, color),
         );
     }
-    painter.circle_stroke(c, 3.2, Stroke::new(2.3, color));
-}
-
-fn settings_button_at(ui: &egui::Ui, rect: Rect, label: &str) -> egui::Response {
-    let rect = Rect::from_min_size(rect.min.round(), rect.size());
-    let resp = ui.interact(rect, ui.scope_id().with("top_settings_btn"), Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    let font = FontId::proportional(12.5);
-    let text_color = Color32::from_rgb(178, 183, 192);
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font, text_color);
-    let bg = if resp.hovered() {
-        Color32::from_rgb(40, 42, 49)
-    } else {
-        Color32::from_rgb(31, 33, 38)
-    };
-    let border = if resp.hovered() {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 36)
-    } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 14)
-    };
-    ui.painter().rect_filled(rect, 6.0, bg);
-    ui.painter().rect_stroke(rect, 6.0, Stroke::new(1.0, border), egui::StrokeKind::Inside);
-    let icon_color = if resp.hovered() {
-        Color32::from_rgb(195, 199, 208)
-    } else {
-        Color32::from_rgb(152, 157, 166)
-    };
-    let icon_c = pos2(rect.left() + 13.0, rect.center().y).round();
-    paint_gear_icon(ui.painter(), icon_c, icon_color);
-    let text_pos = pos2(rect.left() + 23.0, rect.center().y - galley.size().y * 0.5).round();
-    ui.painter().galley(text_pos, galley, text_color);
-    resp
+    painter.circle_stroke(center, 3.2 * scale, Stroke::new(2.3 * scale, color));
 }
 
 fn snap_center_rect(ui: &mut egui::Ui, w: f32, h: f32) -> Rect {
@@ -3223,20 +3402,24 @@ impl eframe::App for SecondLookApp {
 
         egui::Panel::top("top").show(root_ui, |ui| {
             let lang_now = self.settings.language;
-            let label = tr(lang_now, "settings");
-            let tw = ui
+            let tw_set = ui
                 .painter()
-                .layout_no_wrap(label.to_string(), FontId::proportional(12.5), INK)
+                .layout_no_wrap(tr(lang_now, "settings").to_string(), FontId::proportional(12.5), INK)
                 .size()
                 .x;
-            let sb_w = (tw + 34.0).round();
+            let tw_back = ui
+                .painter()
+                .layout_no_wrap(tr(lang_now, "back_btn").to_string(), FontId::proportional(13.0), INK)
+                .size()
+                .x;
+            let sb_w = (tw_set.max(tw_back) + 46.0).round().max(96.0);
             let sb_h = 26.0f32;
             let avail = ui.available_rect_before_wrap();
-            let sb_x = (avail.right() - sb_w - 4.0).round();
+            let sb_x = (avail.right() - sb_w - 8.0).round();
             let sb_y = (avail.center().y - sb_h * 0.5).round();
             let sb_rect = Rect::from_min_size(pos2(sb_x, sb_y), Vec2::new(sb_w, sb_h));
 
-            let left_max = pos2((sb_x - 10.0).max(avail.left() + 100.0), avail.bottom());
+            let left_max = pos2((sb_x - 22.0).max(avail.left() + 100.0), avail.bottom());
             let left_rect = Rect::from_min_max(avail.min, left_max);
             ui.allocate_rect(left_rect, Sense::hover());
             ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
@@ -3331,12 +3514,8 @@ impl eframe::App for SecondLookApp {
                     );
                 });
             });
+            ui.allocate_rect(sb_rect, Sense::hover());
             self.settings_dd.btn_rect = Some(sb_rect);
-            if settings_button_at(ui, sb_rect, label).clicked() {
-                self.settings_open = !self.settings_open;
-                self.note = None;
-                self.confirm_delete_until = None;
-            }
         });
 
         let mut right_expanded = !self.right_panel_collapsed;
@@ -4215,6 +4394,7 @@ impl eframe::App for SecondLookApp {
         }
         self.paint_review_tab(root_ui, &ctx, self.settings.language);
         self.paint_settings(root_ui, &ctx, center_scene.as_ref());
+        self.paint_settings_morph_button(root_ui, center_scene.as_ref(), self.settings.language);
         if self.loading > 0
             || self.loading_fx.is_visible()
             || (hold_hi || hold_sh)
