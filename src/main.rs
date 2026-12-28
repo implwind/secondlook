@@ -702,6 +702,11 @@ struct SecondLookApp {
     clip_hi_overlay: bool,
     clip_sh_overlay: bool,
     bottom_panel_collapsed: bool,
+    bottom_tab_t: f32,
+    bottom_tab_vel: f32,
+    bottom_tab_hover: f32,
+    bottom_tab_hover_vel: f32,
+    bottom_tab_home_rect: Option<Rect>,
     right_panel_collapsed: bool,
     review_tab_t: f32,
     review_tab_vel: f32,
@@ -1129,6 +1134,11 @@ impl SecondLookApp {
             clip_hi_overlay: false,
             clip_sh_overlay: false,
             bottom_panel_collapsed: false,
+            bottom_tab_t: 0.0,
+            bottom_tab_vel: 0.0,
+            bottom_tab_hover: 0.0,
+            bottom_tab_hover_vel: 0.0,
+            bottom_tab_home_rect: None,
             right_panel_collapsed: false,
             review_tab_t: 0.0,
             review_tab_vel: 0.0,
@@ -1708,6 +1718,187 @@ impl SecondLookApp {
         }
     }
 
+
+    fn paint_bottom_tab(
+        &mut self,
+        root_ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        lang: Language,
+        scene: Option<&glass::GlassScene>,
+    ) {
+        if !self.compare_mode || self.shot_a.is_none() || self.shot_b.is_none() {
+            return;
+        }
+
+        let screen = ctx.content_rect();
+        let home = self.bottom_tab_home_rect.unwrap_or_else(|| {
+            let tab_text = tr(lang, "bottom_tab");
+            let tw = root_ui
+                .painter()
+                .layout_no_wrap(tab_text.to_string(), FontId::proportional(11.5), INK)
+                .size()
+                .x;
+            Rect::from_center_size(
+                pos2(screen.center().x, screen.bottom() - 248.0),
+                Vec2::new(tw + 52.0, 24.0),
+            )
+        });
+        let dock = Rect::from_center_size(
+            pos2(screen.center().x, screen.bottom() - 16.0),
+            Vec2::new(68.0, 20.0),
+        );
+
+        let target = if self.bottom_panel_collapsed { 1.0 } else { 0.0 };
+        let dt = ctx.input(|i| i.stable_dt).min(0.05);
+
+        let steps = ((dt * 240.0).ceil() as usize).clamp(1, 16);
+        let hstep = dt / steps as f32;
+        for _ in 0..steps {
+            let a = -170.0 * (self.bottom_tab_t - target) - 22.0 * self.bottom_tab_vel;
+            self.bottom_tab_vel += a * hstep;
+            self.bottom_tab_t += self.bottom_tab_vel * hstep;
+        }
+
+        let s = self.bottom_tab_t.clamp(-0.08, 1.08);
+        let sc = s.clamp(0.0, 1.0);
+        let u = 1.0 - s;
+        let p0 = home.center();
+        let p2 = dock.center();
+        let ctrl = pos2(p0.x + 78.0, p0.y + (p2.y - p0.y) * 0.86);
+        let cx = u * u * p0.x + 2.0 * u * s * ctrl.x + s * s * p2.x;
+        let cy = u * u * p0.y + 2.0 * u * s * ctrl.y + s * s * p2.y;
+
+        let ease_io = |x: f32| {
+            let x = x.clamp(0.0, 1.0);
+            x * x * (3.0 - 2.0 * x)
+        };
+        let width_t = ease_io(s / 0.70);
+        let height_t = ease_io((s - 0.35) / 0.65);
+        let w_base = (home.width() * (1.0 - width_t) + dock.width() * width_t).max(24.0);
+        let h_base = (home.height() * (1.0 - height_t) + dock.height() * height_t).max(10.0);
+
+        let target_hov = if target > 0.5 { 1.0 } else { 0.0 };
+        let hover_w = 34.0 * self.bottom_tab_hover * target_hov * height_t;
+        let hover_h = 4.0 * self.bottom_tab_hover * target_hov * height_t;
+        let w = w_base + hover_w;
+        let h = h_base + hover_h;
+        let pill_rect = Rect::from_center_size(pos2(cx, cy - 2.5 * self.bottom_tab_hover * height_t * target_hov), Vec2::new(w, h));
+        let rad = pill_rect.height() * 0.5;
+
+        let layer_id = egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::unique("bottom_tab_overlay_layer"),
+        );
+        let max_rect = pill_rect.expand(28.0);
+
+        let out = root_ui.scope_builder(
+            egui::UiBuilder::new().layer_id(layer_id).max_rect(max_rect),
+            |ui| {
+                ui.set_clip_rect(max_rect);
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                let resp = ui.interact(
+                    pill_rect,
+                    egui::Id::unique("bottom_tab_floating_btn"),
+                    Sense::click(),
+                );
+                let hovered = resp.hovered();
+                let painter = ui.painter();
+
+                if glass::is_enabled() {
+                    let over = glass::ShapeOverrides {
+                        radius: Some(rad),
+                        brightness: Some(1.2),
+                        ..glass::ShapeOverrides::default()
+                    };
+                    painter.add(glass::make_shape_over(
+                        pill_rect,
+                        scene,
+                        egui::Id::unique("bottom_tab_glass"),
+                        1.0,
+                        over,
+                    ));
+                    painter.rect_stroke(
+                        pill_rect.shrink(0.5),
+                        rad,
+                        Stroke::new(1.0, accent().gamma_multiply(if hovered { 0.6 } else { 0.28 })),
+                        egui::StrokeKind::Inside,
+                    );
+                } else {
+                    let bg = if hovered {
+                        Color32::from_rgb(44, 46, 54)
+                    } else {
+                        Color32::from_rgb(33, 35, 41)
+                    };
+                    painter.rect_filled(pill_rect, rad, bg);
+                    painter.rect_stroke(
+                        pill_rect,
+                        rad,
+                        Stroke::new(1.0, accent().gamma_multiply(if hovered { 0.85 } else { 0.4 })),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+
+                let text_alpha = (1.0 - sc / 0.40).clamp(0.0, 1.0);
+                if text_alpha > 0.01 {
+                    let text_clip = pill_rect.shrink2(Vec2::new(4.0, 1.5));
+                    if text_clip.width() > 8.0 {
+                        painter.with_clip_rect(text_clip).text(
+                            pos2(pill_rect.left() + 14.0, pill_rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            tr(lang, "bottom_tab"),
+                            FontId::proportional(11.5),
+                            INK.gamma_multiply(text_alpha),
+                        );
+                    }
+                }
+
+                let arrow_home = pos2(home.right() - 16.0, home.center().y);
+                let arrow_target = pos2(dock.center().x, dock.center().y);
+                let move_t = ease_io(s / 0.55);
+                let ax = arrow_home.x * (1.0 - move_t) + arrow_target.x * move_t;
+                let ay = arrow_home.y * (1.0 - move_t) + (pill_rect.center().y) * move_t;
+                let ang = sc * std::f32::consts::PI;
+                let (sin_a, cos_a) = ang.sin_cos();
+                let base_pts = [(0.0f32, 4.0f32), (-4.8, -3.0), (4.8, -3.0)];
+                let pts: Vec<Pos2> = base_pts
+                    .iter()
+                    .map(|(px, py)| {
+                        pos2(ax + px * cos_a - py * sin_a, ay + px * sin_a + py * cos_a)
+                    })
+                    .collect();
+                painter.add(egui::Shape::convex_polygon(pts, accent(), Stroke::NONE));
+
+                let tip = if self.bottom_panel_collapsed {
+                    tr(lang, "bottom_expand_tip")
+                } else {
+                    tr(lang, "bottom_collapse_tip")
+                };
+                let resp = if hovered { resp.on_hover_text(tip) } else { resp };
+                (resp.clicked(), hovered)
+            },
+        );
+
+        step_dd_spring(
+            &mut self.bottom_tab_hover,
+            &mut self.bottom_tab_hover_vel,
+            if out.inner.1 { 1.0 } else { 0.0 },
+            380.0,
+            28.0,
+            dt,
+        );
+
+        if out.inner.0 {
+            self.bottom_panel_collapsed = !self.bottom_panel_collapsed;
+            ctx.request_repaint();
+        }
+
+        if (self.bottom_tab_t - target).abs() > 0.001
+            || self.bottom_tab_vel.abs() > 0.01
+            || self.bottom_tab_hover.abs() > 0.01
+        {
+            ctx.request_repaint();
+        }
+    }
 
     fn paint_settings_morph_button(
         &mut self,
@@ -3762,10 +3953,9 @@ impl eframe::App for SecondLookApp {
         if self.compare_mode {
             if let (Some(a), Some(b)) = (&self.shot_a, &self.shot_b) {
                 let mut is_expanded = !self.bottom_panel_collapsed;
-                let mut tab_clicked = false;
                 let collapsed_panel = egui::Panel::bottom("compare_bottom_collapsed")
                     .resizable(false)
-                    .exact_size(32.0);
+                    .exact_size(0.0);
                 let expanded_panel = egui::Panel::bottom("compare_bottom_expanded")
                     .resizable(false)
                     .exact_size(264.0);
@@ -3778,10 +3968,17 @@ impl eframe::App for SecondLookApp {
                     |ui, show_cards| {
                         let inner = ui.available_rect_before_wrap();
                         if show_cards {
+                            let tab_text = tr(lang, "bottom_tab");
+                            let tab_w = painter_tab_width(ui, tab_text);
+                            self.bottom_tab_home_rect = Some(Rect::from_center_size(
+                                pos2(inner.center().x, inner.top() + 16.0),
+                                Vec2::new(tab_w, 24.0),
+                            ));
+
                             let gap = 8.0;
                             let mid_w = (inner.width() * 0.25).clamp(270.0, 330.0);
                             let card_w = ((inner.width() - mid_w - gap * 2.0) / 2.0).max(140.0);
-                            let card_top = inner.top() + 26.0;
+                            let card_top = inner.top() + 32.0;
                             let card_bottom = inner.bottom() - 3.0;
 
                             let rect_a = Rect::from_min_max(
@@ -3823,66 +4020,8 @@ impl eframe::App for SecondLookApp {
                                 );
                             });
                         }
-
-                        let tab_h = inner.height().min(26.0);
-                        let tab_text = tr(lang, "bottom_tab");
-                        let tab_w = painter_tab_width(ui, tab_text);
-                        let tab_rect = Rect::from_center_size(
-                            pos2(inner.center().x, inner.top() + tab_h * 0.5),
-                            Vec2::new(tab_w, 20.0),
-                        );
-                        let tab_resp = ui.interact(
-                            tab_rect,
-                            ui.scope_id().with("bottom_drawer_tab"),
-                            Sense::click(),
-                        );
-                        if tab_resp.clicked() {
-                            tab_clicked = true;
-                        }
-                        if tab_resp.hovered() {
-                            ctx.set_cursor_icon(CursorIcon::PointingHand);
-                        }
-
-                        let painter = ui.painter();
-                        painter.rect_filled(
-                            tab_rect,
-                            10.0,
-                            if tab_resp.hovered() {
-                                Color32::from_rgb(44, 46, 54)
-                            } else {
-                                Color32::from_rgb(33, 35, 41)
-                            },
-                        );
-                        painter.rect_stroke(
-                            tab_rect,
-                            10.0,
-                            Stroke::new(
-                                1.0,
-                                accent().gamma_multiply(if tab_resp.hovered() { 0.85 } else { 0.4 }),
-                            ),
-                            egui::StrokeKind::Inside,
-                        );
-                        painter.text(
-                            pos2(tab_rect.left() + 14.0, tab_rect.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            tab_text,
-                            FontId::proportional(11.5),
-                            INK,
-                        );
-                        let ax = tab_rect.right() - 18.0;
-                        let ay = tab_rect.center().y;
-                        let arrow_down = !self.bottom_panel_collapsed;
-                        let pts = if !arrow_down {
-                            vec![pos2(ax, ay - 4.0), pos2(ax - 5.0, ay + 3.0), pos2(ax + 5.0, ay + 3.0)]
-                        } else {
-                            vec![pos2(ax, ay + 4.0), pos2(ax - 5.0, ay - 3.0), pos2(ax + 5.0, ay - 3.0)]
-                        };
-                        painter.add(egui::Shape::convex_polygon(pts, accent(), Stroke::NONE));
                     },
                 );
-                if tab_clicked {
-                    is_expanded = !is_expanded;
-                }
                 self.bottom_panel_collapsed = !is_expanded;
             }
         }
@@ -3992,10 +4131,11 @@ impl eframe::App for SecondLookApp {
                             hovered_hex = p.or(q);
                         }
                         if loading_amount < 0.01 {
+                            let bot_inset = if self.bottom_panel_collapsed { 30.0 } else { 0.0 };
                             paint_chip_bottom(
                                 ui.painter(),
                                 full.center().x,
-                                full.bottom() - 4.0,
+                                full.bottom() - 4.0 - bot_inset,
                                 tr(lang, "chip_side_hint"),
                                 1.0,
                                 scene_opt,
@@ -4148,10 +4288,11 @@ impl eframe::App for SecondLookApp {
                             hovered_hex = paint_color_probe(ui, pane, dr, full_uv(), pointer_pos, ms, ml, Some((os, ol)), scene_opt);
                         }
                         if loading_amount < 0.01 {
+                            let bot_inset = if self.bottom_panel_collapsed { 30.0 } else { 0.0 };
                             paint_chip_bottom(
                                 ui.painter(),
                                 pane.center().x,
-                                pane.bottom() - 2.0,
+                                pane.bottom() - 2.0 - bot_inset,
                                 tr(lang, "chip_wipe_hint"),
                                 1.0,
                                 scene_opt,
@@ -4229,10 +4370,11 @@ impl eframe::App for SecondLookApp {
                                 "chip_zoom_diff",
                             );
                         }
+                        let bot_inset = if self.bottom_panel_collapsed { 30.0 } else { 0.0 };
                         paint_chip_bottom(
                             ui.painter(),
                             full.center().x,
-                            full.bottom() - 6.0,
+                            full.bottom() - 6.0 - bot_inset,
                             tr(lang, "chip_diff_bottom"),
                             1.0,
                             scene_opt,
@@ -4359,6 +4501,7 @@ impl eframe::App for SecondLookApp {
             }
         }
         self.paint_review_tab(root_ui, &ctx, self.settings.language);
+        self.paint_bottom_tab(root_ui, &ctx, self.settings.language, center_scene.as_ref());
         self.paint_settings_backdrop(root_ui, center_scene.as_ref());
         self.paint_settings(root_ui, &ctx, center_scene.as_ref());
         self.paint_settings_morph_button(root_ui, center_scene.as_ref(), self.settings.language);

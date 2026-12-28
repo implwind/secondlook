@@ -202,6 +202,8 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
         "back_btn" => pick(lang, "Назад", "Back"),
         "settings_btn_tip" => pick(lang, "Открыть настройки", "Open settings"),
         "back_btn_tip" => pick(lang, "Вернуться к кадрам", "Back to photos"),
+        "bottom_expand_tip" => pick(lang, "Показать разбор кадров", "Show image comparison"),
+        "bottom_collapse_tip" => pick(lang, "Скрыть разбор кадров", "Hide image comparison"),
         "open_btn" => pick(lang, "Открыть (Ctrl+O)", "Open (Ctrl+O)"),
         "open_tip" => pick(
             lang,
