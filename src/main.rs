@@ -632,6 +632,39 @@ impl SettingsNote {
     }
 }
 
+#[derive(Clone, Debug)]
+struct SettingsDropState {
+    prev_open: bool,
+    menu_anim: f32,
+    menu_vel: f32,
+    menu_time: f32,
+    open_cat: Option<usize>,
+    last_cat: usize,
+    open_anim: [f32; 5],
+    open_vel: [f32; 5],
+    panel_h: [f32; 5],
+    panel_h_vel: [f32; 5],
+    btn_rect: Option<Rect>,
+}
+
+impl Default for SettingsDropState {
+    fn default() -> Self {
+        Self {
+            prev_open: false,
+            menu_anim: 0.0,
+            menu_vel: 0.0,
+            menu_time: 0.0,
+            open_cat: None,
+            last_cat: 0,
+            open_anim: [0.0; 5],
+            open_vel: [0.0; 5],
+            panel_h: [0.0; 5],
+            panel_h_vel: [0.0; 5],
+            btn_rect: None,
+        }
+    }
+}
+
 struct SecondLookApp {
     shot_a: Option<Shot>,
     shot_b: Option<Shot>,
@@ -662,6 +695,7 @@ struct SecondLookApp {
     ctx_menu_registered: bool,
     settings: AppSettings,
     settings_open: bool,
+    settings_dd: SettingsDropState,
     confirm_delete_until: Option<Instant>,
     note: Option<SettingsNote>,
     in_flight_paths: Vec<PathBuf>,
@@ -1088,6 +1122,7 @@ impl SecondLookApp {
             splash_done: !settings.beautiful_animations,
             settings,
             settings_open: false,
+            settings_dd: SettingsDropState::default(),
             confirm_delete_until: None,
             note: None,
             in_flight_paths: Vec::new(),
@@ -1657,459 +1692,739 @@ impl SecondLookApp {
     }
 
 
-    fn paint_settings(&mut self, ctx: &egui::Context, scene: Option<&glass::GlassScene>) {
+    fn paint_settings(&mut self, root_ui: &mut egui::Ui, ctx: &egui::Context, scene: Option<&glass::GlassScene>) {
+        let dt = ctx.input(|i| i.stable_dt).min(0.05);
+
+        if self.settings_open && !self.settings_dd.prev_open {
+            self.settings_dd.open_cat = Some(self.settings_dd.last_cat);
+            self.settings_dd.menu_time = 0.0;
+        }
+        self.settings_dd.prev_open = self.settings_open;
+        if self.settings_open {
+            self.settings_dd.menu_time += dt;
+        }
+
+        let target_menu = if self.settings_open { 1.0 } else { 0.0 };
+        step_dd_spring(&mut self.settings_dd.menu_anim, &mut self.settings_dd.menu_vel, target_menu, 260.0, 28.0, dt);
+        let vis = self.settings_dd.menu_anim.clamp(0.0, 1.0);
+
+        for i in 0..5 {
+            let want_open = self.settings_open && self.settings_dd.open_cat == Some(i);
+            let target_o = if want_open { 1.0 } else { 0.0 };
+            step_dd_spring(
+                &mut self.settings_dd.open_anim[i],
+                &mut self.settings_dd.open_vel[i],
+                target_o,
+                310.0,
+                24.5,
+                dt,
+            );
+        }
+
+        let any_anim_cats_open_vel = {
+            let menu_busy = (self.settings_dd.menu_anim - target_menu).abs() > 0.001
+                || self.settings_dd.menu_vel.abs() > 0.01
+                || (self.settings_open && self.settings_dd.menu_time < 0.45);
+            let cats_busy = (0..5).any(|i| {
+                let want_open = self.settings_open && self.settings_dd.open_cat == Some(i);
+                let to = if want_open { 1.0 } else { 0.0 };
+                (self.settings_dd.open_anim[i] - to).abs() > 0.001
+                    || self.settings_dd.open_vel[i].abs() > 0.01
+            });
+            menu_busy || cats_busy
+        };
+
+        if !self.settings_open && vis < 0.004 {
+            let had_residual = self.settings_dd.panel_h.iter().any(|h| *h > 0.01);
+            self.settings_dd.menu_anim = 0.0;
+            self.settings_dd.menu_vel = 0.0;
+            self.settings_dd.panel_h = [0.0; 5];
+            self.settings_dd.panel_h_vel = [0.0; 5];
+            if had_residual {
+                ctx.request_repaint();
+            }
+            return;
+        }
+
         let screen = ctx.content_rect();
-        let mut lang = self.settings.language;
-        let title = tr(lang, "set_title");
+        let btn_rect = self.settings_dd.btn_rect.unwrap_or_else(|| {
+            Rect::from_min_size(pos2(screen.right() - 110.0, screen.top()), Vec2::new(80.0, 26.0))
+        });
+        let bar_right = screen.right() - 12.0;
+        let bar_top = (btn_rect.bottom() + 8.0).max(screen.top() + 4.0);
 
-        egui::Area::new(egui::Id::unique("secondlook_settings_backdrop"))
-            .order(egui::Order::Middle)
-            .fixed_pos(screen.min)
-            .default_size(screen.size())
-            .fade_in(false)
-            .show(ctx, |ui| {
-                ui.allocate_rect(screen, Sense::click_and_drag());
-                ui.painter().rect_filled(
+        let lang_now = self.settings.language;
+        let labels = [
+            tr(lang_now, "dd_language"),
+            tr(lang_now, "dd_mode"),
+            tr(lang_now, "dd_glass"),
+            tr(lang_now, "dd_explorer"),
+            tr(lang_now, "dd_tools"),
+        ];
+
+        let mut label_ws = [0.0f32; 5];
+        let panel_ws = [304.0f32, 424.0f32, 474.0f32, 396.0f32, 420.0f32];
+        let mut full_hs = [0.0f32; 5];
+
+        let desc_h_mode = {
+            let inner_w = panel_ws[1] - 24.0;
+            desc_wrapped_height(root_ui, lang_now, inner_w - 16.0, 11.5)
+        };
+        full_hs[0] = 10.0 + 30.0 + 14.0;
+        full_hs[1] = 10.0 + 30.0 + 6.0 + desc_h_mode + 14.0;
+
+        {
+            let glass_on = self.settings.glass.enabled;
+            let scroll_h = (screen.height() - 420.0).clamp(120.0, 250.0).round();
+            if glass_on {
+                full_hs[2] = 10.0 + 54.0 + 12.0 + 20.0 + 4.0 + 28.0 + 8.0 + 28.0 + 8.0 + scroll_h + 14.0;
+            } else {
+                let hint_h = desc_wrapped_height_font(root_ui, lang_now, panel_ws[2] - 40.0, "glass_off_hint", 11.5);
+                full_hs[2] = 10.0 + 54.0 + 12.0 + 20.0 + 4.0 + 28.0 + 6.0 + hint_h + 14.0;
+            }
+        }
+
+        {
+            let ctx_note = self.note.as_ref().filter(|n| {
+                matches!(n, SettingsNote::CtxAdded | SettingsNote::CtxRemoved | SettingsNote::CtxError(_))
+            });
+            let ctx_note_h = match ctx_note {
+                Some(n) => (root_ui.painter().layout(n.text(lang_now), FontId::proportional(11.5), MUTED, panel_ws[3] - 24.0).size().y + 8.0).ceil().max(20.0),
+                None => 12.0,
+            };
+            full_hs[3] = 10.0 + 18.0 + 8.0 + 28.0 + 6.0 + ctx_note_h + 14.0;
+
+            let confirming = self.confirm_delete_until.is_some();
+            let tools_note = self.note.as_ref().filter(|n| {
+                !matches!(n, SettingsNote::CtxAdded | SettingsNote::CtxRemoved | SettingsNote::CtxError(_))
+            });
+            let tools_note_text = if confirming {
+                Some(tr(lang_now, "del_cfg_confirm").to_string())
+            } else {
+                tools_note.map(|n| n.text(lang_now))
+            };
+            let tools_note_h = match tools_note_text {
+                Some(txt) => (root_ui.painter().layout(txt, FontId::proportional(11.5), MUTED, panel_ws[4] - 24.0).size().y + 8.0).ceil().max(20.0),
+                None => 12.0,
+            };
+            full_hs[4] = 10.0 + 28.0 + 8.0 + 28.0 + 8.0 + 28.0 + 8.0 + tools_note_h + 6.0 + 18.0 + 14.0;
+        }
+
+        let mut panel_busy = false;
+        for i in 0..5 {
+            let target_ph = full_hs[i] * self.settings_dd.open_anim[i].max(0.0) * vis;
+            step_dd_spring(
+                &mut self.settings_dd.panel_h[i],
+                &mut self.settings_dd.panel_h_vel[i],
+                target_ph,
+                340.0,
+                30.0,
+                dt,
+            );
+            if (self.settings_dd.panel_h[i] - target_ph).abs() > 0.4 || self.settings_dd.panel_h_vel[i].abs() > 2.0 {
+                panel_busy = true;
+            }
+        }
+        let any_anim = any_anim_cats_open_vel || panel_busy;
+
+        let mut close_clicked = false;
+
+        let layer_id = egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("settings_dropdown_overlay_layer"),
+        );
+
+        let root_max = screen;
+        let out = root_ui.scope_builder(
+            egui::UiBuilder::new()
+                .layer_id(layer_id)
+                .max_rect(root_max)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+            |ui| {
+                ui.set_clip_rect(screen);
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+                let catcher = ui.interact(
                     screen,
-                    0.0,
-                    Color32::from_rgba_unmultiplied(6, 8, 12, 135),
-                );
-            });
-
-        let mut close_by_us = false;
-        egui::Area::new(egui::Id::unique("secondlook_settings_window"))
-            .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fade_in(false)
-            .show(ctx, |ui| {
-                let bg_idx = ui.painter().add(egui::Shape::Noop);
-                let frame = if glass::is_enabled() {
-                    egui::Frame::new()
-                        .inner_margin(egui::Margin::same(7))
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(14.0)
-                } else {
-                    egui::Frame::window(ui.style()).inner_margin(egui::Margin::same(7))
-                };
-                let frame_resp = frame.show(ui, |ui| {
-                let content_w = 496.0f32;
-                ui.set_width(content_w);
-                ui.spacing_mut().item_spacing.y = 0.0;
-
-                let hrect = snap_center_rect(ui, content_w, 34.0);
-                ui.painter().text(
-                    pos2(hrect.center().x.round(), hrect.center().y.round()),
-                    egui::Align2::CENTER_CENTER,
-                    title,
-                    FontId::proportional(16.0),
-                    Color32::WHITE,
-                );
-                let close_c = pos2(hrect.right() - 18.0, hrect.center().y).round();
-                let close_rect = Rect::from_center_size(close_c, Vec2::splat(24.0));
-                let cresp = ui.interact(
-                    close_rect,
-                    ui.scope_id().with("settings_modal_close_btn"),
-                    Sense::click(),
-                );
-                if cresp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                let xcol = if cresp.hovered() { INK } else { MUTED };
-                let r = 5.0;
-                ui.painter().line_segment(
-                    [close_c - Vec2::splat(r), close_c + Vec2::splat(r)],
-                    Stroke::new(1.5, xcol),
-                );
-                ui.painter().line_segment(
-                    [pos2(close_c.x + r, close_c.y - r), pos2(close_c.x - r, close_c.y + r)],
-                    Stroke::new(1.5, xcol),
-                );
-                if cresp.clicked() {
-                    close_by_us = true;
-                }
-                ui.separator();
-                ui.add_space(10.0);
-                let font_hdr = 12.0;
-                let font_txt = 11.5;
-
-                let mut next_lang = lang;
-                let r = snap_center_rect(ui, content_w, 20.0);
-                ui.put(
-                    r,
-                    egui::Label::new(
-                        egui::RichText::new(tr(lang, "set_lang")).size(font_hdr).color(Color32::WHITE).strong(),
-                    )
-                    .truncate()
-                    .halign(egui::Align::Center),
-                );
-                ui.add_space(4.0);
-                let (lr1, lr2) = pair_row(ui, 150.0, 28.0);
-                if ui
-                    .put(lr1, egui::Button::new("Русский").selected(next_lang == Language::Ru))
-                    .clicked()
-                {
-                    next_lang = Language::Ru;
-                }
-                if ui
-                    .put(lr2, egui::Button::new("English").selected(next_lang == Language::En))
-                    .clicked()
-                {
-                    next_lang = Language::En;
-                }
-                if next_lang != self.settings.language {
-                    self.settings.language = next_lang;
-                    self.save_settings();
-                    lang = next_lang;
-                    logging::log(&format!("language switched to {}", lang.code()));
-                    if self.ctx_menu_registered {
-                        let _ = ctx_menu_set_registered(true, lang);
-                    }
-                }
-
-                ui.add_space(12.0);
-                ui.add(egui::Separator::default().horizontal().shrink(0.0));
-                ui.add_space(12.0);
-
-                let r = snap_center_rect(ui, content_w, 20.0);
-                ui.put(
-                    r,
-                    egui::Label::new(
-                        egui::RichText::new(tr(lang, "set_mode")).size(font_hdr).color(Color32::WHITE).strong(),
-                    )
-                    .truncate()
-                    .halign(egui::Align::Center),
-                );
-                ui.add_space(4.0);
-                let prev_anim = self.settings.beautiful_animations;
-                let (mr1, mr2) = pair_row(ui, 216.0, 28.0);
-                if ui
-                    .put(
-                        mr1,
-                        egui::Button::new(tr(lang, "mode_beautiful"))
-                            .selected(self.settings.beautiful_animations),
-                    )
-                    .clicked()
-                {
-                    self.settings.beautiful_animations = true;
-                }
-                if ui
-                    .put(
-                        mr2,
-                        egui::Button::new(tr(lang, "mode_perf"))
-                            .selected(!self.settings.beautiful_animations),
-                    )
-                    .clicked()
-                {
-                    self.settings.beautiful_animations = false;
-                }
-                if prev_anim != self.settings.beautiful_animations {
-                    self.save_settings();
-                    if !self.settings.beautiful_animations {
-                        self.splash_done = true;
-                    }
-                    logging::log(&format!(
-                        "beautiful_animations set to {}",
-                        self.settings.beautiful_animations
-                    ));
-                }
-                ui.add_space(4.0);
-                let mode_desc = if self.settings.beautiful_animations {
-                    "mode_beautiful_desc"
-                } else {
-                    "mode_perf_desc"
-                };
-                let desc_h = desc_wrapped_height(ui, lang, 496.0, font_txt);
-                let dr = snap_center_rect(ui, content_w, desc_h);
-                ui.put(
-                    dr,
-                    egui::Label::new(egui::RichText::new(tr(lang, mode_desc)).size(font_txt).color(MUTED))
-                        .wrap()
-                        .halign(egui::Align::Center),
+                    egui::Id::unique("settings_dropdown_backdrop_catcher"),
+                    Sense::click_and_drag(),
                 );
 
-                ui.add_space(12.0);
-                ui.add(egui::Separator::default().horizontal().shrink(0.0));
-                ui.add_space(12.0);
-
-                if accent_section_widgets(ui, lang, content_w, &mut self.settings.accent_color) {
-                    let ac = Color32::from_rgb(
-                        self.settings.accent_color[0],
-                        self.settings.accent_color[1],
-                        self.settings.accent_color[2],
+                let mut cap_ws = [0.0f32; 5];
+                let mut total_row_w = 0.0f32;
+                for i in 0..5 {
+                    let g = ui.painter().layout_no_wrap(
+                        labels[i].to_string(),
+                        FontId::proportional(12.0),
+                        INK,
                     );
-                    set_accent(ac);
-                    apply_accent_style(ctx, ac);
-                    self.save_settings();
-                    ctx.request_repaint();
+                    label_ws[i] = g.size().x;
+                    cap_ws[i] = (g.size().x + 40.0).max(78.0);
+                    total_row_w += cap_ws[i];
+                }
+                total_row_w += 8.0 * 4.0 + 10.0 + 32.0;
+
+                let mut row_left = bar_right - total_row_w;
+                if row_left < screen.left() + 12.0 {
+                    row_left = screen.left() + 12.0;
+                }
+                let row_base_cy = bar_top + 24.0;
+
+                let mut cap_rects = [Rect::NOTHING; 5];
+                for i in 0..5 {
+                    let left_i = row_left + (0..i).map(|k| cap_ws[k] + 8.0).sum::<f32>();
+                    let base_cx = left_i + cap_ws[i] * 0.5;
+                    let oa = self.settings_dd.open_anim[i];
+                    let w_eff = (cap_ws[i] + 8.0 * oa).max(40.0);
+                    let h_eff = (30.0 + 3.0 * oa).max(18.0);
+                    let lift_y = -11.0 * oa;
+
+                    let cascade_t = ((self.settings_dd.menu_time - i as f32 * 0.032) / 0.22).clamp(0.0, 1.0);
+                    let c_ease = cascade_t * cascade_t * (3.0 - 2.0 * cascade_t);
+                    let drop_in_y = -(1.0 - c_ease) * 16.0 * vis;
+                    let row_fade_y = (1.0 - vis) * -10.0;
+                    let cy = row_base_cy + lift_y + drop_in_y + row_fade_y;
+
+                    cap_rects[i] = Rect::from_center_size(pos2(base_cx, cy), Vec2::new(w_eff, h_eff));
                 }
 
-                ui.add_space(12.0);
-                ui.add(egui::Separator::default().horizontal().shrink(0.0));
-                ui.add_space(12.0);
-
-                let r = snap_center_rect(ui, content_w, 20.0);
-                ui.put(
-                    r,
-                    egui::Label::new(
-                        egui::RichText::new(tr(lang, "glass_section")).size(font_hdr).color(Color32::WHITE).strong(),
-                    )
-                    .truncate()
-                    .halign(egui::Align::Center),
-                );
-                ui.add_space(6.0);
-                ui.add_space(4.0);
-                let mut glass_dirty = false;
-                if ios_widgets::ios_toggle_centered(
-                    ui,
-                    egui::Id::unique("settings_glass_toggle"),
-                    tr(lang, "glass_enable_cb"),
-                    tr(lang, "glass_cb_tip"),
-                    content_w,
-                    &mut self.settings.glass.enabled,
-                ) {
-                    glass_dirty = true;
-                }
-
-                if self.settings.glass.enabled {
-                    ui.add_space(8.0);
-                    let br = snap_center_rect(ui, 250.0, 28.0);
-                    if ui
-                        .put(br, egui::Button::new(tr(lang, "glass_reset_btn")))
-                        .on_hover_text(tr(lang, "glass_reset_tip"))
-                        .clicked()
-                    {
-                        let en = self.settings.glass.enabled;
-                        self.settings.glass = settings::GlassParams::default();
-                        self.settings.glass.enabled = en;
-                        glass_dirty = true;
-                    }
-                    ui.add_space(8.0);
-
-                    let avail_h = ctx.content_rect().height();
-                    let scroll_h = (avail_h - 813.0).clamp(120.0, 320.0).round();
-                    egui::ScrollArea::vertical()
-                        .max_height(scroll_h)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            let gw = (content_w - 26.0).max(100.0);
-                            ui.set_width(gw);
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            glass_dirty |= glass_params_widgets(ui, lang, gw, &mut self.settings.glass);
-                        });
-                }
-
-                if glass_dirty {
-                    glass::sync_params(&self.settings.glass);
-                    self.save_settings();
-                    ctx.request_repaint();
-                }
-
-                ui.add_space(12.0);
-                ui.add(egui::Separator::default().horizontal().shrink(0.0));
-                ui.add_space(12.0);
-
-                let r = snap_center_rect(ui, content_w, 20.0);
-                ui.put(
-                    r,
-                    egui::Label::new(
-                        egui::RichText::new(tr(lang, "set_ctx_title")).size(font_hdr).color(Color32::WHITE).strong(),
-                    )
-                    .truncate()
-                    .halign(egui::Align::Center),
-                );
-                ui.add_space(4.0);
-                let r = snap_center_rect(ui, content_w, 18.0);
-                ui.put(
-                    r,
-                    egui::Label::new(
-                        egui::RichText::new(if self.ctx_menu_registered {
-                            tr(lang, "ctx_state_on")
-                        } else {
-                            tr(lang, "ctx_state_off")
-                        })
-                        .size(font_txt)
-                        .color(MUTED),
-                    )
-                    .truncate()
-                    .halign(egui::Align::Center),
-                );
-                ui.add_space(5.0);
-                let ctx_btn_text = if self.ctx_menu_registered {
-                    tr(lang, "ctx_remove_btn")
-                } else {
-                    tr(lang, "ctx_add_btn")
-                };
-                let br = snap_center_rect(ui, 280.0, 28.0);
-                if ui
-                    .put(br, egui::Button::new(ctx_btn_text))
-                    .on_hover_text(tr(lang, "ctx_tip"))
-                    .clicked()
-                {
-                    let target = !self.ctx_menu_registered;
-                    match ctx_menu_set_registered(target, lang) {
-                        Ok(()) => {
-                            self.ctx_menu_registered = ctx_menu_is_registered();
-                            self.note = Some(if self.ctx_menu_registered {
-                                SettingsNote::CtxAdded
-                            } else {
-                                SettingsNote::CtxRemoved
-                            });
-                        }
-                        Err(err) => {
-                            self.note = Some(SettingsNote::CtxError(err));
-                        }
-                    }
-                    self.confirm_delete_until = None;
-                }
-
-                ui.add_space(12.0);
-                ui.add(egui::Separator::default().horizontal().shrink(0.0));
-                ui.add_space(12.0);
-
-                let r = snap_center_rect(ui, content_w, 20.0);
-                ui.put(
-                    r,
-                    egui::Label::new(
-                        egui::RichText::new(tr(lang, "set_tools")).size(font_hdr).color(Color32::WHITE).strong(),
-                    )
-                    .truncate()
-                    .halign(egui::Align::Center),
-                );
-                ui.add_space(6.0);
-
-                let br = snap_center_rect(ui, 280.0, 28.0);
-                let logs_path = logging::log_dir().display().to_string();
-                if ui
-                    .put(br, egui::Button::new(tr(lang, "open_logs_btn")))
-                    .on_hover_text(trf(lang, "open_logs_tip", &[("path", &logs_path)]))
-                    .clicked()
-                {
-                    logging::log("user opened logs folder from settings");
-                    let _ = std::process::Command::new("explorer").arg(logging::log_dir()).spawn();
-                }
-
-                ui.add_space(7.0);
-                let br = snap_center_rect(ui, 280.0, 28.0);
-                if ui
-                    .put(br, egui::Button::new(tr(lang, "reset_btn")))
-                    .on_hover_text(tr(lang, "reset_tip"))
-                    .clicked()
-                {
-                    self.settings = AppSettings::default();
-                    self.splash_done = true;
-                    self.save_settings();
-                    self.confirm_delete_until = None;
-                    lang = self.settings.language;
-                    if self.ctx_menu_registered {
-                        let _ = ctx_menu_set_registered(true, lang);
-                    }
-                    self.note = Some(SettingsNote::ResetDone);
-                    logging::log("settings reset to defaults (saved)");
-                }
-
-                ui.add_space(7.0);
-                if self
-                    .confirm_delete_until
-                    .map(|until| Instant::now() >= until)
-                    .unwrap_or(false)
-                {
-                    self.confirm_delete_until = None;
-                }
-                let confirming = self.confirm_delete_until.is_some();
-                let del_btn = egui::Button::new(
-                    egui::RichText::new(tr(lang, "del_cfg_btn"))
-                        .color(if confirming { ALERT } else { INK }),
-                )
-                .stroke(Stroke::new(
-                    1.0,
-                    if confirming {
-                        ALERT
-                    } else {
-                        Color32::from_rgba_unmultiplied(224, 108, 117, 110)
-                    },
-                ));
-                let cfg_dir_str = settings::config_dir().display().to_string();
-                let br = snap_center_rect(ui, 280.0, 28.0);
-                if ui
-                    .put(br, del_btn)
-                    .on_hover_text(trf(lang, "del_cfg_tip", &[("path", &cfg_dir_str)]))
-                    .clicked()
-                {
-                    if confirming {
-                        self.confirm_delete_until = None;
-                        match AppSettings::delete_all_files() {
-                            Ok(n) => {
-                                self.settings = AppSettings::default();
-                                self.splash_done = true;
-                                lang = self.settings.language;
-                                self.note = Some(SettingsNote::ConfigDeleted(n));
-                                logging::log(&format!(
-                                    "deleted {n} config files; in-memory settings reset without saving"
-                                ));
-                            }
-                            Err(e) => {
-                                logging::log(&format!("config delete failed: {e}"));
-                                self.note = Some(SettingsNote::ConfigError(e.to_string()));
-                            }
-                        }
-                    } else {
-                        self.confirm_delete_until = Some(Instant::now() + Duration::from_secs(4));
-                        self.note = None;
-                    }
-                }
-
-                if confirming {
-                    ctx.request_repaint_after(Duration::from_millis(200));
-                }
-                let note_h = note_slot_height(ui, lang, content_w, confirming, self.note.as_ref(), font_txt);
-                let nr = snap_center_rect(ui, content_w, note_h);
-                let note_line = if confirming {
-                    Some((tr(lang, "del_cfg_confirm").to_string(), ALERT))
-                } else {
-                    self.note
-                        .as_ref()
-                        .map(|n| (n.text(lang), if n.is_error() { ALERT } else { INK }))
-                };
-                if let Some((text, col)) = note_line {
-                    ui.put(
-                        nr,
-                        egui::Label::new(egui::RichText::new(text).size(font_txt).color(col))
-                            .wrap()
-                            .halign(egui::Align::Center),
-                    );
-                }
-
-                ui.add_space(4.0);
-                let cfg_text = trf(
-                    lang,
-                    "config_path_hint",
-                    &[("path", &settings::config_file().display().to_string())],
-                );
-                let cr = snap_center_rect(ui, content_w, 18.0);
-                ui.put(
-                    cr,
-                    egui::Label::new(egui::RichText::new(cfg_text).size(10.5).color(MUTED))
-                        .truncate(),
-                );
+                let mut panel_order: Vec<usize> = (0..5).collect();
+                panel_order.sort_by(|a, b| {
+                    self.settings_dd.open_anim[*a]
+                        .partial_cmp(&self.settings_dd.open_anim[*b])
+                        .unwrap_or(std::cmp::Ordering::Equal)
                 });
-                let win_rect = frame_resp.response.rect;
-                if glass::is_enabled() {
-                    ui.painter().set(
-                        bg_idx,
-                        glass::make_shape(
-                            win_rect,
-                            scene,
-                            egui::Id::unique("settings_modal_glass"),
-                            1.0,
-                        ),
+
+                for &i in &panel_order {
+                    let h_vis = self.settings_dd.panel_h[i];
+                    let oa = self.settings_dd.open_anim[i].clamp(0.0, 1.0);
+                    if h_vis < 1.5 || oa < 0.01 || vis < 0.01 {
+                        continue;
+                    }
+                    let panel_w = panel_ws[i].min(screen.width() - 20.0);
+                    let cap = cap_rects[i];
+                    let mut pl = cap.center().x - panel_w * 0.5;
+                    pl = pl.clamp(screen.left() + 10.0, screen.right() - panel_w - 10.0);
+                    let pt = cap.bottom() + 5.0;
+                    let max_h_avail = (screen.bottom() - pt - 8.0).max(20.0);
+                    let cur_h = h_vis.min(max_h_avail);
+
+                    let panel_rect = Rect::from_min_size(pos2(pl, pt), Vec2::new(panel_w, cur_h));
+                    let alpha = (oa * vis).clamp(0.0, 1.0);
+                    let glass_id = egui::Id::unique("settings_dd_panel_glass").with(i);
+
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(panel_rect)
+                            .layout(egui::Layout::top_down(egui::Align::Center)),
+                        |ui| {
+                            ui.set_clip_rect(panel_rect.intersect(screen));
+                            ui.spacing_mut().item_spacing.y = 0.0;
+
+                            if glass::is_enabled() {
+                                ui.painter().add(glass::make_shape(
+                                    panel_rect,
+                                    scene,
+                                    glass_id,
+                                    alpha,
+                                ));
+                            } else {
+                                ui.painter().rect_filled(
+                                    panel_rect,
+                                    14.0,
+                                    Color32::from_rgba_unmultiplied(23, 24, 29, (246.0 * alpha) as u8),
+                                );
+                                ui.painter().rect_stroke(
+                                    panel_rect,
+                                    14.0,
+                                    Stroke::new(1.0, Color32::from_white_alpha((20.0 * alpha) as u8)),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+
+                            let inner_w = (panel_w - 24.0).max(80.0);
+                            let full_rect = Rect::from_min_size(
+                                pos2(panel_rect.left() + 12.0, panel_rect.top() + 10.0),
+                                Vec2::new(inner_w, (full_hs[i] - 22.0).max(cur_h)),
+                            );
+                            let content_alpha = (oa * vis).clamp(0.0, 1.0);
+                            ui.scope_builder(
+                                egui::UiBuilder::new()
+                                    .max_rect(full_rect)
+                                    .layout(egui::Layout::top_down(egui::Align::Center)),
+                                |ui| {
+                                    ui.set_clip_rect(panel_rect.intersect(screen));
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+
+                                    match i {
+                                        0 => {
+                                            let mut next_lang = self.settings.language;
+                                            let (lr1, lr2) = pair_row(ui, 135.0, 30.0);
+                                            if ui.put(lr1, egui::Button::new("Русский").selected(next_lang == Language::Ru)).clicked() {
+                                                next_lang = Language::Ru;
+                                            }
+                                            if ui.put(lr2, egui::Button::new("English").selected(next_lang == Language::En)).clicked() {
+                                                next_lang = Language::En;
+                                            }
+                                            if next_lang != self.settings.language {
+                                                self.settings.language = next_lang;
+                                                self.save_settings();
+                                                logging::log(&format!("language switched to {}", next_lang.code()));
+                                                if self.ctx_menu_registered {
+                                                    let _ = ctx_menu_set_registered(true, next_lang);
+                                                }
+                                            }
+                                        }
+                                        1 => {
+                                            let lang = self.settings.language;
+                                            let prev_anim = self.settings.beautiful_animations;
+                                            let (mr1, mr2) = pair_row(ui, 176.0, 30.0);
+                                            if ui.put(mr1, egui::Button::new(tr(lang, "mode_beautiful")).selected(self.settings.beautiful_animations)).clicked() {
+                                                self.settings.beautiful_animations = true;
+                                            }
+                                            if ui.put(mr2, egui::Button::new(tr(lang, "mode_perf")).selected(!self.settings.beautiful_animations)).clicked() {
+                                                self.settings.beautiful_animations = false;
+                                            }
+                                            if prev_anim != self.settings.beautiful_animations {
+                                                self.save_settings();
+                                                if !self.settings.beautiful_animations {
+                                                    self.splash_done = true;
+                                                }
+                                                logging::log(&format!("beautiful_animations set to {}", self.settings.beautiful_animations));
+                                            }
+                                            ui.add_space(6.0);
+                                            let mode_desc = if self.settings.beautiful_animations {
+                                                "mode_beautiful_desc"
+                                            } else {
+                                                "mode_perf_desc"
+                                            };
+                                            let dr = snap_center_rect(ui, inner_w - 16.0, desc_h_mode);
+                                            ui.put(
+                                                dr,
+                                                egui::Label::new(
+                                                    egui::RichText::new(tr(lang, mode_desc))
+                                                        .size(11.5)
+                                                        .color(color_alpha_mul(MUTED, content_alpha)),
+                                                )
+                                                .wrap()
+                                                .halign(egui::Align::Center),
+                                            );
+                                        }
+                                        2 => {
+                                            let lang = self.settings.language;
+                                            if accent_section_widgets(ui, lang, inner_w, &mut self.settings.accent_color) {
+                                                let ac = Color32::from_rgb(
+                                                    self.settings.accent_color[0],
+                                                    self.settings.accent_color[1],
+                                                    self.settings.accent_color[2],
+                                                );
+                                                set_accent(ac);
+                                                apply_accent_style(ctx, ac);
+                                                self.save_settings();
+                                                ctx.request_repaint();
+                                            }
+                                            ui.add_space(12.0);
+                                            let r = snap_center_rect(ui, inner_w, 20.0);
+                                            ui.put(
+                                                r,
+                                                egui::Label::new(
+                                                    egui::RichText::new(tr(lang, "glass_section"))
+                                                        .size(12.0)
+                                                        .color(Color32::WHITE)
+                                                        .strong(),
+                                                )
+                                                .truncate()
+                                                .halign(egui::Align::Center),
+                                            );
+                                            ui.add_space(4.0);
+                                            let mut glass_dirty = false;
+                                            if ios_widgets::ios_toggle_centered(
+                                                ui,
+                                                egui::Id::unique("settings_dd_glass_toggle"),
+                                                tr(lang, "glass_enable_cb"),
+                                                tr(lang, "glass_cb_tip"),
+                                                inner_w,
+                                                &mut self.settings.glass.enabled,
+                                            ) {
+                                                glass_dirty = true;
+                                            }
+                                            if self.settings.glass.enabled {
+                                                ui.add_space(8.0);
+                                                let br = snap_center_rect(ui, 250.0, 28.0);
+                                                if ui
+                                                    .put(br, egui::Button::new(tr(lang, "glass_reset_btn")))
+                                                    .on_hover_text(tr(lang, "glass_reset_tip"))
+                                                    .clicked()
+                                                {
+                                                    let en = self.settings.glass.enabled;
+                                                    self.settings.glass = settings::GlassParams::default();
+                                                    self.settings.glass.enabled = en;
+                                                    glass_dirty = true;
+                                                }
+                                                ui.add_space(8.0);
+                                                let scroll_h = (screen.height() - 420.0).clamp(120.0, 250.0).round();
+                                                egui::ScrollArea::vertical()
+                                                    .max_height(scroll_h)
+                                                    .auto_shrink([false, false])
+                                                    .show(ui, |ui| {
+                                                        let gw = (inner_w - 18.0).max(100.0);
+                                                        ui.set_width(gw);
+                                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                                        glass_dirty |= glass_params_widgets(ui, lang, gw, &mut self.settings.glass);
+                                                    });
+                                            } else {
+                                                ui.add_space(6.0);
+                                                let hint_h = desc_wrapped_height_font(ui, lang, inner_w - 16.0, "glass_off_hint", 11.5);
+                                                let hr = snap_center_rect(ui, inner_w - 16.0, hint_h);
+                                                ui.put(
+                                                    hr,
+                                                    egui::Label::new(
+                                                        egui::RichText::new(tr(lang, "glass_off_hint"))
+                                                            .size(11.5)
+                                                            .color(MUTED),
+                                                    )
+                                                    .wrap()
+                                                    .halign(egui::Align::Center),
+                                                );
+                                            }
+                                            if glass_dirty {
+                                                glass::sync_params(&self.settings.glass);
+                                                self.save_settings();
+                                                ctx.request_repaint();
+                                            }
+                                        }
+                                        3 => {
+                                            let lang = self.settings.language;
+                                            let r = snap_center_rect(ui, inner_w, 18.0);
+                                            ui.put(
+                                                r,
+                                                egui::Label::new(
+                                                    egui::RichText::new(if self.ctx_menu_registered {
+                                                        tr(lang, "ctx_state_on")
+                                                    } else {
+                                                        tr(lang, "ctx_state_off")
+                                                    })
+                                                    .size(11.5)
+                                                    .color(MUTED),
+                                                )
+                                                .truncate()
+                                                .halign(egui::Align::Center),
+                                            );
+                                            ui.add_space(8.0);
+                                            let ctx_btn_text = if self.ctx_menu_registered {
+                                                tr(lang, "ctx_remove_btn")
+                                            } else {
+                                                tr(lang, "ctx_add_btn")
+                                            };
+                                            let br = snap_center_rect(ui, 280.0, 28.0);
+                                            if ui
+                                                .put(br, egui::Button::new(ctx_btn_text))
+                                                .on_hover_text(tr(lang, "ctx_tip"))
+                                                .clicked()
+                                            {
+                                                let target = !self.ctx_menu_registered;
+                                                match ctx_menu_set_registered(target, lang) {
+                                                    Ok(()) => {
+                                                        self.ctx_menu_registered = ctx_menu_is_registered();
+                                                        self.note = Some(if self.ctx_menu_registered {
+                                                            SettingsNote::CtxAdded
+                                                        } else {
+                                                            SettingsNote::CtxRemoved
+                                                        });
+                                                    }
+                                                    Err(err) => {
+                                                        self.note = Some(SettingsNote::CtxError(err));
+                                                    }
+                                                }
+                                                self.confirm_delete_until = None;
+                                            }
+                                            ui.add_space(6.0);
+                                            let ctx_note = self.note.as_ref().filter(|n| {
+                                                matches!(n, SettingsNote::CtxAdded | SettingsNote::CtxRemoved | SettingsNote::CtxError(_))
+                                            });
+                                            let note_h = note_slot_height(ui, lang, inner_w, false, ctx_note, 11.5);
+                                            let nr = snap_center_rect(ui, inner_w, note_h);
+                                            if let Some(n) = ctx_note {
+                                                ui.put(
+                                                    nr,
+                                                    egui::Label::new(
+                                                        egui::RichText::new(n.text(lang))
+                                                            .size(11.5)
+                                                            .color(if n.is_error() { ALERT } else { INK }),
+                                                    )
+                                                    .wrap()
+                                                    .halign(egui::Align::Center),
+                                                );
+                                            }
+                                        }
+                                        _ => {
+                                            let lang = self.settings.language;
+                                            let br1 = snap_center_rect(ui, 280.0, 28.0);
+                                            let logs_path = logging::log_dir().display().to_string();
+                                            if ui
+                                                .put(br1, egui::Button::new(tr(lang, "open_logs_btn")))
+                                                .on_hover_text(trf(lang, "open_logs_tip", &[("path", &logs_path)]))
+                                                .clicked()
+                                            {
+                                                logging::log("user opened logs folder from settings");
+                                                let _ = std::process::Command::new("explorer").arg(logging::log_dir()).spawn();
+                                            }
+                                            ui.add_space(8.0);
+                                            let br2 = snap_center_rect(ui, 280.0, 28.0);
+                                            if ui
+                                                .put(br2, egui::Button::new(tr(lang, "reset_btn")))
+                                                .on_hover_text(tr(lang, "reset_tip"))
+                                                .clicked()
+                                            {
+                                                self.settings = AppSettings::default();
+                                                self.splash_done = true;
+                                                self.save_settings();
+                                                self.confirm_delete_until = None;
+                                                let l2 = self.settings.language;
+                                                if self.ctx_menu_registered {
+                                                    let _ = ctx_menu_set_registered(true, l2);
+                                                }
+                                                self.note = Some(SettingsNote::ResetDone);
+                                                glass::sync_params(&self.settings.glass);
+                                                let ac = Color32::from_rgb(
+                                                    self.settings.accent_color[0],
+                                                    self.settings.accent_color[1],
+                                                    self.settings.accent_color[2],
+                                                );
+                                                set_accent(ac);
+                                                apply_accent_style(ctx, ac);
+                                                logging::log("settings reset to defaults (saved)");
+                                            }
+                                            ui.add_space(8.0);
+                                            if self.confirm_delete_until.map(|until| Instant::now() >= until).unwrap_or(false) {
+                                                self.confirm_delete_until = None;
+                                            }
+                                            let confirming = self.confirm_delete_until.is_some();
+                                            let del_btn = egui::Button::new(
+                                                egui::RichText::new(tr(lang, "del_cfg_btn"))
+                                                    .color(if confirming { ALERT } else { INK }),
+                                            )
+                                            .stroke(Stroke::new(
+                                                1.0,
+                                                if confirming {
+                                                    ALERT
+                                                } else {
+                                                    Color32::from_rgba_unmultiplied(224, 108, 117, 110)
+                                                },
+                                            ));
+                                            let cfg_dir_str = settings::config_dir().display().to_string();
+                                            let br3 = snap_center_rect(ui, 280.0, 28.0);
+                                            if ui
+                                                .put(br3, del_btn)
+                                                .on_hover_text(trf(lang, "del_cfg_tip", &[("path", &cfg_dir_str)]))
+                                                .clicked()
+                                            {
+                                                if confirming {
+                                                    self.confirm_delete_until = None;
+                                                    match AppSettings::delete_all_files() {
+                                                        Ok(n) => {
+                                                            self.settings = AppSettings::default();
+                                                            self.splash_done = true;
+                                                            self.note = Some(SettingsNote::ConfigDeleted(n));
+                                                            glass::sync_params(&self.settings.glass);
+                                                            let ac = Color32::from_rgb(
+                                                                self.settings.accent_color[0],
+                                                                self.settings.accent_color[1],
+                                                                self.settings.accent_color[2],
+                                                            );
+                                                            set_accent(ac);
+                                                            apply_accent_style(ctx, ac);
+                                                            logging::log(&format!("deleted {n} config files; in-memory settings reset without saving"));
+                                                        }
+                                                        Err(e) => {
+                                                            logging::log(&format!("config delete failed: {e}"));
+                                                            self.note = Some(SettingsNote::ConfigError(e.to_string()));
+                                                        }
+                                                    }
+                                                } else {
+                                                    self.confirm_delete_until = Some(Instant::now() + Duration::from_secs(4));
+                                                    self.note = None;
+                                                }
+                                            }
+                                            if confirming {
+                                                ctx.request_repaint_after(Duration::from_millis(200));
+                                            }
+                                            ui.add_space(8.0);
+                                            let tools_note = self.note.as_ref().filter(|n| {
+                                                !matches!(n, SettingsNote::CtxAdded | SettingsNote::CtxRemoved | SettingsNote::CtxError(_))
+                                            });
+                                            let note_h = note_slot_height(ui, lang, inner_w, confirming, tools_note, 11.5);
+                                            let nr = snap_center_rect(ui, inner_w, note_h);
+                                            let note_line = if confirming {
+                                                Some((tr(lang, "del_cfg_confirm").to_string(), ALERT))
+                                            } else {
+                                                tools_note.map(|n| (n.text(lang), if n.is_error() { ALERT } else { INK }))
+                                            };
+                                            if let Some((text, col)) = note_line {
+                                                ui.put(
+                                                    nr,
+                                                    egui::Label::new(egui::RichText::new(text).size(11.5).color(col))
+                                                        .wrap()
+                                                        .halign(egui::Align::Center),
+                                                );
+                                            }
+                                            ui.add_space(6.0);
+                                            let cfg_text = trf(
+                                                lang,
+                                                "config_path_hint",
+                                                &[("path", &settings::config_file().display().to_string())],
+                                            );
+                                            let cr = snap_center_rect(ui, inner_w, 18.0);
+                                            let cfg_resp = ui.put(
+                                                cr,
+                                                egui::Label::new(egui::RichText::new(cfg_text).size(10.5).color(MUTED)).truncate(),
+                                            );
+                                            cfg_resp.on_hover_text(settings::config_file().display().to_string());
+                                        }
+                                    }
+                                },
+                            );
+                        },
                     );
                 }
-            });
 
-        if close_by_us {
+                let mut cap_order: Vec<usize> = (0..5).collect();
+                cap_order.sort_by(|a, b| {
+                    self.settings_dd.open_anim[*a]
+                        .partial_cmp(&self.settings_dd.open_anim[*b])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+
+                for &i in &cap_order {
+                    let cap = cap_rects[i];
+                    if cap.width() < 4.0 {
+                        continue;
+                    }
+                    let oa = self.settings_dd.open_anim[i];
+                    let oa_cl = oa.clamp(0.0, 1.0);
+                    let alpha = vis.clamp(0.0, 1.0);
+                    let id = egui::Id::unique("settings_dd_capsule").with(i);
+                    let resp = ui.interact(cap, id, Sense::click());
+                    if resp.clicked() {
+                        if self.settings_dd.open_cat == Some(i) {
+                            self.settings_dd.open_cat = None;
+                        } else {
+                            self.settings_dd.open_cat = Some(i);
+                            self.settings_dd.last_cat = i;
+                        }
+                    }
+                    let is_open_active = self.settings_dd.open_cat == Some(i);
+                    let hovered = resp.hovered();
+
+                    let radius = cap.height() * 0.5;
+                    if glass::is_enabled() {
+                        let over = glass::ShapeOverrides {
+                            radius: Some(radius),
+                            ..glass::ShapeOverrides::default()
+                        };
+                        ui.painter().add(glass::make_shape_over(
+                            cap,
+                            scene,
+                            id.with("glass"),
+                            alpha,
+                            over,
+                        ));
+                    } else {
+                        let bg = if hovered {
+                            Color32::from_rgba_unmultiplied(44, 45, 53, (245.0 * alpha) as u8)
+                        } else {
+                            Color32::from_rgba_unmultiplied(28, 29, 35, (245.0 * alpha) as u8)
+                        };
+                        ui.painter().rect_filled(cap, radius, bg);
+                    }
+
+                    if oa_cl > 0.02 || is_open_active {
+                        ui.painter().rect_stroke(
+                            cap.shrink(0.5),
+                            radius,
+                            Stroke::new(1.2, accent().gamma_multiply(oa_cl * 0.75 * alpha)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+
+                    let text_col = if is_open_active {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * alpha) as u8)
+                    } else {
+                        color_alpha_mul(INK, alpha)
+                    };
+                    let text_area = Rect::from_min_max(
+                        pos2(cap.left() + 4.0, cap.top()),
+                        pos2(cap.right() - 24.0, cap.bottom()),
+                    );
+                    ui.painter().with_clip_rect(text_area).text(
+                        text_area.center(),
+                        egui::Align2::CENTER_CENTER,
+                        labels[i],
+                        FontId::proportional(12.0),
+                        text_col,
+                    );
+                    draw_small_triangle(
+                        ui.painter(),
+                        pos2(cap.right() - 15.0, cap.center().y),
+                        oa * std::f32::consts::PI,
+                        4.4,
+                        accent().gamma_multiply(alpha),
+                    );
+                }
+
+                if self.settings_open || vis > 0.05 {
+                    let close_r = Rect::from_center_size(
+                        pos2(row_left + total_row_w - 16.0, row_base_cy + (1.0 - vis) * -10.0),
+                        Vec2::splat(28.0 * vis.max(0.3)),
+                    );
+                    let cr = ui.interact(close_r, egui::Id::unique("settings_dd_close_x"), Sense::click());
+                    if cr.hovered() && !close_clicked {
+                        cr.clone().on_hover_text(tr(self.settings.language, "dd_close_tip"));
+                    }
+                    let rad = close_r.height() * 0.5;
+                    let a = vis.clamp(0.0, 1.0);
+                    if glass::is_enabled() {
+                        let over = glass::ShapeOverrides {
+                            radius: Some(rad),
+                            ..glass::ShapeOverrides::default()
+                        };
+                        ui.painter().add(glass::make_shape_over(
+                            close_r,
+                            scene,
+                            egui::Id::unique("settings_dd_close_glass"),
+                            a,
+                            over,
+                        ));
+                    } else {
+                        ui.painter().rect_filled(close_r, rad, color_alpha_mul(Color32::from_rgb(30, 31, 37), a));
+                    }
+                    let xc = close_r.center();
+                    let xr = 4.5;
+                    ui.painter().line_segment(
+                        [pos2(xc.x - xr, xc.y - xr), pos2(xc.x + xr, xc.y + xr)],
+                        Stroke::new(1.5, color_alpha_mul(INK, a)),
+                    );
+                    ui.painter().line_segment(
+                        [pos2(xc.x + xr, xc.y - xr), pos2(xc.x - xr, xc.y + xr)],
+                        Stroke::new(1.5, color_alpha_mul(INK, a)),
+                    );
+                    if cr.clicked() {
+                        close_clicked = true;
+                    }
+                }
+
+                (catcher.clicked(), close_clicked)
+            },
+        );
+
+        let (backdrop_clicked, close_x) = out.inner;
+        if backdrop_clicked || close_x {
             self.settings_open = false;
             self.confirm_delete_until = None;
+        }
+
+        if any_anim {
+            ctx.request_repaint();
         }
     }
 
@@ -2261,6 +2576,35 @@ impl SecondLookApp {
     }
 }
 
+fn step_dd_spring(value: &mut f32, vel: &mut f32, target: f32, k: f32, c: f32, dt: f32) {
+    let dt = dt.clamp(0.0, 0.05);
+    if dt <= 0.0 {
+        return;
+    }
+    let steps = ((dt * 240.0).ceil() as usize).clamp(1, 16);
+    let h = dt / steps as f32;
+    for _ in 0..steps {
+        let a = -k * (*value - target) - c * *vel;
+        *vel += a * h;
+        *value += *vel * h;
+    }
+}
+
+fn color_alpha_mul(c: Color32, a: f32) -> Color32 {
+    let a = a.clamp(0.0, 1.0);
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (c.a() as f32 * a).round() as u8)
+}
+
+fn draw_small_triangle(p: &egui::Painter, center: Pos2, angle_rad: f32, size: f32, col: Color32) {
+    let (s, c) = angle_rad.sin_cos();
+    let base = [(0.0, size * 0.8), (-size * 0.78, -size * 0.55), (size * 0.78, -size * 0.55)];
+    let pts: Vec<Pos2> = base
+        .iter()
+        .map(|(x, y)| pos2(center.x + x * c - y * s, center.y + x * s + y * c))
+        .collect();
+    p.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
+}
+
 const ACCENT_PRESETS: [[u8; 3]; 8] = [
     [0xcd, 0xbd, 0xf0],
     [0xa2, 0x84, 0xdb],
@@ -2350,6 +2694,16 @@ fn painter_tab_width(ui: &egui::Ui, text: &str) -> f32 {
         + 52.0
 }
 
+fn desc_wrapped_height_font(ui: &egui::Ui, lang: Language, w: f32, key: &str, size: f32) -> f32 {
+    let f = FontId::proportional(size);
+    let mut max_h = 18.0f32;
+    for l in [lang, if lang == Language::Ru { Language::En } else { Language::Ru }] {
+        let g = ui.painter().layout(tr(l, key).to_string(), f.clone(), MUTED, w);
+        max_h = max_h.max(g.size().y);
+    }
+    (max_h + 8.0).ceil()
+}
+
 fn desc_wrapped_height(ui: &egui::Ui, lang: Language, w: f32, size: f32) -> f32 {
     let f = FontId::proportional(size);
     let mut max_h = 18.0f32;
@@ -2370,7 +2724,7 @@ fn desc_wrapped_height(ui: &egui::Ui, lang: Language, w: f32, size: f32) -> f32 
         let g = ui.painter().layout(tr(other, key).to_string(), f.clone(), MUTED, w);
         max_h = max_h.max(g.size().y);
     }
-    (max_h + 4.0).ceil()
+    (max_h + 8.0).ceil()
 }
 
 fn note_slot_height(ui: &egui::Ui, lang: Language, w: f32, confirming: bool, note: Option<&SettingsNote>, size: f32) -> f32 {
@@ -2898,6 +3252,7 @@ impl eframe::App for SecondLookApp {
                     );
                 });
             });
+            self.settings_dd.btn_rect = Some(sb_rect);
             if settings_button_at(ui, sb_rect, label).clicked() {
                 self.settings_open = !self.settings_open;
                 self.note = None;
@@ -3776,9 +4131,7 @@ impl eframe::App for SecondLookApp {
             }
         }
         self.paint_review_tab(root_ui, &ctx, self.settings.language);
-        if self.settings_open {
-            self.paint_settings(&ctx, center_scene.as_ref());
-        }
+        self.paint_settings(root_ui, &ctx, center_scene.as_ref());
         if self.loading > 0
             || self.loading_fx.is_visible()
             || (hold_hi || hold_sh)

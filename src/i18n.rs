@@ -614,6 +614,17 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
             "Вернуть лавандовый акцент по умолчанию.",
             "Restore the default lavender accent.",
         ),
+        "dd_language" => pick(lang, "Язык", "Language"),
+        "dd_mode" => pick(lang, "Режим", "Mode"),
+        "dd_glass" => pick(lang, "Стекло и акцент", "Glass & accent"),
+        "dd_explorer" => pick(lang, "Проводник", "Explorer menu"),
+        "dd_tools" => pick(lang, "Обслуживание", "Maintenance"),
+        "dd_close_tip" => pick(lang, "Закрыть настройки", "Close settings"),
+        "glass_off_hint" => pick(
+            lang,
+            "Стекло сейчас выключено. Включите его, чтобы настроить преломление, кромки, блики и тень — они работают на селекторе, кнопках, бегунках и панелях.",
+            "Glass is currently off. Enable it to fine-tune refraction, rims, highlights and shadows — they apply to the selector, buttons, thumbs and panels.",
+        ),
 
         "g_radius" => pick(lang, "Радиус скругления углов", "Corner radius"),
         "g_radius_tip" => pick(
