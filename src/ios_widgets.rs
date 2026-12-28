@@ -22,7 +22,6 @@ struct SliderState {
     press_vel: f32,
     thumb_vel: f32,
     dragging: bool,
-    was_down: bool,
 }
 
 fn step_spring(value: &mut f32, vel: &mut f32, target: f32, k: f32, c: f32, dt: f32) {
@@ -110,8 +109,9 @@ fn toggle_at(ui: &mut egui::Ui, track_rect: Rect, id: egui::Id, value: &mut bool
 
     let pressed_here = btn_down
         && press_origin
-            .map(|po| track_rect.expand2(Vec2::new(6.0, 6.0)).contains(po))
-            .unwrap_or(false);
+            .map(|po| track_rect.expand2(Vec2::new(4.0, 5.0)).contains(po))
+            .unwrap_or(false)
+        && (resp.hovered() || st.dragging);
 
     let mut changed = false;
 
@@ -314,7 +314,7 @@ pub fn ios_slider_at(
         pos2(area.left(), area.top()),
         pos2(track_right, area.bottom()),
     );
-    ui.interact(hit_rect, id.with("hit"), Sense::click_and_drag());
+    let sresp = ui.interact(hit_rect, id.with("hit"), Sense::click_and_drag());
 
     let mut st = ui.ctx().data(|d| d.get_temp::<SliderState>(id)).unwrap_or_default();
     if !st.init {
@@ -322,28 +322,25 @@ pub fn ios_slider_at(
         st.disp = *val;
     }
 
-    let (btn_down, pointer_pos, press_origin) = ui.input(|i| {
+    let (btn_down, pointer_pos) = ui.input(|i| {
         (
             i.pointer.button_down(egui::PointerButton::Primary),
             i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
-            i.pointer.press_origin(),
         )
     });
-
-    let pressed_here = btn_down
-        && press_origin
-            .map(|po| area.expand2(Vec2::new(4.0, 6.0)).contains(po))
-            .unwrap_or(false);
-
+    let pressed_on_slider_now = btn_down && sresp.hovered();
     let mut changed = false;
+
     let value_to_t = |v: f32| ((v - min) / (max - min)).clamp(0.0, 1.0);
     let x_to_value = |x: f32| {
         let t = ((x - track_left) / track_w).clamp(0.0, 1.0);
         min + t * (max - min)
     };
 
-    if pressed_here {
-        if !st.was_down {
+    if !btn_down {
+        st.dragging = false;
+    } else {
+        if !st.dragging && pressed_on_slider_now {
             st.dragging = true;
         }
         if st.dragging {
@@ -358,10 +355,7 @@ pub fn ios_slider_at(
                 }
             }
         }
-    } else if st.was_down {
-        st.dragging = false;
     }
-    st.was_down = pressed_here;
 
     let dt = ui.input(|i| i.stable_dt).min(0.05).max(0.0005);
     let prev_disp = st.disp;

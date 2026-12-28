@@ -645,6 +645,10 @@ struct SettingsDropState {
     panel_h: [f32; 5],
     panel_h_vel: [f32; 5],
     btn_rect: Option<Rect>,
+    glass_scroll: f32,
+    glass_scroll_target: f32,
+    glass_scroll_vel: f32,
+    glass_content_h: f32,
 }
 
 impl Default for SettingsDropState {
@@ -661,6 +665,10 @@ impl Default for SettingsDropState {
             panel_h: [0.0; 5],
             panel_h_vel: [0.0; 5],
             btn_rect: None,
+            glass_scroll: 0.0,
+            glass_scroll_target: 0.0,
+            glass_scroll_vel: 0.0,
+            glass_content_h: 950.0,
         }
     }
 }
@@ -2063,15 +2071,86 @@ impl SecondLookApp {
                                                 }
                                                 ui.add_space(8.0);
                                                 let scroll_h = (screen.height() - 420.0).clamp(120.0, 250.0).round();
-                                                egui::ScrollArea::vertical()
-                                                    .max_height(scroll_h)
-                                                    .auto_shrink([false, false])
-                                                    .show(ui, |ui| {
-                                                        let gw = (inner_w - 18.0).max(100.0);
-                                                        ui.set_width(gw);
-                                                        ui.spacing_mut().item_spacing.y = 0.0;
-                                                        glass_dirty |= glass_params_widgets(ui, lang, gw, &mut self.settings.glass);
-                                                    });
+                                                let avail_sv = ui.available_rect_before_wrap();
+                                                let sv_rect = Rect::from_min_size(
+                                                    pos2(avail_sv.left(), avail_sv.top()),
+                                                    Vec2::new(avail_sv.width(), scroll_h),
+                                                );
+                                                ui.allocate_rect(sv_rect, Sense::hover());
+                                                let sv_vis = sv_rect.intersect(panel_rect).intersect(screen);
+
+                                                let max_scroll = (self.settings_dd.glass_content_h - sv_vis.height()).max(0.0);
+                                                self.settings_dd.glass_scroll_target = self.settings_dd.glass_scroll_target.clamp(0.0, max_scroll);
+                                                self.settings_dd.glass_scroll = self.settings_dd.glass_scroll.clamp(0.0, max_scroll.max(0.0));
+
+                                                let wheel_dy = ui.input(|i| {
+                                                    let hp = i.pointer.hover_pos();
+                                                    if let Some(p) = hp {
+                                                        if sv_vis.contains(p) {
+                                                            return i.smooth_scroll_delta().y;
+                                                        }
+                                                    }
+                                                    0.0
+                                                });
+                                                if wheel_dy.abs() > 0.01 {
+                                                    self.settings_dd.glass_scroll_target = (self.settings_dd.glass_scroll_target - wheel_dy).clamp(0.0, max_scroll);
+                                                }
+
+                                                step_dd_spring(
+                                                    &mut self.settings_dd.glass_scroll,
+                                                    &mut self.settings_dd.glass_scroll_vel,
+                                                    self.settings_dd.glass_scroll_target,
+                                                    230.0,
+                                                    28.0,
+                                                    dt,
+                                                );
+                                                if (self.settings_dd.glass_scroll - self.settings_dd.glass_scroll_target).abs() > 0.05
+                                                    || self.settings_dd.glass_scroll_vel.abs() > 0.5
+                                                {
+                                                    ctx.request_repaint();
+                                                }
+
+                                                if sv_vis.height() > 4.0 {
+                                                    let gw = (inner_w - 16.0).max(100.0);
+                                                    let content_top = sv_rect.top() - self.settings_dd.glass_scroll;
+                                                    let content_rect = Rect::from_min_size(
+                                                        pos2(sv_rect.left() + 2.0, content_top),
+                                                        Vec2::new(gw, self.settings_dd.glass_content_h.max(500.0)),
+                                                    );
+                                                    let sresp = ui.scope_builder(
+                                                        egui::UiBuilder::new()
+                                                            .max_rect(content_rect)
+                                                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                                                        |ui| {
+                                                            ui.set_clip_rect(sv_vis);
+                                                            ui.spacing_mut().item_spacing.y = 0.0;
+                                                            if glass_params_widgets(ui, lang, gw, &mut self.settings.glass) {
+                                                                glass_dirty = true;
+                                                            }
+                                                        },
+                                                    );
+                                                    let measured_h = sresp.response.rect.height();
+                                                    if measured_h > 200.0 {
+                                                        self.settings_dd.glass_content_h = measured_h;
+                                                    }
+
+                                                    if max_scroll > 1.0 {
+                                                        let sb_h = sv_vis.height();
+                                                        let thumb_h = (sb_h / self.settings_dd.glass_content_h.max(1.0) * sb_h).max(26.0).min(sb_h);
+                                                        let frac = (self.settings_dd.glass_scroll / max_scroll).clamp(0.0, 1.0);
+                                                        let ty0 = sv_vis.top() + frac * (sb_h - thumb_h);
+                                                        let bar_rect = Rect::from_min_max(
+                                                            pos2(sv_rect.right() - 4.0, ty0),
+                                                            pos2(sv_rect.right() - 1.0, ty0 + thumb_h),
+                                                        );
+                                                        let ac = accent();
+                                                        ui.painter().with_clip_rect(sv_vis).rect_filled(
+                                                            bar_rect,
+                                                            1.5,
+                                                            Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 135),
+                                                        );
+                                                    }
+                                                }
                                             } else {
                                                 ui.add_space(6.0);
                                                 let hint_h = desc_wrapped_height_font(ui, lang, inner_w - 16.0, "glass_off_hint", 11.5);
