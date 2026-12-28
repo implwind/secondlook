@@ -3804,6 +3804,7 @@ impl eframe::App for SecondLookApp {
                                 visible: draw_b.intersect(r_b),
                             }),
                             divider_x: None,
+                            chips: [None, None],
                         };
                         let scene_opt = if scene.layer0.is_some() || scene.layer1.is_some() {
                             Some(&scene)
@@ -3927,6 +3928,7 @@ impl eframe::App for SecondLookApp {
                             }),
                             layer1: layer_a,
                             divider_x: Some(split_x),
+                            chips: [None, None],
                         };
                         let scene_opt = if scene.layer0.is_some() || scene.layer1.is_some() {
                             Some(&scene)
@@ -4055,6 +4057,7 @@ impl eframe::App for SecondLookApp {
                             }),
                             layer1: None,
                             divider_x: None,
+                            chips: [None, None],
                         };
                         let scene_opt = if scene.layer0.is_some() { Some(&scene) } else { None };
                         paint_chip_at(
@@ -4125,6 +4128,7 @@ impl eframe::App for SecondLookApp {
                         }),
                         layer1: None,
                         divider_x: None,
+                        chips: [None, None],
                     };
                     let scene_opt = if scene.layer0.is_some() { Some(&scene) } else { None };
                     paint_chip_at(

@@ -25,6 +25,10 @@ struct Uniforms {
     spec: vec4<f32>,
     shadow_p: vec4<f32>,
     light: vec4<f32>,
+    chip0_rect: vec4<f32>,
+    chip0_col: vec4<f32>,
+    chip1_rect: vec4<f32>,
+    chip1_col: vec4<f32>,
 };
 
 @group(0) @binding(0) var tex0: texture_2d<f32>;
@@ -99,6 +103,18 @@ fn sample_scene(q: vec2<f32>) -> vec3<f32> {
         let white_l = 1.0 - smoothstep(0.3, 0.95, dx);
         col = mix(col, vec3<f32>(0.0), dark * 0.47);
         col = mix(col, vec3<f32>(1.0), white_l * u.divider.y);
+    }
+    if u.chip0_rect.z > u.chip0_rect.x + 0.01 && u.chip0_rect.w > u.chip0_rect.y + 0.01 {
+        let hs0 = (u.chip0_rect.zw - u.chip0_rect.xy) * 0.5;
+        let d0 = sd_round_box(q - (u.chip0_rect.xy + u.chip0_rect.zw) * 0.5, hs0, min(u.chip0_col.w, min(hs0.x, hs0.y)));
+        let a0 = 1.0 - smoothstep(-0.65, 0.65, d0);
+        col = mix(col, u.chip0_col.rgb, a0);
+    }
+    if u.chip1_rect.z > u.chip1_rect.x + 0.01 && u.chip1_rect.w > u.chip1_rect.y + 0.01 {
+        let hs1 = (u.chip1_rect.zw - u.chip1_rect.xy) * 0.5;
+        let d1 = sd_round_box(q - (u.chip1_rect.xy + u.chip1_rect.zw) * 0.5, hs1, min(u.chip1_col.w, min(hs1.x, hs1.y)));
+        let a1 = 1.0 - smoothstep(-0.65, 0.65, d1);
+        col = mix(col, u.chip1_col.rgb, a1);
     }
     return col;
 }
@@ -236,6 +252,10 @@ struct GlassUniforms {
     spec: [f32; 4],
     shadow_p: [f32; 4],
     light: [f32; 4],
+    chip0_rect: [f32; 4],
+    chip0_col: [f32; 4],
+    chip1_rect: [f32; 4],
+    chip1_col: [f32; 4],
 }
 
 impl GlassUniforms {
@@ -540,12 +560,50 @@ pub struct GlassLayer {
     pub visible: Rect,
 }
 
+#[derive(Clone, Copy)]
+pub struct GlassChip {
+    pub rect: Rect,
+    pub radius: f32,
+    pub color: Color32,
+}
+
 #[derive(Clone)]
 pub struct GlassScene {
     pub base_bg: Color32,
     pub layer0: Option<GlassLayer>,
     pub layer1: Option<GlassLayer>,
     pub divider_x: Option<f32>,
+    pub chips: [Option<GlassChip>; 2],
+}
+
+impl Default for GlassScene {
+    fn default() -> Self {
+        Self {
+            base_bg: Color32::from_rgb(20, 21, 25),
+            layer0: None,
+            layer1: None,
+            divider_x: None,
+            chips: [None, None],
+        }
+    }
+}
+
+pub fn chip_scene(base_bg: Color32, chips: [Option<GlassChip>; 2]) -> GlassScene {
+    GlassScene {
+        base_bg,
+        chips,
+        ..GlassScene::default()
+    }
+}
+
+fn chip_arrays(chip: Option<GlassChip>) -> ([f32; 4], [f32; 4]) {
+    match chip {
+        Some(c) if c.rect.width() > 0.1 && c.rect.height() > 0.1 => (
+            rect_minmax(c.rect),
+            [c.color.r() as f32 / 255.0, c.color.g() as f32 / 255.0, c.color.b() as f32 / 255.0, c.radius],
+        ),
+        _ => ([0.0; 4], [0.0, 0.0, 0.0, 0.0]),
+    }
 }
 
 struct GlassCallback {
@@ -779,6 +837,10 @@ pub fn make_shape_over(
         spec: [p.highlight_offset, p.highlight_width, p.inner_shade, p.rim_width],
         shadow_p: [p.shadow_blur, p.shadow_offset, shadow_spread, p.blur_samples as f32],
         light: [lx, ly, 0.0, 0.0],
+        chip0_rect: chip_arrays(scene.and_then(|s| s.chips[0])).0,
+        chip0_col: chip_arrays(scene.and_then(|s| s.chips[0])).1,
+        chip1_rect: chip_arrays(scene.and_then(|s| s.chips[1])).0,
+        chip1_col: chip_arrays(scene.and_then(|s| s.chips[1])).1,
     };
 
     let shadow_pad = if shadow > 0.01 {
