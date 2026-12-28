@@ -3,6 +3,7 @@ use std::sync::LazyLock;
 use eframe::egui::{self, Color32, Rect, Stroke, Vec2, pos2};
 use image::RgbaImage;
 
+use crate::glass;
 use crate::i18n::{tr, trf};
 use crate::settings::Language;
 
@@ -468,15 +469,31 @@ pub fn draw_analysis_card(
     size: (u32, u32),
     fb: &Feedback,
     lang: Language,
+    glass_scene: Option<&glass::GlassScene>,
 ) {
     let painter = ui.painter();
-    painter.rect_filled(rect, 10.0, CARD_BG);
-    painter.rect_stroke(
-        rect,
-        10.0,
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
-        egui::StrokeKind::Inside,
-    );
+    if glass::is_enabled() {
+        let over = glass::ShapeOverrides {
+            radius: Some(14.0),
+            brightness: Some(0.60),
+            ..glass::ShapeOverrides::default()
+        };
+        painter.add(glass::make_shape_over(
+            rect,
+            glass_scene,
+            egui::Id::unique("analysis_card_glass").with(badge),
+            1.0,
+            over,
+        ));
+    } else {
+        painter.rect_filled(rect, 10.0, CARD_BG);
+        painter.rect_stroke(
+            rect,
+            10.0,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+            egui::StrokeKind::Inside,
+        );
+    }
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink(9.0)), |ui| {
         ui.set_clip_rect(rect.shrink(3.0));
@@ -580,18 +597,46 @@ pub fn draw_analysis_card(
     });
 }
 
-pub fn draw_delta_panel(ui: &mut egui::Ui, rect: Rect, a: &Feedback, b: &Feedback, lang: Language) {
+pub fn draw_delta_panel(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    a: &Feedback,
+    b: &Feedback,
+    lang: Language,
+    glass_scene: Option<&glass::GlassScene>,
+) {
     let painter = ui.painter();
-    painter.rect_filled(rect, 10.0, Color32::from_rgb(21, 22, 25));
-    painter.rect_stroke(
-        rect,
-        10.0,
-        Stroke::new(
+    if glass::is_enabled() {
+        let over = glass::ShapeOverrides {
+            radius: Some(14.0),
+            brightness: Some(0.60),
+            ..glass::ShapeOverrides::default()
+        };
+        painter.add(glass::make_shape_over(
+            rect,
+            glass_scene,
+            egui::Id::unique("delta_card_glass"),
             1.0,
-            Color32::from_rgba_unmultiplied(accent().r(), accent().g(), accent().b(), 45),
-        ),
-        egui::StrokeKind::Inside,
-    );
+            over,
+        ));
+        painter.rect_stroke(
+            rect.shrink(0.5),
+            14.0,
+            Stroke::new(1.0, accent().gamma_multiply(0.28)),
+            egui::StrokeKind::Inside,
+        );
+    } else {
+        painter.rect_filled(rect, 10.0, Color32::from_rgb(21, 22, 25));
+        painter.rect_stroke(
+            rect,
+            10.0,
+            Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(accent().r(), accent().g(), accent().b(), 45),
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink(10.0)), |ui| {
         ui.set_clip_rect(rect.shrink(4.0));

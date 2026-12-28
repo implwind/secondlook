@@ -3,6 +3,7 @@
 mod analysis;
 mod branding;
 mod glass;
+mod glass_widgets;
 mod i18n;
 mod ios_widgets;
 mod loading;
@@ -710,6 +711,7 @@ struct SecondLookApp {
     settings: AppSettings,
     settings_open: bool,
     settings_dd: SettingsDropState,
+    prev_center_scene: Option<glass::GlassScene>,
     confirm_delete_until: Option<Instant>,
     note: Option<SettingsNote>,
     in_flight_paths: Vec<PathBuf>,
@@ -1137,6 +1139,7 @@ impl SecondLookApp {
             settings,
             settings_open: false,
             settings_dd: SettingsDropState::default(),
+            prev_center_scene: None,
             confirm_delete_until: None,
             note: None,
             in_flight_paths: Vec::new(),
@@ -2010,21 +2013,21 @@ impl SecondLookApp {
 
         let desc_h_mode = desc_wrapped_height(root_ui, lang_now, inner_w - 16.0, 11.5);
         let mut body_h = [0.0f32; 5];
-        body_h[0] = 30.0;
-        body_h[1] = 30.0 + 6.0 + desc_h_mode;
+        body_h[0] = 36.0;
+        body_h[1] = 38.0 + 8.0 + desc_h_mode;
 
         let ctx_note = self.note.as_ref().filter(|n| {
             matches!(n, SettingsNote::CtxAdded | SettingsNote::CtxRemoved | SettingsNote::CtxError(_))
         });
         let ctx_note_h = note_slot_height(root_ui, lang_now, inner_w, false, ctx_note, 11.5);
-        body_h[3] = 18.0 + 8.0 + 28.0 + 6.0 + ctx_note_h;
+        body_h[3] = 18.0 + 8.0 + 32.0 + 6.0 + ctx_note_h;
 
         let confirming = self.confirm_delete_until.is_some();
         let tools_note = self.note.as_ref().filter(|n| {
             !matches!(n, SettingsNote::CtxAdded | SettingsNote::CtxRemoved | SettingsNote::CtxError(_))
         });
         let tools_note_h = note_slot_height(root_ui, lang_now, inner_w, confirming, tools_note, 11.5);
-        body_h[4] = 132.0 + tools_note_h;
+        body_h[4] = 144.0 + tools_note_h;
 
         let mut full_hs = [0.0f32; 5];
         full_hs[0] = 54.0 + body_h[0];
@@ -2237,14 +2240,21 @@ impl SecondLookApp {
 
                                     match i {
                                         0 => {
-                                            let mut next_lang = self.settings.language;
-                                            let (lr1, lr2) = pair_row(ui, 135.0, 30.0);
-                                            if ui.put(lr1, egui::Button::new("Русский").selected(next_lang == Language::Ru)).clicked() {
-                                                next_lang = Language::Ru;
-                                            }
-                                            if ui.put(lr2, egui::Button::new("English").selected(next_lang == Language::En)).clicked() {
-                                                next_lang = Language::En;
-                                            }
+                                            let cur_idx = if self.settings.language == Language::Ru { 0 } else { 1 };
+                                            let picked = glass_widgets::glass_seg_2(
+                                                ui,
+                                                inner_w - 20.0,
+                                                36.0,
+                                                egui::Id::unique("settings_seg_lang"),
+                                                ["Русский", "English"],
+                                                cur_idx,
+                                                scene,
+                                            );
+                                            let next_lang = match picked {
+                                                Some(0) => Language::Ru,
+                                                Some(1) => Language::En,
+                                                _ => self.settings.language,
+                                            };
                                             if next_lang != self.settings.language {
                                                 self.settings.language = next_lang;
                                                 self.save_settings();
@@ -2257,12 +2267,17 @@ impl SecondLookApp {
                                         1 => {
                                             let lang = self.settings.language;
                                             let prev_anim = self.settings.beautiful_animations;
-                                            let (mr1, mr2) = pair_row(ui, 176.0, 30.0);
-                                            if ui.put(mr1, egui::Button::new(tr(lang, "mode_beautiful")).selected(self.settings.beautiful_animations)).clicked() {
-                                                self.settings.beautiful_animations = true;
-                                            }
-                                            if ui.put(mr2, egui::Button::new(tr(lang, "mode_perf")).selected(!self.settings.beautiful_animations)).clicked() {
-                                                self.settings.beautiful_animations = false;
+                                            let cur_idx = if self.settings.beautiful_animations { 0 } else { 1 };
+                                            if let Some(p) = glass_widgets::glass_seg_2(
+                                                ui,
+                                                inner_w - 12.0,
+                                                38.0,
+                                                egui::Id::unique("settings_seg_mode"),
+                                                [tr(lang, "mode_beautiful"), tr(lang, "mode_perf")],
+                                                cur_idx,
+                                                scene,
+                                            ) {
+                                                self.settings.beautiful_animations = p == 0;
                                             }
                                             if prev_anim != self.settings.beautiful_animations {
                                                 self.save_settings();
@@ -2271,7 +2286,7 @@ impl SecondLookApp {
                                                 }
                                                 logging::log(&format!("beautiful_animations set to {}", self.settings.beautiful_animations));
                                             }
-                                            ui.add_space(6.0);
+                                            ui.add_space(8.0);
                                             let mode_desc = if self.settings.beautiful_animations {
                                                 "mode_beautiful_desc"
                                             } else {
@@ -2329,11 +2344,18 @@ impl SecondLookApp {
                                             }
                                             if self.settings.glass.enabled {
                                                 ui.add_space(8.0);
-                                                let br = snap_center_rect(ui, 250.0, 28.0);
-                                                if ui
-                                                    .put(br, egui::Button::new(tr(lang, "glass_reset_btn")))
-                                                    .on_hover_text(tr(lang, "glass_reset_tip"))
-                                                    .clicked()
+                                                if glass_widgets::glass_button(
+                                                    ui,
+                                                    inner_w - 40.0,
+                                                    32.0,
+                                                    egui::Id::unique("settings_glass_reset_btn"),
+                                                    tr(lang, "glass_reset_btn"),
+                                                    scene,
+                                                    false,
+                                                    false,
+                                                )
+                                                .on_hover_text(tr(lang, "glass_reset_tip"))
+                                                .clicked()
                                                 {
                                                     let en = self.settings.glass.enabled;
                                                     self.settings.glass = settings::GlassParams::default();
@@ -2341,7 +2363,7 @@ impl SecondLookApp {
                                                     glass_dirty = true;
                                                 }
                                                 ui.add_space(8.0);
-                                                let scroll_h = (full_hs[2] - 216.0).max(120.0);
+                                                let scroll_h = (full_hs[2] - 220.0).max(120.0);
                                                 let avail_sv = ui.available_rect_before_wrap();
                                                 let sv_rect = Rect::from_min_size(
                                                     pos2(avail_sv.left(), avail_sv.top()),
@@ -2466,11 +2488,18 @@ impl SecondLookApp {
                                             } else {
                                                 tr(lang, "ctx_add_btn")
                                             };
-                                            let br = snap_center_rect(ui, 280.0, 28.0);
-                                            if ui
-                                                .put(br, egui::Button::new(ctx_btn_text))
-                                                .on_hover_text(tr(lang, "ctx_tip"))
-                                                .clicked()
+                                            if glass_widgets::glass_button(
+                                                ui,
+                                                inner_w - 40.0,
+                                                32.0,
+                                                egui::Id::unique("settings_ctx_menu_btn"),
+                                                ctx_btn_text,
+                                                scene,
+                                                !self.ctx_menu_registered,
+                                                false,
+                                            )
+                                            .on_hover_text(tr(lang, "ctx_tip"))
+                                            .clicked()
                                             {
                                                 let target = !self.ctx_menu_registered;
                                                 match ctx_menu_set_registered(target, lang) {
@@ -2509,22 +2538,36 @@ impl SecondLookApp {
                                         }
                                         _ => {
                                             let lang = self.settings.language;
-                                            let br1 = snap_center_rect(ui, 280.0, 28.0);
                                             let logs_path = logging::log_dir().display().to_string();
-                                            if ui
-                                                .put(br1, egui::Button::new(tr(lang, "open_logs_btn")))
-                                                .on_hover_text(trf(lang, "open_logs_tip", &[("path", &logs_path)]))
-                                                .clicked()
+                                            if glass_widgets::glass_button(
+                                                ui,
+                                                inner_w - 40.0,
+                                                32.0,
+                                                egui::Id::unique("settings_open_logs_btn"),
+                                                tr(lang, "open_logs_btn"),
+                                                scene,
+                                                false,
+                                                false,
+                                            )
+                                            .on_hover_text(trf(lang, "open_logs_tip", &[("path", &logs_path)]))
+                                            .clicked()
                                             {
                                                 logging::log("user opened logs folder from settings");
                                                 let _ = std::process::Command::new("explorer").arg(logging::log_dir()).spawn();
                                             }
                                             ui.add_space(8.0);
-                                            let br2 = snap_center_rect(ui, 280.0, 28.0);
-                                            if ui
-                                                .put(br2, egui::Button::new(tr(lang, "reset_btn")))
-                                                .on_hover_text(tr(lang, "reset_tip"))
-                                                .clicked()
+                                            if glass_widgets::glass_button(
+                                                ui,
+                                                inner_w - 40.0,
+                                                32.0,
+                                                egui::Id::unique("settings_reset_all_btn"),
+                                                tr(lang, "reset_btn"),
+                                                scene,
+                                                false,
+                                                false,
+                                            )
+                                            .on_hover_text(tr(lang, "reset_tip"))
+                                            .clicked()
                                             {
                                                 self.settings = AppSettings::default();
                                                 self.splash_done = true;
@@ -2550,24 +2593,19 @@ impl SecondLookApp {
                                                 self.confirm_delete_until = None;
                                             }
                                             let confirming = self.confirm_delete_until.is_some();
-                                            let del_btn = egui::Button::new(
-                                                egui::RichText::new(tr(lang, "del_cfg_btn"))
-                                                    .color(if confirming { ALERT } else { INK }),
-                                            )
-                                            .stroke(Stroke::new(
-                                                1.0,
-                                                if confirming {
-                                                    ALERT
-                                                } else {
-                                                    Color32::from_rgba_unmultiplied(224, 108, 117, 110)
-                                                },
-                                            ));
                                             let cfg_dir_str = settings::config_dir().display().to_string();
-                                            let br3 = snap_center_rect(ui, 280.0, 28.0);
-                                            if ui
-                                                .put(br3, del_btn)
-                                                .on_hover_text(trf(lang, "del_cfg_tip", &[("path", &cfg_dir_str)]))
-                                                .clicked()
+                                            if glass_widgets::glass_button(
+                                                ui,
+                                                inner_w - 40.0,
+                                                32.0,
+                                                egui::Id::unique("settings_delete_cfg_btn"),
+                                                tr(lang, "del_cfg_btn"),
+                                                scene,
+                                                confirming,
+                                                true,
+                                            )
+                                            .on_hover_text(trf(lang, "del_cfg_tip", &[("path", &cfg_dir_str)]))
+                                            .clicked()
                                             {
                                                 if confirming {
                                                     self.confirm_delete_until = None;
@@ -2989,16 +3027,6 @@ fn snap_center_rect(ui: &mut egui::Ui, w: f32, h: f32) -> Rect {
     let r = Rect::from_min_size(pos2(x, y), Vec2::new(w, h));
     ui.allocate_rect(r, Sense::hover());
     r
-}
-
-fn pair_row(ui: &mut egui::Ui, bw: f32, bh: f32) -> (Rect, Rect) {
-    let bw = bw.round();
-    let bh = bh.round();
-    let gap = 10.0;
-    let row = snap_center_rect(ui, bw * 2.0 + gap, bh);
-    let r1 = Rect::from_min_size(row.min, Vec2::new(bw, bh));
-    let r2 = Rect::from_min_size(pos2(row.min.x + bw + gap, row.min.y), Vec2::new(bw, bh));
-    (r1, r2)
 }
 
 fn glass_row(ui: &mut egui::Ui, w: f32, h: f32) -> Rect {
@@ -3779,8 +3807,9 @@ impl eframe::App for SecondLookApp {
                                     a.original_size,
                                     &a.feedback,
                                     lang,
+                                    self.prev_center_scene.as_ref(),
                                 );
-                                draw_delta_panel(ui, rect_mid, &a.feedback, &b.feedback, lang);
+                                draw_delta_panel(ui, rect_mid, &a.feedback, &b.feedback, lang, self.prev_center_scene.as_ref());
                                 draw_analysis_card(
                                     ui,
                                     rect_b,
@@ -3790,6 +3819,7 @@ impl eframe::App for SecondLookApp {
                                     b.original_size,
                                     &b.feedback,
                                     lang,
+                                    self.prev_center_scene.as_ref(),
                                 );
                             });
                         }
@@ -4332,6 +4362,7 @@ impl eframe::App for SecondLookApp {
         self.paint_settings_backdrop(root_ui, center_scene.as_ref());
         self.paint_settings(root_ui, &ctx, center_scene.as_ref());
         self.paint_settings_morph_button(root_ui, center_scene.as_ref(), self.settings.language);
+        self.prev_center_scene = center_scene.clone();
         if self.loading > 0
             || self.loading_fx.is_visible()
             || (hold_hi || hold_sh)
