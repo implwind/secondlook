@@ -217,25 +217,50 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
         "dock_con" => pick(lang, "Контраст", "Contrast"),
         "dock_ev_b_tip" => pick(
             lang,
+            "Предпросмотр экспозиции кадра B без изменения файла: слайдер в EV, подгонка под яркость A, сброс. Двойной клик по слайдеру сбрасывает значение.",
+            "Preview exposure compensation on frame B without touching the file: EV slider, match to A brightness, reset. Double-click resets.",
+        ),
+        "dock_wb_tip" => pick(
+            lang,
+            "Предпросмотр баланса белого на кадре B: сдвиг температуры в кельвинах. Подгонка под теплоту A и сброс.",
+            "Preview white balance on frame B: temperature shift in kelvin. Match to frame A warmth and reset.",
+        ),
+        "dock_vibr_tip" => pick(
+            lang,
+            "Вибрансия кадра B: усиливает в первую очередь слабо насыщенные цвета, бережно обходясь с уже яркими.",
+            "Vibrance preview on frame B: boosts weakly saturated colors first while protecting already vivid ones.",
+        ),
+        "dock_sat_tip" => pick(
+            lang,
+            "Насыщенность кадра B: меняет насыщенность сразу всех цветов на одинаковую долю.",
+            "Saturation preview on frame B: scales saturation of all colors by the same amount.",
+        ),
+        "dock_con_tip" => pick(
+            lang,
+            "Контраст кадра B: усиливает или сглаживает разницу между тенями и светами. Можно подогнать под контраст A.",
+            "Contrast preview on frame B: strengthens or softens tonal separation. Can match frame A contrast.",
+        ),
+        "dock_ev_one_tip" => pick(
+            lang,
             "Предпросмотр экспозиции одиночного кадра без изменения файла: слайдер в EV и сброс. Двойной клик по слайдеру сбрасывает значение.",
             "Preview exposure compensation on a single photo without touching the file: EV slider and reset. Double-click the slider to reset.",
         ),
-        "dock_wb_tip" => pick(
+        "dock_wb_one_tip" => pick(
             lang,
             "Предпросмотр баланса белого на одиночном кадре: сдвиг температуры в кельвинах.",
             "Preview white balance on a single photo: temperature shift in kelvin.",
         ),
-        "dock_vibr_tip" => pick(
+        "dock_vibr_one_tip" => pick(
             lang,
             "Вибрансия одиночного кадра: усиливает в первую очередь слабо насыщенные цвета, бережно обходясь с уже яркими.",
             "Vibrance preview on a single photo: boosts weakly saturated colors first while protecting already vivid ones.",
         ),
-        "dock_sat_tip" => pick(
+        "dock_sat_one_tip" => pick(
             lang,
             "Насыщенность одиночного кадра: меняет насыщенность сразу всех цветов на одинаковую долю.",
             "Saturation preview on a single photo: scales saturation of all colors by the same amount.",
         ),
-        "dock_con_tip" => pick(
+        "dock_con_one_tip" => pick(
             lang,
             "Контраст одиночного кадра: усиливает или сглаживает разницу между тенями и светами.",
             "Contrast preview on a single photo: strengthens or softens tonal separation.",
@@ -243,11 +268,16 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
         "mag_title" => pick(lang, "Магнифер", "Magnifier"),
         "mag_mag_label" => pick(lang, "Увеличение", "Zoom"),
         "mag_size_label" => pick(lang, "Размер стекла", "Glass size"),
-        "ev_title" => pick(lang, "Экспозиция (превью)", "Exposure preview"),
-        "wb_title" => pick(lang, "Баланс белого (превью)", "White balance preview"),
-        "vibr_title" => pick(lang, "Вибрансия (превью)", "Vibrance preview"),
-        "sat_title" => pick(lang, "Насыщенность (превью)", "Saturation preview"),
-        "con_title" => pick(lang, "Контраст (превью)", "Contrast preview"),
+        "ev_title" => pick(lang, "Экспозиция B (превью)", "Frame B EV preview"),
+        "wb_title" => pick(lang, "Баланс белого B (превью)", "Frame B white balance"),
+        "vibr_title" => pick(lang, "Вибрансия B (превью)", "Frame B vibrance"),
+        "sat_title" => pick(lang, "Насыщенность B (превью)", "Frame B saturation"),
+        "con_title" => pick(lang, "Контраст B (превью)", "Frame B contrast"),
+        "ev_title_one" => pick(lang, "Экспозиция (превью)", "Exposure preview"),
+        "wb_title_one" => pick(lang, "Баланс белого (превью)", "White balance preview"),
+        "vibr_title_one" => pick(lang, "Вибрансия (превью)", "Vibrance preview"),
+        "sat_title_one" => pick(lang, "Насыщенность (превью)", "Saturation preview"),
+        "con_title_one" => pick(lang, "Контраст (превью)", "Contrast preview"),
         "ev_slider_lbl" => pick(lang, "Экспозиция (EV)", "Exposure (EV)"),
         "wb_slider_lbl" => pick(lang, "Температура (K)", "Temp shift (K)"),
         "vibr_slider_lbl" => pick(lang, "Вибрансия (%)", "Vibrance (%)"),
@@ -258,6 +288,7 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
         "vibr_hint" => pick(lang, "Бледные цвета усиливает сильно, яркие и тона кожи бережёт.", "Boosts pale colors strongly, protects vivid ones and skin tones."),
         "sat_hint" => pick(lang, "Меняет силу всех цветов сразу и одинаково — бледных и ярких.", "Scales all colors equally, both pale and already vivid ones."),
         "con_hint" => pick(lang, "Разница между тенями и светами: плотность и глубина кадра.", "Separation between shadows and highlights: tonal depth."),
+        "ev_match_a" => pick(lang, "Подогнать под A", "Match A"),
         "ev_reset" => pick(lang, "Сброс", "Reset"),
         "open_btn" => pick(lang, "Открыть (Ctrl+O)", "Open (Ctrl+O)"),
         "open_tip" => pick(

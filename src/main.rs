@@ -1199,6 +1199,13 @@ fn adjust_plus(kind: AdjustKind) -> bool {
     matches!(kind, AdjustKind::Ev | AdjustKind::Wb)
 }
 
+fn adjust_round(kind: AdjustKind, v: f32) -> f32 {
+    let (min, max) = adjust_range(kind);
+    let d = adjust_decimals(kind);
+    let f = 10f32.powi(d as i32);
+    (v * f).round().clamp(min * f, max * f) / f
+}
+
 fn preview_params_active(p: &PreviewParams) -> bool {
     p.ev.abs() > 0.0005
         || p.wb.abs() > 0.5
@@ -1282,6 +1289,91 @@ fn apply_preview_rgba(src: &RgbaImage, p: &PreviewParams) -> RgbaImage {
         px.0[3] = 255;
     }
     out
+}
+
+fn preview_metric(img: &RgbaImage, kind: AdjustKind) -> f32 {
+    let n = (img.width() * img.height()).max(1) as f32;
+    match kind {
+        AdjustKind::Ev => {
+            let mut s = 0.0f32;
+            for px in img.pixels() {
+                s += 0.2126 * px.0[0] as f32 + 0.7152 * px.0[1] as f32 + 0.0722 * px.0[2] as f32;
+            }
+            s / n
+        }
+        AdjustKind::Wb => {
+            let mut r_sum = 0.0f32;
+            let mut b_sum = 0.0f32;
+            for px in img.pixels() {
+                r_sum += px.0[0] as f32 + 1.0;
+                b_sum += px.0[2] as f32 + 1.0;
+            }
+            r_sum / b_sum.max(1.0)
+        }
+        AdjustKind::Vibrance | AdjustKind::Sat => {
+            let mut s = 0.0f32;
+            for px in img.pixels() {
+                let mx = px.0[0].max(px.0[1]).max(px.0[2]) as f32;
+                let mn = px.0[0].min(px.0[1]).min(px.0[2]) as f32;
+                if mx > 0.5 {
+                    s += (mx - mn) / mx;
+                }
+            }
+            s / n
+        }
+        AdjustKind::Contrast => {
+            let mut sum = 0.0f32;
+            let mut sum2 = 0.0f32;
+            for px in img.pixels() {
+                let l = 0.2126 * px.0[0] as f32 + 0.7152 * px.0[1] as f32 + 0.0722 * px.0[2] as f32;
+                sum += l;
+                sum2 += l * l;
+            }
+            let mean = sum / n;
+            ((sum2 / n - mean * mean).max(0.0)).sqrt()
+        }
+    }
+}
+
+fn match_a_preview_value(small_a: &RgbaImage, small_b: &RgbaImage, base: &PreviewParams, kind: AdjustKind) -> f32 {
+    let target = preview_metric(small_a, kind);
+    let (lo0, hi0) = adjust_range(kind);
+
+    let metric_at = |x: f32| -> f32 {
+        let mut p = *base;
+        match kind {
+            AdjustKind::Ev => p.ev = x,
+            AdjustKind::Wb => p.wb = x,
+            AdjustKind::Vibrance => p.vibr = x,
+            AdjustKind::Sat => p.sat = x,
+            AdjustKind::Contrast => p.con = x,
+        }
+        let out = apply_preview_rgba(small_b, &p);
+        preview_metric(&out, kind)
+    };
+
+    let m_lo = metric_at(lo0);
+    let m_hi = metric_at(hi0);
+    let increasing = m_hi >= m_lo;
+    if (increasing && target <= m_lo) || (!increasing && target >= m_lo) {
+        return adjust_round(kind, lo0);
+    }
+    if (increasing && target >= m_hi) || (!increasing && target <= m_hi) {
+        return adjust_round(kind, hi0);
+    }
+
+    let mut lo = lo0;
+    let mut hi = hi0;
+    for _ in 0..15 {
+        let mid = 0.5 * (lo + hi);
+        let mm = metric_at(mid);
+        if (mm < target) == increasing {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    adjust_round(kind, 0.5 * (lo + hi))
 }
 
 #[cfg(windows)]
@@ -2229,19 +2321,16 @@ impl SecondLookApp {
     }
 
     fn ensure_ev_preview(&mut self, ctx: &egui::Context) {
-        if self.shot_a.is_none() || self.shot_b.is_some() {
-            if preview_params_active(&preview_from_vals(&self.preview_vals))
-                || self.dock_popup.is_some_and(|p| p < 5)
-            {
-                self.reset_adjustments();
-            }
-            return;
-        }
         let p = preview_from_vals(&self.preview_vals);
         if !preview_params_active(&p) {
             return;
         }
-        let Some(shot) = self.shot_a.as_ref() else {
+        let shot = if self.shot_b.is_some() {
+            self.shot_b.as_ref()
+        } else {
+            self.shot_a.as_ref()
+        };
+        let Some(shot) = shot else {
             return;
         };
         let tex_id = shot.texture.id();
@@ -2271,9 +2360,6 @@ impl SecondLookApp {
     }
 
     fn ev_texture_for(&self, shot: &Shot) -> Option<TextureHandle> {
-        if self.shot_b.is_some() {
-            return None;
-        }
         let p = preview_from_vals(&self.preview_vals);
         if !preview_params_active(&p) {
             return None;
@@ -2287,9 +2373,6 @@ impl SecondLookApp {
     }
 
     fn ev_texture_nearest_for(&self, shot: &Shot) -> Option<TextureHandle> {
-        if self.shot_b.is_some() {
-            return None;
-        }
         let p = preview_from_vals(&self.preview_vals);
         if !preview_params_active(&p) {
             return None;
@@ -2300,6 +2383,17 @@ impl SecondLookApp {
             }
         }
         None
+    }
+
+    fn do_match_a(&mut self, kind: AdjustKind) {
+        let (Some(a), Some(b)) = (self.shot_a.as_ref(), self.shot_b.as_ref()) else {
+            return;
+        };
+        let small_a = image::imageops::thumbnail(&a.rgba, 192, 192);
+        let small_b = image::imageops::thumbnail(&b.rgba, 192, 192);
+        let base = preview_from_vals(&self.preview_vals);
+        let v = match_a_preview_value(&small_a, &small_b, &base, kind);
+        self.preview_vals[kind.idx()] = v;
     }
 
     fn preview_badge_text(&self) -> Option<String> {
@@ -2422,18 +2516,28 @@ impl SecondLookApp {
             });
 
         if let Some((slot, draw_rect, uv, _)) = exact {
-            let shot_opt = if slot == 0 { self.shot_a.as_ref() } else { self.shot_b.as_ref() };
-            if let Some(shot) = shot_opt {
-                self.loupe_last_slot = slot;
-                let nearest = self.settings.loupe_pixel;
-                let tex = if nearest {
-                    self.ev_texture_nearest_for(shot).unwrap_or_else(|| shot.texture_nearest.clone())
-                } else {
-                    self.ev_texture_for(shot).unwrap_or_else(|| shot.texture.clone())
-                };
-                self.loupe_last_tex = Some(tex);
-                self.loupe_last_draw = draw_rect;
-                self.loupe_last_uv = uv;
+            if slot == 2 {
+                if let Some((_, _, _, tex, _, tex_near)) = self.diff_cache.as_ref() {
+                    self.loupe_last_slot = 2;
+                    let t = if self.settings.loupe_pixel { tex_near } else { tex };
+                    self.loupe_last_tex = Some(t.clone());
+                    self.loupe_last_draw = draw_rect;
+                    self.loupe_last_uv = uv;
+                }
+            } else {
+                let shot_opt = if slot == 0 { self.shot_a.as_ref() } else { self.shot_b.as_ref() };
+                if let Some(shot) = shot_opt {
+                    self.loupe_last_slot = slot;
+                    let nearest = self.settings.loupe_pixel;
+                    let tex = if nearest {
+                        self.ev_texture_nearest_for(shot).unwrap_or_else(|| shot.texture_nearest.clone())
+                    } else {
+                        self.ev_texture_for(shot).unwrap_or_else(|| shot.texture.clone())
+                    };
+                    self.loupe_last_tex = Some(tex);
+                    self.loupe_last_draw = draw_rect;
+                    self.loupe_last_uv = uv;
+                }
             }
         }
 
@@ -2570,13 +2674,40 @@ impl SecondLookApp {
             ctx.request_repaint();
         }
 
-        let shot_rgb_src = if self.loupe_last_slot == 1 {
-            self.shot_b.as_ref()
+        if self.loupe_last_slot == 2 {
+            if let (Some(a), Some(b)) = (self.shot_a.as_ref(), self.shot_b.as_ref()) {
+                let (wa, ha) = (a.rgba.width().max(1), a.rgba.height().max(1));
+                let (wb, hb) = (b.rgba.width().max(1), b.rgba.height().max(1));
+                let pa = a
+                    .rgba
+                    .get_pixel(
+                        ((u0 * wa as f32) as i64).clamp(0, wa as i64 - 1) as u32,
+                        ((v0 * ha as f32) as i64).clamp(0, ha as i64 - 1) as u32,
+                    )
+                    .0;
+                let pb = b
+                    .rgba
+                    .get_pixel(
+                        ((u0 * wb as f32) as i64).clamp(0, wb as i64 - 1) as u32,
+                        ((v0 * hb as f32) as i64).clamp(0, hb as i64 - 1) as u32,
+                    )
+                    .0;
+                let g = self.diff_gain;
+                self.loupe_last_rgb = [
+                    ((pb[0] as f32 - pa[0] as f32).abs() * g).clamp(0.0, 255.0) as u8,
+                    ((pb[1] as f32 - pa[1] as f32).abs() * g).clamp(0.0, 255.0) as u8,
+                    ((pb[2] as f32 - pa[2] as f32).abs() * g).clamp(0.0, 255.0) as u8,
+                ];
+            }
         } else {
-            self.shot_a.as_ref()
-        };
-        if let Some(sh) = shot_rgb_src {
-            self.loupe_last_rgb = sample_shot_rgb(sh, u0, v0);
+            let shot_rgb_src = if self.loupe_last_slot == 1 {
+                self.shot_b.as_ref()
+            } else {
+                self.shot_a.as_ref()
+            };
+            if let Some(sh) = shot_rgb_src {
+                self.loupe_last_rgb = sample_shot_rgb(sh, u0, v0);
+            }
         }
     }
 
@@ -2616,14 +2747,25 @@ impl SecondLookApp {
             tr(lang, "dock_sat"),
             tr(lang, "dock_con"),
         ];
-        let tips = [
-            tr(lang, "dock_mag_tip"),
-            tr(lang, "dock_ev_b_tip"),
-            tr(lang, "dock_wb_tip"),
-            tr(lang, "dock_vibr_tip"),
-            tr(lang, "dock_sat_tip"),
-            tr(lang, "dock_con_tip"),
-        ];
+        let tips = if self.shot_b.is_some() {
+            [
+                tr(lang, "dock_mag_tip"),
+                tr(lang, "dock_ev_b_tip"),
+                tr(lang, "dock_wb_tip"),
+                tr(lang, "dock_vibr_tip"),
+                tr(lang, "dock_sat_tip"),
+                tr(lang, "dock_con_tip"),
+            ]
+        } else {
+            [
+                tr(lang, "dock_mag_tip"),
+                tr(lang, "dock_ev_one_tip"),
+                tr(lang, "dock_wb_one_tip"),
+                tr(lang, "dock_vibr_one_tip"),
+                tr(lang, "dock_sat_one_tip"),
+                tr(lang, "dock_con_one_tip"),
+            ]
+        };
         let font = FontId::proportional(11.5);
         let btn_h = 28.0f32;
         let dock_h = 38.0f32;
@@ -2657,7 +2799,6 @@ impl SecondLookApp {
         }
         self.dock_btn_rects = btn_rects;
 
-        let has_single = has_shot && self.shot_b.is_none();
         let actives = [
             self.loupe_on,
             self.preview_vals[0].abs() > 0.0005 || self.dock_popup == Some(0),
@@ -2666,7 +2807,7 @@ impl SecondLookApp {
             (self.preview_vals[3] - 100.0).abs() > 0.05 || self.dock_popup == Some(3),
             (self.preview_vals[4] - 100.0).abs() > 0.05 || self.dock_popup == Some(4),
         ];
-        let enableds = [has_shot, has_single, has_single, has_single, has_single, has_single];
+        let enableds = [has_shot; 6];
         let screen = ctx.content_rect();
         let layer_id = egui::LayerId::new(
             egui::Order::Middle,
@@ -3115,7 +3256,7 @@ impl SecondLookApp {
         let k_idx = kind.idx();
         let perf = glass::perf_mode();
         let dt = ctx.input(|i| i.stable_dt).min(0.05);
-        let open_now = self.dock_popup == Some(k_idx) && self.shot_a.is_some() && self.shot_b.is_none();
+        let open_now = self.dock_popup == Some(k_idx) && self.shot_a.is_some();
         let target = if open_now { 1.0 } else { 0.0 };
         let pop_ov = self.settings.glass.pop_overshoot;
         let ts_spring = self.settings.glass.pop_text_scale_spring;
@@ -3151,12 +3292,22 @@ impl SecondLookApp {
             return None;
         }
 
-        let (title_key, lbl_key, hint_key) = match kind {
-            AdjustKind::Ev => ("ev_title", "ev_slider_lbl", "ev_hint"),
-            AdjustKind::Wb => ("wb_title", "wb_slider_lbl", "wb_hint"),
-            AdjustKind::Vibrance => ("vibr_title", "vibr_slider_lbl", "vibr_hint"),
-            AdjustKind::Sat => ("sat_title", "sat_slider_lbl", "sat_hint"),
-            AdjustKind::Contrast => ("con_title", "con_slider_lbl", "con_hint"),
+        let (title_key, lbl_key, hint_key) = if self.shot_b.is_some() {
+            match kind {
+                AdjustKind::Ev => ("ev_title", "ev_slider_lbl", "ev_hint"),
+                AdjustKind::Wb => ("wb_title", "wb_slider_lbl", "wb_hint"),
+                AdjustKind::Vibrance => ("vibr_title", "vibr_slider_lbl", "vibr_hint"),
+                AdjustKind::Sat => ("sat_title", "sat_slider_lbl", "sat_hint"),
+                AdjustKind::Contrast => ("con_title", "con_slider_lbl", "con_hint"),
+            }
+        } else {
+            match kind {
+                AdjustKind::Ev => ("ev_title_one", "ev_slider_lbl", "ev_hint"),
+                AdjustKind::Wb => ("wb_title_one", "wb_slider_lbl", "wb_hint"),
+                AdjustKind::Vibrance => ("vibr_title_one", "vibr_slider_lbl", "vibr_hint"),
+                AdjustKind::Sat => ("sat_title_one", "sat_slider_lbl", "sat_hint"),
+                AdjustKind::Contrast => ("con_title_one", "con_slider_lbl", "con_hint"),
+            }
         };
         let hint_text = tr(lang, hint_key).to_string();
         let pw = 364.0f32;
@@ -3210,6 +3361,8 @@ impl SecondLookApp {
             pos2(hr2_full.left(), hr2_full.bottom() + 10.0),
             Vec2::new(inner_w, 30.0),
         );
+        let r1_full = Rect::from_min_max(row_full.min, pos2(row_full.center().x - 5.0, row_full.bottom()));
+        let r2_full = Rect::from_min_max(pos2(row_full.center().x + 5.0, row_full.top()), row_full.max);
         let close_full = Rect::from_center_size(
             pos2(full_target.right() - 20.0, full_target.top() + 20.0),
             Vec2::splat(22.0),
@@ -3219,9 +3372,12 @@ impl SecondLookApp {
         let sr = Self::map_pop_rect(sr_full, full_target, cur, spread, w_scale, h_scale);
         let hr2 = Self::map_pop_rect(hr2_full, full_target, cur, spread, w_scale, h_scale);
         let row = Self::map_pop_rect(row_full, full_target, cur, spread, w_scale, h_scale);
+        let r1 = Self::map_pop_rect(r1_full, full_target, cur, spread, w_scale, h_scale);
+        let r2 = Self::map_pop_rect(r2_full, full_target, cur, spread, w_scale, h_scale);
         let close_r = Self::map_pop_rect(close_full, full_target, cur, spread, w_scale, h_scale);
 
         let mut close_clicked = false;
+        let mut match_clicked = false;
         let mut reset_clicked = false;
         let min_v = adjust_range(kind).0;
         let max_v = adjust_range(kind).1;
@@ -3303,25 +3459,65 @@ impl SecondLookApp {
                         MUTED,
                     );
 
-                    let o = {
-                        let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)));
-                        cui.set_clip_rect(screen);
-                        glass_widgets::glass_button_clipped_opts(
-                            &mut cui,
-                            row.width(),
-                            row.height(),
-                            egui::Id::unique("adj_reset_btn").with(k_idx),
-                            tr(lang, "ev_reset"),
-                            scene,
-                            false,
-                            false,
-                            Some(screen),
-                            interactive,
-                        )
-                    };
-
-                    if o.pressed() {
-                        reset_clicked = true;
+                    if self.shot_b.is_some() {
+                        let o1 = {
+                            let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(r1).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                            cui.set_clip_rect(screen);
+                            glass_widgets::glass_button_clipped_opts(
+                                &mut cui,
+                                r1.width(),
+                                r1.height(),
+                                egui::Id::unique("adj_match_a_btn").with(k_idx),
+                                tr(lang, "ev_match_a"),
+                                scene,
+                                true,
+                                false,
+                                Some(screen),
+                                interactive,
+                            )
+                        };
+                        let o2 = {
+                            let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(r2).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                            cui.set_clip_rect(screen);
+                            glass_widgets::glass_button_clipped_opts(
+                                &mut cui,
+                                r2.width(),
+                                r2.height(),
+                                egui::Id::unique("adj_reset_btn").with(k_idx),
+                                tr(lang, "ev_reset"),
+                                scene,
+                                false,
+                                false,
+                                Some(screen),
+                                interactive,
+                            )
+                        };
+                        if o1.pressed() {
+                            match_clicked = true;
+                        }
+                        if o2.pressed() {
+                            reset_clicked = true;
+                        }
+                    } else {
+                        let o = {
+                            let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                            cui.set_clip_rect(screen);
+                            glass_widgets::glass_button_clipped_opts(
+                                &mut cui,
+                                row.width(),
+                                row.height(),
+                                egui::Id::unique("adj_reset_btn").with(k_idx),
+                                tr(lang, "ev_reset"),
+                                scene,
+                                false,
+                                false,
+                                Some(screen),
+                                interactive,
+                            )
+                        };
+                        if o.pressed() {
+                            reset_clicked = true;
+                        }
                     }
                 }
             },
@@ -3329,6 +3525,9 @@ impl SecondLookApp {
 
         if close_clicked {
             self.dock_popup = None;
+        }
+        if match_clicked {
+            self.do_match_a(kind);
         }
         if reset_clicked {
             self.preview_vals[k_idx] = adjust_default(kind);
@@ -6385,11 +6584,7 @@ impl eframe::App for SecondLookApp {
             let mut hovered_hex: Option<String> = None;
             self.center_pane_rect = Some(ui.available_rect_before_wrap());
             self.loupe_frames.clear();
-            let ev_tex_single = if self.shot_b.is_none() {
-                self.shot_a.as_ref().and_then(|a| self.ev_texture_for(a))
-            } else {
-                None
-            };
+            let ev_tex_b = self.shot_b.as_ref().and_then(|b| self.ev_texture_for(b));
             let pane_sense = if input_blocked_central { Sense::hover() } else { Sense::click_and_drag() };
 
             match (&self.shot_a, &self.shot_b, self.compare_mode) {
@@ -6426,7 +6621,7 @@ impl eframe::App for SecondLookApp {
                         let draw_a = view_draw_rect(r_a, base_a, &view_a);
                         let draw_b = view_draw_rect(r_b, base_b, &view_b);
                         paint_shot(ui, a, draw_a, full_uv(), r_a, loading_amount, clip_hi_on, clip_sh_on, self.settings.pixel_zoom && view_a.zoom > 1.02, None);
-                        paint_shot(ui, b, draw_b, full_uv(), r_b, loading_amount, clip_hi_on, clip_sh_on, self.settings.pixel_zoom && view_b.zoom > 1.02, None);
+                        paint_shot(ui, b, draw_b, full_uv(), r_b, loading_amount, clip_hi_on, clip_sh_on, self.settings.pixel_zoom && view_b.zoom > 1.02, ev_tex_b.as_ref());
                         self.loupe_frames.push((0, draw_a, full_uv(), r_a));
                         self.loupe_frames.push((1, draw_b, full_uv(), r_b));
 
@@ -6549,7 +6744,7 @@ impl eframe::App for SecondLookApp {
                         let fit_view = ViewTransform::default();
                         let draw_full_b = view_draw_rect(pane, base_b, &fit_view);
                         let draw_full_a = view_draw_rect(pane, base_a, &fit_view);
-                        paint_shot(ui, b, draw_full_b, full_uv(), pane, loading_amount, clip_hi_on, clip_sh_on, false, None);
+                        paint_shot(ui, b, draw_full_b, full_uv(), pane, loading_amount, clip_hi_on, clip_sh_on, false, ev_tex_b.as_ref());
 
                         let u_max =
                             ((split_x - draw_full_a.left()) / draw_full_a.width()).clamp(0.0, 1.0);
@@ -6718,6 +6913,7 @@ impl eframe::App for SecondLookApp {
                             full_uv(),
                             Color32::WHITE,
                         );
+                        self.loupe_frames.push((2, draw_rect, full_uv(), full));
                         let scene = glass::GlassScene {
                             base_bg: panel_bg,
                             layer0: diff_glass.map(|tex| glass::GlassLayer {
@@ -6780,7 +6976,8 @@ impl eframe::App for SecondLookApp {
                     let resp = ui.interact(full, ui.scope_id().with("single_pane"), pane_sense);
                     view_a.handle_input(ui, &resp, full, base, input_blocked_central);
                     let draw_rect = view_draw_rect(full, base, &view_a);
-                    paint_shot(ui, shown, draw_rect, full_uv(), full, loading_amount, clip_hi_on, clip_sh_on, self.settings.pixel_zoom && view_a.zoom > 1.02, if peek_b { None } else { ev_tex_single.as_ref() });
+                    let shown_preview_tex = self.ev_texture_for(shown);
+                    paint_shot(ui, shown, draw_rect, full_uv(), full, loading_amount, clip_hi_on, clip_sh_on, self.settings.pixel_zoom && view_a.zoom > 1.02, shown_preview_tex.as_ref());
                     self.loupe_frames.push((if peek_b { 1 } else { 0 }, draw_rect, full_uv(), full));
                     let (badge_text, badge_color) = if peek_b {
                         (
@@ -6811,7 +7008,7 @@ impl eframe::App for SecondLookApp {
                         scene_opt,
                         "chip_single_badge",
                     );
-                    if !peek_b {
+                    if peek_b || self.shot_b.is_none() {
                         if let Some(pb) = self.preview_badge_text() {
                             paint_chip_right(
                                 ui.painter(),
