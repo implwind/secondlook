@@ -4,6 +4,7 @@ mod analysis;
 mod branding;
 mod glass;
 mod i18n;
+mod ios_widgets;
 mod loading;
 mod logging;
 mod raw_support;
@@ -1857,13 +1858,14 @@ impl SecondLookApp {
                     .halign(egui::Align::Center),
                 );
                 ui.add_space(6.0);
-                let cb_row = snap_center_rect(ui, content_w, 24.0);
+                ui.add_space(4.0);
                 let mut glass_dirty = false;
-                if centered_glass_checkbox(
+                if ios_widgets::ios_toggle_centered(
                     ui,
-                    cb_row,
+                    egui::Id::unique("settings_glass_toggle"),
                     tr(lang, "glass_enable_cb"),
                     tr(lang, "glass_cb_tip"),
+                    content_w,
                     &mut self.settings.glass.enabled,
                 ) {
                     glass_dirty = true;
@@ -2451,74 +2453,6 @@ fn pair_row(ui: &mut egui::Ui, bw: f32, bh: f32) -> (Rect, Rect) {
     (r1, r2)
 }
 
-fn centered_glass_checkbox(
-    ui: &mut egui::Ui,
-    row: Rect,
-    label: &str,
-    tip: &str,
-    value: &mut bool,
-) -> bool {
-    let font = FontId::proportional(12.0);
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font, INK);
-    let icon_s = 15.0f32;
-    let gap = 8.0f32;
-    let total_w = icon_s + gap + galley.size().x;
-    let origin_x = (row.center().x - total_w * 0.5).round();
-    let cy = row.center().y.round();
-    let full = Rect::from_min_max(
-        pos2(origin_x, cy - 11.0),
-        pos2(origin_x + total_w, cy + 11.0),
-    );
-    let resp = ui.interact(full, ui.scope_id().with("glass_enable_checkbox"), Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    let clicked = resp.clicked();
-    if clicked {
-        *value = !*value;
-    }
-
-    let icon_rect = Rect::from_center_size(
-        pos2(origin_x + icon_s * 0.5, cy).round(),
-        Vec2::splat(icon_s),
-    );
-    if *value {
-        let ac = accent();
-        ui.painter().rect_filled(icon_rect, 4.0, ac);
-        let dark = accent_ink_for(ac);
-        ui.painter().line_segment(
-            [pos2(icon_rect.left() + 3.8, cy + 0.3), pos2(icon_rect.left() + 6.5, cy + 3.0)],
-            Stroke::new(1.8, dark),
-        );
-        ui.painter().line_segment(
-            [pos2(icon_rect.left() + 6.5, cy + 3.0), pos2(icon_rect.left() + 11.2, cy - 2.8)],
-            Stroke::new(1.8, dark),
-        );
-    } else {
-        let bg = if resp.hovered() {
-            Color32::from_rgb(46, 48, 56)
-        } else {
-            Color32::from_rgb(35, 37, 44)
-        };
-        ui.painter().rect_filled(icon_rect, 4.0, bg);
-        ui.painter().rect_stroke(
-            icon_rect,
-            4.0,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
-            egui::StrokeKind::Inside,
-        );
-    }
-    ui.painter().text(
-        pos2(icon_rect.right() + gap, cy),
-        egui::Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(12.0),
-        INK,
-    );
-    let _ = resp.on_hover_text(tip);
-    clicked
-}
-
 fn glass_row(ui: &mut egui::Ui, w: f32, h: f32) -> Rect {
     let avail = ui.available_rect_before_wrap();
     let rw = w.min(avail.width());
@@ -2572,19 +2506,7 @@ fn glass_slider_f32(
     decimals: usize,
 ) -> bool {
     let (slider_rect, _) = glass_slider_row(ui, w, tr(lang, key), tr(lang, tip_key), key);
-    let track_w = (slider_rect.width() - 68.0).max(80.0);
-    let mut out = false;
-    ui.scope_builder(egui::UiBuilder::new().max_rect(slider_rect), |ui| {
-        ui.spacing_mut().slider_width = track_w;
-        out = ui
-            .add(
-                egui::Slider::new(val, min..=max)
-                    .fixed_decimals(decimals)
-                    .show_value(true),
-            )
-            .changed();
-    });
-    out
+    ios_widgets::ios_slider_at(ui, slider_rect, ui.scope_id().with(key), val, min, max, decimals)
 }
 
 fn glass_slider_u32(
@@ -2598,19 +2520,13 @@ fn glass_slider_u32(
     max: u32,
 ) -> bool {
     let (slider_rect, _) = glass_slider_row(ui, w, tr(lang, key), tr(lang, tip_key), key);
-    let track_w = (slider_rect.width() - 56.0).max(80.0);
-    let mut out = false;
-    ui.scope_builder(egui::UiBuilder::new().max_rect(slider_rect), |ui| {
-        ui.spacing_mut().slider_width = track_w;
-        out = ui
-            .add(
-                egui::Slider::new(val, min..=max)
-                    .fixed_decimals(0)
-                    .show_value(true),
-            )
-            .changed();
-    });
-    out
+    let mut f = *val as f32;
+    if ios_widgets::ios_slider_at(ui, slider_rect, ui.scope_id().with(key), &mut f, min as f32, max as f32, 0) {
+        *val = f.round().clamp(min as f32, max as f32) as u32;
+        true
+    } else {
+        false
+    }
 }
 
 fn glass_params_widgets(ui: &mut egui::Ui, lang: Language, w: f32, p: &mut settings::GlassParams) -> bool {
@@ -3041,27 +2957,41 @@ impl eframe::App for SecondLookApp {
                         .size(11.5)
                         .color(MUTED),
                 );
-                ui.checkbox(&mut self.clip_hi_overlay, tr(lang, "m_highlights"))
-                    .on_hover_text(tr(lang, "clip_hi_tip"));
-                ui.checkbox(&mut self.clip_sh_overlay, tr(lang, "m_shadows"))
-                    .on_hover_text(tr(lang, "clip_sh_tip"));
+                ios_widgets::ios_toggle_row(
+                    ui,
+                    egui::Id::unique("right_toggle_hi"),
+                    tr(lang, "m_highlights"),
+                    tr(lang, "clip_hi_tip"),
+                    &mut self.clip_hi_overlay,
+                );
+                ios_widgets::ios_toggle_row(
+                    ui,
+                    egui::Id::unique("right_toggle_sh"),
+                    tr(lang, "m_shadows"),
+                    tr(lang, "clip_sh_tip"),
+                    &mut self.clip_sh_overlay,
+                );
                 ui.label(
                     egui::RichText::new(tr(lang, "clip_hold_hint"))
                         .size(10.5)
                         .color(MUTED),
                 );
-                if ui
-                    .checkbox(&mut self.settings.color_probe, tr(lang, "probe_cb"))
-                    .on_hover_text(tr(lang, "probe_tip"))
-                    .changed()
-                {
+                if ios_widgets::ios_toggle_row(
+                    ui,
+                    egui::Id::unique("right_toggle_probe"),
+                    tr(lang, "probe_cb"),
+                    tr(lang, "probe_tip"),
+                    &mut self.settings.color_probe,
+                ) {
                     self.save_settings();
                 }
-                if ui
-                    .checkbox(&mut self.settings.pixel_zoom, tr(lang, "pixel_zoom_cb"))
-                    .on_hover_text(tr(lang, "pixel_zoom_tip"))
-                    .changed()
-                {
+                if ios_widgets::ios_toggle_row(
+                    ui,
+                    egui::Id::unique("right_toggle_pixel_zoom"),
+                    tr(lang, "pixel_zoom_cb"),
+                    tr(lang, "pixel_zoom_tip"),
+                    &mut self.settings.pixel_zoom,
+                ) {
                     self.save_settings();
                 }
                 ui.separator();

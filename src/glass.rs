@@ -613,6 +613,7 @@ pub fn paint(
 pub struct ShapeOverrides {
     pub radius: Option<f32>,
     pub tint: Option<[u8; 3]>,
+    pub tint_alpha: Option<f32>,
     pub rim_alpha: Option<f32>,
     pub highlight: Option<f32>,
     pub shadow: Option<f32>,
@@ -731,6 +732,7 @@ pub fn make_shape_over(
 
     let radius = over.radius.unwrap_or(p.radius);
     let tint_rgb = over.tint.unwrap_or(p.tint);
+    let tint_alpha = over.tint_alpha.unwrap_or(p.tint_alpha);
     let rim_alpha = over.rim_alpha.unwrap_or(p.rim_alpha);
     let highlight = over.highlight.unwrap_or(p.highlight);
     let shadow = over.shadow.unwrap_or(p.shadow);
@@ -743,7 +745,7 @@ pub fn make_shape_over(
             tint_rgb[0] as f32 / 255.0,
             tint_rgb[1] as f32 / 255.0,
             tint_rgb[2] as f32 / 255.0,
-            p.tint_alpha.clamp(0.0, 1.0),
+            tint_alpha.clamp(0.0, 1.0),
         ],
         style: [
             highlight,
