@@ -1,6 +1,15 @@
 use crate::analysis::{INK, accent};
 use crate::glass::{self, GlassChip};
+use crate::tips::SlTip;
 use eframe::egui::{self, Color32, FontId, Rect, Sense, Stroke, Vec2, pos2, vec2};
+
+#[derive(Clone, Copy, Debug)]
+pub struct SliderOpts {
+    pub default_val: f32,
+    pub plus: bool,
+    pub suffix: &'static str,
+    pub clip_limit: Option<Rect>,
+}
 
 #[derive(Clone, Copy, Default)]
 struct SwitchState {
@@ -9,6 +18,7 @@ struct SwitchState {
     vel: f32,
     press: f32,
     press_vel: f32,
+    down: bool,
     dragging: bool,
     press_x: f32,
 }
@@ -20,6 +30,7 @@ struct SliderState {
     disp_vel: f32,
     press: f32,
     press_vel: f32,
+    down: bool,
     dragging: bool,
 }
 
@@ -56,51 +67,72 @@ fn smooth01(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn paint_solid_thumb(painter: &egui::Painter, rect: Rect, alpha: f32) {
+fn paint_solid_thumb(painter: &egui::Painter, rect: Rect, alpha: f32, squareness: f32) {
     if rect.width() < 2.0 || rect.height() < 2.0 || alpha <= 0.01 {
         return;
     }
-    let rad = rect.height() * 0.5;
-    let sh_a = (58.0 * alpha).round().clamp(0.0, 255.0) as u8;
-    painter.rect_filled(rect.translate(vec2(0.0, 1.3)), rad, Color32::from_rgba_unmultiplied(0, 0, 0, sh_a));
+    let rad = (rect.height() * 0.5 * squareness).min(rect.width() * 0.5);
+    let sh_a = (64.0 * alpha).round().clamp(0.0, 255.0) as u8;
+    painter.rect_filled(
+        rect.translate(vec2(0.0, 1.4)),
+        rad,
+        Color32::from_rgba_unmultiplied(0, 0, 0, sh_a),
+    );
     let col = Color32::from_rgba_unmultiplied(250, 250, 253, (255.0 * alpha).round() as u8);
     painter.rect_filled(rect, rad, col);
-    painter.rect_stroke(
-        rect,
-        rad,
-        Stroke::new(0.8, Color32::from_rgba_unmultiplied(0, 0, 0, (22.0 * alpha) as u8)),
-        egui::StrokeKind::Inside,
-    );
 }
 
-fn paint_lens_thumb(ui: &egui::Ui, rect: Rect, scene: &glass::GlassScene, id: egui::Id, alpha: f32) {
+pub fn edge_fade(center: egui::Pos2, clip_limit: Option<Rect>, margin: f32) -> f32 {
+    if let Some(cl) = clip_limit {
+        let dx = (center.x - cl.left()).min(cl.right() - center.x);
+        let dy = (center.y - cl.top()).min(cl.bottom() - center.y);
+        smooth01(dx.min(dy) / margin.max(1.0))
+    } else {
+        1.0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_lens_thumb(
+    ui: &egui::Ui,
+    rect: Rect,
+    scene: &glass::GlassScene,
+    id: egui::Id,
+    alpha: f32,
+    clip_limit: Option<Rect>,
+) {
+    let alpha = alpha * edge_fade(rect.center(), clip_limit, 16.0);
     if rect.width() < 2.0 || rect.height() < 2.0 || alpha <= 0.01 || !glass::is_enabled() {
         return;
     }
     let rad = rect.height() * 0.5;
     let over = glass::ShapeOverrides {
         radius: Some(rad),
-        tint: Some([248, 250, 255]),
-        tint_alpha: Some(0.07),
+        tint: Some([246, 248, 255]),
+        tint_alpha: Some(0.06),
+        brightness: Some(1.12),
+        rim_alpha: Some((glass::params().rim_alpha + 0.18).min(0.85)),
         ..glass::ShapeOverrides::default()
     };
-    ui.painter().add(glass::make_shape_over(
+    ui.painter().add(glass::make_shape_over_clipped(
         rect,
         Some(scene),
         id.with("lens_glass"),
         alpha,
         over,
+        None,
     ));
-    ui.painter().rect_stroke(
-        rect.shrink(0.5),
-        rad,
-        Stroke::new(1.0, Color32::from_white_alpha((42.0 * alpha).round() as u8)),
-        egui::StrokeKind::Inside,
-    );
 }
 
-fn toggle_at(ui: &mut egui::Ui, track_rect: Rect, id: egui::Id, value: &mut bool, tip: &str) -> bool {
-    let hit_rect = track_rect.expand2(Vec2::new(4.0, 2.0));
+fn toggle_at(
+    ui: &mut egui::Ui,
+    track_rect: Rect,
+    id: egui::Id,
+    value: &mut bool,
+    tip: &str,
+    clip_limit: Option<Rect>,
+) -> bool {
+    let hit_rect = track_rect.expand2(Vec2::new(5.0, 3.0));
     let resp = ui.interact(hit_rect, id, Sense::click_and_drag());
 
     let mut st = ui.ctx().data(|d| d.get_temp::<SwitchState>(id)).unwrap_or_default();
@@ -109,52 +141,60 @@ fn toggle_at(ui: &mut egui::Ui, track_rect: Rect, id: egui::Id, value: &mut bool
         st.pos = if *value { 1.0 } else { 0.0 };
     }
 
-    let (btn_down, pointer_x, press_origin) = ui.input(|i| {
+    let (btn_down, pointer_x, pointer_pos, press_origin) = ui.input(|i| {
         (
             i.pointer.button_down(egui::PointerButton::Primary),
             i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()).map(|p| p.x),
+            i.pointer.hover_pos(),
             i.pointer.press_origin(),
         )
     });
-    let max_click_dist = 6.0f32;
-
-    let pressed_here = btn_down
-        && press_origin.map(|po| hit_rect.contains(po)).unwrap_or(false)
-        && (resp.hovered() || st.dragging);
 
     let mut changed = false;
 
-    if pressed_here {
-        let px = pointer_x.unwrap_or(track_rect.center().x);
-        if !st.dragging && st.press_x.abs() < 0.0001 {
-            st.press_x = px;
+    if btn_down {
+        if !st.down
+            && press_origin.map(|po| hit_rect.contains(po)).unwrap_or(false)
+        {
+            st.down = true;
+            st.dragging = false;
+            st.press_x = press_origin.map(|p| p.x).unwrap_or(pointer_x.unwrap_or(track_rect.center().x));
         }
-        if !st.dragging && (px - st.press_x).abs() > max_click_dist + 2.0 {
-            st.dragging = true;
+        if st.down {
+            let px = pointer_x.unwrap_or(st.press_x);
+            if !st.dragging && (px - st.press_x).abs() > 6.0 {
+                st.dragging = true;
+            }
         }
-    } else if !btn_down {
+    } else if st.down {
         if st.dragging {
             let want_on = st.pos >= 0.5;
             if want_on != *value {
                 *value = want_on;
                 changed = true;
             }
+        } else if pointer_pos.map(|p| track_rect.expand(20.0).contains(p)).unwrap_or(true) {
+            *value = !*value;
+            changed = true;
         }
+        st.down = false;
         st.dragging = false;
         st.press_x = 0.0;
     }
 
-    if resp.clicked() {
-        *value = !*value;
-        changed = true;
-    }
-
-    let dragging_now = st.dragging && btn_down;
-
+    let perf = glass::perf_mode();
     let dt = ui.input(|i| i.stable_dt).min(0.05);
-    let target_pos = if dragging_now {
+    let gp = glass::params();
+
+    let base_h = (track_rect.height() - 3.0).max(8.0);
+    let knob_w = (base_h * gp.sw_thumb_w).clamp(base_h, (track_rect.width() - 5.0).max(base_h));
+    let inset = knob_w * 0.5 + 1.5;
+    let min_cx = track_rect.left() + inset;
+    let max_cx = (track_rect.right() - inset).max(min_cx);
+
+    let target_pos = if st.down && st.dragging {
         let px = pointer_x.unwrap_or(track_rect.center().x);
-        let raw = (px - track_rect.left()) / track_rect.width().max(1.0);
+        let raw = (px - min_cx) / (max_cx - min_cx).max(1.0);
         if raw < 0.0 {
             raw * 0.25
         } else if raw > 1.0 {
@@ -162,89 +202,106 @@ fn toggle_at(ui: &mut egui::Ui, track_rect: Rect, id: egui::Id, value: &mut bool
         } else {
             raw
         }
-        .clamp(-0.08, 1.08)
+        .clamp(-0.10, 1.10)
     } else if *value {
         1.0
     } else {
         0.0
     };
 
-    if dragging_now {
-        step_spring(&mut st.pos, &mut st.vel, target_pos, 850.0, 46.0, dt);
+    if perf {
+        st.pos = target_pos.clamp(0.0, 1.0);
+        st.vel = 0.0;
+        st.press = 0.0;
+        st.press_vel = 0.0;
     } else {
-        step_spring(&mut st.pos, &mut st.vel, target_pos, 500.0, 27.0, dt);
+        if st.down && st.dragging {
+            step_spring(&mut st.pos, &mut st.vel, target_pos, 900.0, 50.0, dt);
+        } else {
+            step_spring(&mut st.pos, &mut st.vel, target_pos, 520.0, 31.0, dt);
+        }
+        let pk = 360.0f32;
+        let pc = if st.down {
+            2.0 * pk.sqrt() * 1.08
+        } else {
+            2.0 * pk.sqrt() * 1.24
+        };
+        step_spring(&mut st.press, &mut st.press_vel, if st.down { 1.0 } else { 0.0 }, pk, pc, dt);
+        if st.press < 0.0 {
+            st.press = 0.0;
+        }
     }
-    step_spring(
-        &mut st.press,
-        &mut st.press_vel,
-        if pressed_here { 1.0 } else { 0.0 },
-        440.0,
-        28.0,
-        dt,
-    );
 
     let pos_anim = st.pos.clamp(-0.06, 1.06);
     let color_t = smooth01((st.pos.clamp(0.0, 1.0) - 0.1) / 0.8);
-    let off_col = Color32::from_rgb(56, 58, 64);
+    let off_col = Color32::from_rgb(60, 62, 70);
     let track_col = lerp_color(off_col, accent(), color_t);
     let painter = ui.painter();
-    let track_rad = track_rect.height() * 0.5;
+    let ppp = ui.ctx().pixels_per_point().max(0.25);
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let ty0 = snap(track_rect.top());
+    let ty1 = (snap(track_rect.bottom())).max(ty0 + 1.0);
+    let track_draw = Rect::from_min_max(pos2(track_rect.left(), ty0), pos2(track_rect.right(), ty1));
+    let track_rad = track_draw.height() * 0.5;
 
-    painter.rect_filled(track_rect, track_rad, track_col);
+    painter.rect_filled(track_draw, track_rad, track_col);
     painter.rect_stroke(
-        track_rect,
+        track_draw,
         track_rad,
         Stroke::new(1.0, Color32::from_white_alpha(if *value { 22 } else { 14 })),
         egui::StrokeKind::Inside,
     );
 
-    let press_c = st.press.clamp(0.0, 1.25);
-    let base_d = (track_rect.height() - 3.0).max(8.0);
-    let inset = base_d * 0.5 + 1.5;
-    let min_cx = track_rect.left() + inset;
-    let max_cx = track_rect.right() - inset;
+    let press_c = st.press.clamp(0.0, 1.2);
     let cx = if max_cx > min_cx {
         lerp_f(min_cx, max_cx, pos_anim)
     } else {
         track_rect.center().x
     };
-    let cy = track_rect.center().y;
+    let cy = track_draw.center().y;
 
-    let lens_d = base_d * (1.0 + 0.30 * press_c);
-    let lens_rect = Rect::from_center_size(pos2(cx, cy), Vec2::splat(lens_d));
-    let solid_d = base_d * (1.0 + 0.30 * press_c * 0.92);
-    let solid_rect = Rect::from_center_size(pos2(cx, cy), Vec2::splat(solid_d));
+    let s_factor = gp.sw_lens_scale.clamp(0.8, 1.9);
+    let target_lens_h = (track_rect.height() * (1.0 + 0.34 * s_factor)).min(track_rect.height() * 1.85);
+    let base_lens_w = (knob_w * 1.85).max(track_rect.width() * 0.95);
+    let target_lens_w = (base_lens_w * (0.72 + 0.28 * s_factor)).min(track_rect.width() * 1.45);
+    let lens_w = lerp_f(knob_w, target_lens_w, press_c);
+    let lens_h = lerp_f(base_h, target_lens_h, press_c);
+
+    let solid_alpha = 1.0 - smooth01(press_c / 0.55);
+    let solid_w = lerp_f(knob_w, knob_w * 1.14, press_c);
+    let solid_h = lerp_f(base_h, base_h * 1.06, press_c);
+    let solid_rect = Rect::from_center_size(pos2(cx, cy), Vec2::new(solid_w, solid_h));
+    paint_solid_thumb(painter, solid_rect, solid_alpha, 1.0);
 
     let glass_on = glass::is_enabled();
-    let solid_alpha = if glass_on { (1.0 - press_c * 1.25).clamp(0.0, 1.0) } else { 1.0 };
-    paint_solid_thumb(painter, solid_rect, solid_alpha);
-
-    if glass_on {
+    let lens_alpha = smooth01((press_c - 0.06) / 0.34);
+    if glass_on && lens_alpha > 0.01 {
+        let lens_rect = Rect::from_center_size(pos2(cx, cy), Vec2::new(lens_w, lens_h));
         let scene = glass::chip_scene(
             ui.visuals().panel_fill,
             [Some(GlassChip {
-                rect: track_rect,
+                rect: track_draw,
                 radius: track_rad,
                 color: track_col,
             }), None],
         );
-        paint_lens_thumb(ui, lens_rect, &scene, id, (press_c * 1.2).clamp(0.0, 1.0));
+        paint_lens_thumb(ui, lens_rect, &scene, id, lens_alpha, clip_limit);
     }
 
-    let active_anim = pressed_here
-        || dragging_now
-        || (st.pos - if *value { 1.0 } else { 0.0 }).abs() > 0.001
-        || st.vel.abs() > 0.01
-        || st.press.abs() > 0.002
-        || st.press_vel.abs() > 0.02;
+    let active_anim = !perf
+        && (st.down
+            || (st.pos - if *value { 1.0 } else { 0.0 }).abs() > 0.001
+            || st.vel.abs() > 0.01
+            || st.press.abs() > 0.001
+            || st.press_vel.abs() > 0.02);
     if active_anim {
         ui.ctx().request_repaint();
     }
 
     ui.ctx().data_mut(|d| d.insert_temp(id, st));
 
-    if !tip.is_empty() && resp.hovered() && !dragging_now {
-        resp.on_hover_text(tip);
+    if !tip.is_empty() && !st.down && !st.dragging {
+        resp.sl_tip(tip);
     }
 
     changed
@@ -257,13 +314,26 @@ pub fn ios_toggle_row(
     tip: &str,
     value: &mut bool,
 ) -> bool {
+    ios_toggle_row_opts(ui, id, label, tip, value, None)
+}
+
+pub fn ios_toggle_row_opts(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    label: &str,
+    tip: &str,
+    value: &mut bool,
+    clip_limit: Option<Rect>,
+) -> bool {
     let avail_w = ui.available_width();
     let row_h = 26.0;
     let (row_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, row_h), Sense::hover());
-    let tw = 44.0;
+    let tw = 48.0;
     let th = 20.0;
+    let ppp = ui.ctx().pixels_per_point().max(0.25);
+    let cy = ((row_rect.center().y * ppp).round()) / ppp;
     let track_rect = Rect::from_center_size(
-        pos2(row_rect.right() - tw * 0.5, row_rect.center().y),
+        pos2(row_rect.right() - tw * 0.5 - 2.0, cy),
         Vec2::new(tw, th),
     );
     let label_rect = Rect::from_min_max(
@@ -277,44 +347,7 @@ pub fn ios_toggle_row(
         FontId::proportional(12.0),
         INK,
     );
-    toggle_at(ui, track_rect, id, value, tip)
-}
-
-pub fn ios_toggle_centered(
-    ui: &mut egui::Ui,
-    id: egui::Id,
-    label: &str,
-    tip: &str,
-    width: f32,
-    value: &mut bool,
-) -> bool {
-    let avail = ui.available_rect_before_wrap();
-    let row_rect = Rect::from_min_size(
-        pos2(avail.center().x - width * 0.5, avail.top()),
-        Vec2::new(width, 26.0),
-    );
-    ui.allocate_rect(row_rect, Sense::hover());
-
-    let tw = 44.0;
-    let th = 20.0;
-    let font = FontId::proportional(12.0);
-    let tw_text = ui.painter().layout_no_wrap(label.to_string(), font.clone(), INK).size().x;
-    let gap = 12.0;
-    let group_w = tw_text + gap + tw;
-    let gx = row_rect.center().x - group_w * 0.5;
-
-    let track_rect = Rect::from_min_size(
-        pos2(gx + tw_text + gap, row_rect.center().y - th * 0.5),
-        Vec2::new(tw, th),
-    );
-    ui.painter().text(
-        pos2(gx, row_rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        font,
-        INK,
-    );
-    toggle_at(ui, track_rect, id, value, tip)
+    toggle_at(ui, track_rect, id, value, tip, clip_limit)
 }
 
 pub fn ios_slider_at(
@@ -325,27 +358,34 @@ pub fn ios_slider_at(
     min: f32,
     max: f32,
     decimals: usize,
+    opts: SliderOpts,
 ) -> bool {
     if max <= min {
         return false;
     }
-    let val_col_w = 50.0;
-    let gap_val = 10.0;
-    let track_left = area.left() + 9.0;
+    let gp = glass::params();
+    let val_col_w = 56.0f32;
+    let gap_val = 8.0f32;
+    let track_left = area.left() + 2.0;
     let track_right = (area.right() - val_col_w - gap_val).max(track_left + 20.0);
-    let track_w = (track_right - track_left).max(1.0);
-    let track_h = 4.4f32;
-    let track_rect = Rect::from_min_max(
-        pos2(track_left, area.center().y - track_h * 0.5),
-        pos2(track_right, area.center().y + track_h * 0.5),
-    );
-    let track_rad = track_h * 0.5;
+    let base_kw = gp.sl_knob_w.clamp(14.0, 40.0);
+    let min_cx = track_left + base_kw * 0.5;
+    let max_cx = (track_right - base_kw * 0.5).max(min_cx);
+
+    let ppp = ui.ctx().pixels_per_point().max(0.25);
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let track_h = gp.slider_track_h.clamp(2.5, 8.0);
+    let track_cy = snap(area.center().y);
+    let track_y0 = snap(track_cy - track_h * 0.5);
+    let track_y1 = (track_y0 + (track_h * ppp).round() / ppp).max(track_y0 + 1.0);
+    let track_rect = Rect::from_min_max(pos2(track_left, track_y0), pos2(track_right, track_y1));
+    let track_rad = track_rect.height() * 0.5;
 
     let hit_rect = Rect::from_min_max(
         pos2(area.left(), area.top()),
-        pos2(track_right, area.bottom()),
+        pos2(track_right + gp.sl_knob_w * 0.5, area.bottom()),
     );
-    let sresp = ui.interact(hit_rect, id.with("hit"), Sense::click_and_drag());
+    let sresp = ui.interact(area, id.with("hit"), Sense::click_and_drag());
 
     let mut st = ui.ctx().data(|d| d.get_temp::<SliderState>(id)).unwrap_or_default();
     if !st.init {
@@ -353,33 +393,43 @@ pub fn ios_slider_at(
         st.disp = *val;
     }
 
-    let (btn_down, pointer_pos) = ui.input(|i| {
+    let (btn_down, pointer_pos, press_origin) = ui.input(|i| {
         (
             i.pointer.button_down(egui::PointerButton::Primary),
             i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+            i.pointer.press_origin(),
         )
     });
-    let pressed_on_slider_now = btn_down && sresp.hovered();
     let mut changed = false;
 
     let value_to_t = |v: f32| ((v - min) / (max - min)).clamp(0.0, 1.0);
+    let round_val = |v: f32| -> f32 {
+        let factor = 10f32.powi(decimals as i32);
+        ((v * factor).round() / factor).clamp(min, max)
+    };
     let x_to_value = |x: f32| {
-        let t = ((x - track_left) / track_w).clamp(0.0, 1.0);
+        let t = ((x - min_cx) / (max_cx - min_cx).max(1.0)).clamp(0.0, 1.0);
         min + t * (max - min)
     };
 
     if !btn_down {
+        st.down = false;
         st.dragging = false;
     } else {
-        if !st.dragging && pressed_on_slider_now {
+        if !st.down && press_origin.map(|po| hit_rect.contains(po)).unwrap_or(false) {
+            st.down = true;
             st.dragging = true;
+            if let Some(po) = press_origin {
+                let nv = round_val(x_to_value(po.x));
+                if (nv - *val).abs() > 1e-6 {
+                    *val = nv;
+                    changed = true;
+                }
+            }
         }
-        if st.dragging {
+        if st.down && st.dragging {
             if let Some(pp) = pointer_pos {
-                let mut nv = x_to_value(pp.x);
-                let factor = 10f32.powi(decimals as i32);
-                nv = (nv * factor).round() / factor;
-                nv = nv.clamp(min, max);
+                let nv = round_val(x_to_value(pp.x));
                 if (nv - *val).abs() > 1e-6 {
                     *val = nv;
                     changed = true;
@@ -388,56 +438,74 @@ pub fn ios_slider_at(
         }
     }
 
-    let dt = ui.input(|i| i.stable_dt).min(0.05).max(0.0005);
-    if st.dragging {
-        step_spring(&mut st.disp, &mut st.disp_vel, *val, 2400.0, 75.0, dt);
-    } else {
-        step_spring(&mut st.disp, &mut st.disp_vel, *val, 720.0, 36.0, dt);
-        st.disp_vel = st.disp_vel.min(500.0).max(-500.0);
+    if sresp.double_clicked() {
+        let dv = round_val(opts.default_val);
+        if (*val - dv).abs() > 1e-6 {
+            *val = dv;
+            changed = true;
+        }
+        st.dragging = false;
+        st.down = false;
     }
 
-    let active_press = st.dragging || pressed_on_slider_now;
-    step_spring(
-        &mut st.press,
-        &mut st.press_vel,
-        if active_press { 1.0 } else { 0.0 },
-        460.0,
-        28.0,
-        dt,
-    );
+    let perf = glass::perf_mode();
+    let dt = ui.input(|i| i.stable_dt).min(0.05).max(0.0005);
+    if perf {
+        st.disp = *val;
+        st.disp_vel = 0.0;
+        st.press = 0.0;
+        st.press_vel = 0.0;
+    } else {
+        if st.dragging {
+            step_spring(&mut st.disp, &mut st.disp_vel, *val, 2600.0, 85.0, dt);
+        } else {
+            step_spring(&mut st.disp, &mut st.disp_vel, *val, 780.0, 40.0, dt);
+            st.disp_vel = st.disp_vel.min(500.0).max(-500.0);
+        }
+        let pk = 380.0f32;
+        let pc = if st.down {
+            2.0 * pk.sqrt() * 1.10
+        } else {
+            2.0 * pk.sqrt() * 1.25
+        };
+        step_spring(&mut st.press, &mut st.press_vel, if st.down { 1.0 } else { 0.0 }, pk, pc, dt);
+        if st.press < 0.0 {
+            st.press = 0.0;
+        }
+    }
 
     let disp_t = value_to_t(st.disp);
-    let draw_cx = lerp_f(track_left, track_right, disp_t);
+    let draw_cx = lerp_f(min_cx, max_cx, disp_t);
 
     let painter = ui.painter();
-    let rail_bg = Color32::from_rgb(58, 60, 68);
+    let rail_bg = Color32::from_rgb(80, 82, 92);
     painter.rect_filled(track_rect, track_rad, rail_bg);
 
     let fill_right = draw_cx.max(track_left);
-    if fill_right > track_left + 0.4 {
-        let fill_rect = Rect::from_min_max(
-            track_rect.min,
-            pos2(fill_right.min(track_right), track_rect.max.y),
-        );
-        painter.rect_filled(fill_rect, track_rad, accent());
+    let fill_w = (fill_right.min(track_right) - track_left).max(0.0);
+    if fill_w > 0.35 {
+        let fill_rect = Rect::from_min_max(track_rect.min, pos2((track_left + fill_w).min(track_right), track_rect.max.y));
+        let frad = track_rad.min(fill_rect.width() * 0.5);
+        painter.rect_filled(fill_rect, frad, accent());
     }
 
-    let press_c = st.press.clamp(0.0, 1.25);
-    let scale = 1.0 + 0.20 * press_c;
-    let bw = 23.0 * scale;
-    let bh = 13.0 * scale;
+    let press_c = st.press.clamp(0.0, 1.2);
+    let scale = 1.0 + (gp.sl_knob_scale.clamp(1.0, 2.2) - 1.0) * press_c;
+    let bh = gp.sl_knob_h.clamp(8.0, 24.0) * scale;
+    let bw = (gp.sl_knob_w.clamp(14.0, 40.0) * scale).max(bh * 1.5);
 
     let thumb_rect = Rect::from_center_size(pos2(draw_cx, track_rect.center().y), Vec2::new(bw, bh));
 
     let glass_on = glass::is_enabled();
-    let solid_alpha = if glass_on { (1.0 - press_c * 1.25).clamp(0.0, 1.0) } else { 1.0 };
-    paint_solid_thumb(painter, thumb_rect, solid_alpha);
+    let solid_alpha = 1.0 - smooth01(press_c / 0.55);
+    paint_solid_thumb(painter, thumb_rect, solid_alpha, 0.84);
 
-    if glass_on {
-        let fill_chip = if fill_right > track_left + 0.5 {
+    let lens_alpha = smooth01((press_c - 0.06) / 0.34);
+    if glass_on && lens_alpha > 0.01 {
+        let fill_chip = if fill_w > 0.3 {
             let fr = Rect::from_min_max(
                 track_rect.min,
-                pos2(fill_right.min(track_right), track_rect.max.y),
+                pos2((track_left + fill_w).min(track_right), track_rect.max.y),
             );
             Some(GlassChip {
                 rect: fr,
@@ -448,7 +516,7 @@ pub fn ios_slider_at(
             None
         };
         let scene = glass::chip_scene(
-            ui.visuals().panel_fill,
+            Color32::from_rgb(28, 29, 35),
             [
                 Some(GlassChip {
                     rect: track_rect,
@@ -458,35 +526,41 @@ pub fn ios_slider_at(
                 fill_chip,
             ],
         );
-        paint_lens_thumb(ui, thumb_rect, &scene, id, (press_c * 1.2).clamp(0.0, 1.0));
+        paint_lens_thumb(ui, thumb_rect, &scene, id, lens_alpha, opts.clip_limit);
     }
 
     let val_rect = Rect::from_min_max(
-        pos2(track_right + gap_val, area.center().y - 10.0),
-        pos2(track_right + gap_val + val_col_w, area.center().y + 10.0),
+        pos2(track_right + gap_val, area.center().y - 11.0),
+        pos2(track_right + gap_val + val_col_w, area.center().y + 11.0),
     );
-    painter.rect_filled(val_rect, 7.0, Color32::from_rgb(35, 36, 42));
-    painter.rect_stroke(
-        val_rect,
-        7.0,
-        Stroke::new(1.0, Color32::from_white_alpha(10)),
-        egui::StrokeKind::Inside,
-    );
+    painter.rect_filled(val_rect, 6.0, Color32::from_rgb(32, 33, 40));
+    let text = if opts.plus {
+        format!("{:+.*}{}", decimals, *val, opts.suffix)
+    } else {
+        format!("{:.*}{}", decimals, *val, opts.suffix)
+    };
+    let vw = painter.layout_no_wrap(text.clone(), FontId::proportional(11.0), INK).size().x;
+    let vfs = if vw > val_rect.width() - 6.0 {
+        (11.0 * (val_rect.width() - 6.0) / vw).max(8.0)
+    } else {
+        11.0
+    };
     painter.text(
         val_rect.center(),
         egui::Align2::CENTER_CENTER,
-        format!("{:.*}", decimals, *val),
-        FontId::proportional(11.0),
+        text,
+        FontId::proportional(vfs),
         INK,
     );
 
     ui.ctx().data_mut(|d| d.insert_temp(id, st));
 
-    if st.dragging
-        || (st.disp - *val).abs() > (max - min) * 0.0002
-        || st.disp_vel.abs() > (max - min) * 0.01
-        || st.press.abs() > 0.003
-        || st.press_vel.abs() > 0.02
+    if !perf
+        && (st.down
+            || (st.disp - *val).abs() > (max - min) * 0.0002
+            || st.disp_vel.abs() > (max - min) * 0.01
+            || st.press.abs() > 0.002
+            || st.press_vel.abs() > 0.02)
     {
         ui.ctx().request_repaint();
     }

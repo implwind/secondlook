@@ -1,5 +1,6 @@
 use crate::analysis::{INK, accent, accent_ink_for};
 use crate::glass;
+use crate::tips::SlTip;
 use crate::settings::GlassParams;
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Stroke, pos2, vec2};
 
@@ -225,7 +226,14 @@ pub fn show_seg_selector(
     };
 
     let dt = ui.input(|i| i.stable_dt).min(0.05);
-    if morph.dragging {
+    if glass::perf_mode() {
+        morph.anchor = target_cx;
+        morph.trail = target_cx;
+        morph.half_w = target_half_w;
+        morph.anchor_vel = 0.0;
+        morph.trail_vel = 0.0;
+        morph.half_w_vel = 0.0;
+    } else if morph.dragging {
         let ka = (params.seg_spring * 3.2).max(100.0);
         let ca = (params.seg_damping * 1.9).max(ka.sqrt() * 1.55);
         let kt = (params.seg_spring * 1.15).max(60.0);
@@ -249,14 +257,16 @@ pub fn show_seg_selector(
     } else {
         (params.seg_spring * 1.4, params.seg_damping * 1.1)
     };
-    step_spring(
-        &mut morph.half_w,
-        &mut morph.half_w_vel,
-        hw_target,
-        hw_k,
-        hw_c,
-        dt,
-    );
+    if !glass::perf_mode() {
+        step_spring(
+            &mut morph.half_w,
+            &mut morph.half_w_vel,
+            hw_target,
+            hw_k,
+            hw_c,
+            dt,
+        );
+    }
 
     let moving = morph.dragging
         || (morph.anchor - target_cx).abs() > 0.04
@@ -269,7 +279,7 @@ pub fn show_seg_selector(
         ui.ctx().request_repaint();
     }
 
-    let stretch_k = params.seg_stretch;
+    let stretch_k = if glass::perf_mode() { 0.0 } else { params.seg_stretch };
     let offset = morph.anchor - morph.trail;
     let draw_center = morph.anchor - offset * 0.5 * stretch_k;
     let draw_hw = (morph.half_w + offset.abs() * 0.5 * stretch_k)
@@ -314,11 +324,15 @@ pub fn show_seg_selector(
     if glass_on {
         let over = glass::ShapeOverrides {
             radius: Some(pill_radius),
+            tint: Some([ac.r(), ac.g(), ac.b()]),
+            tint_alpha: Some(0.84),
+            rim_alpha: Some((params.rim_alpha + 0.08).min(0.85)),
             ..glass::ShapeOverrides::default()
         };
+        let pill_scene = glass::chip_scene(ac, [None, None]);
         painter.add(glass::make_shape_over(
             pill_rect,
-            None,
+            Some(&pill_scene),
             id.with("pill_glass"),
             1.0,
             over,
@@ -327,39 +341,32 @@ pub fn show_seg_selector(
         painter.rect_filled(pill_rect, pill_radius, ac);
     }
 
-    let text_clip = Rect::from_min_max(
-        pos2(pill_rect.left() + draw_h * 0.22, track_rect.top()),
-        pos2(pill_rect.right() - draw_h * 0.22, track_rect.bottom()),
-    );
 
     let (base_col, over_col) = if glass_on {
-        (
-            Color32::from_rgb(188, 191, 201),
-            Color32::from_rgb(255, 255, 255),
-        )
+        (Color32::from_rgb(198, 200, 210), accent_ink_for(ac))
     } else {
         (INK, accent_ink_for(ac))
     };
-
     for i in 0..3 {
-        let g = &galleys[i];
-        let pos = pos2(
-            rects[i].center().x - g.size().x * 0.5,
-            rects[i].center().y - g.size().y * 0.5,
+        let center = pos2(rects[i].center().x, rects[i].center().y);
+        crate::glass_widgets::paint_pill_split_text(
+            &painter,
+            center,
+            labels[i],
+            font.clone(),
+            base_col,
+            over_col,
+            pill_rect,
+            track_rect,
+            track_rect,
         );
-        painter.add(egui::Shape::galley(pos, g.clone(), base_col));
-        if text_clip.width() > 1.0 {
-            painter
-                .with_clip_rect(text_clip)
-                .add(egui::Shape::galley(pos, g.clone(), over_col));
-        }
     }
 
     if !morph.dragging && track_resp.hovered() {
         if let Some(hp) = pointer_pos {
             let hi = x_to_t(hp.x, &centers).round().clamp(0.0, 2.0) as usize;
             if !tips[hi].is_empty() {
-                track_resp.clone().on_hover_text(tips[hi]);
+                track_resp.clone().sl_tip(tips[hi]);
             }
         }
     }

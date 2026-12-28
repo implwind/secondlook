@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::settings::GlassParams;
@@ -30,6 +30,7 @@ struct Uniforms {
     chip1_rect: vec4<f32>,
     chip1_col: vec4<f32>,
     fx: vec4<f32>,
+    color_adj: vec4<f32>,
 };
 
 @group(0) @binding(0) var tex0: texture_2d<f32>;
@@ -67,8 +68,9 @@ fn linear_from_gamma_rgb(srgb: vec3<f32>) -> vec3<f32> {
 }
 
 fn sd_round_box(p: vec2<f32>, half_size: vec2<f32>, r: f32) -> f32 {
-    let rr = min(r, min(half_size.x, half_size.y));
-    let b = max(half_size - vec2<f32>(rr), vec2<f32>(0.0));
+    let hs = max(half_size, vec2<f32>(0.5));
+    let rr = clamp(r, 0.0, min(hs.x, hs.y));
+    let b = max(hs - vec2<f32>(rr), vec2<f32>(0.0));
     let q = abs(p) - b;
     return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - rr;
 }
@@ -98,13 +100,6 @@ fn sample_scene(q: vec2<f32>) -> vec3<f32> {
             }
         }
     }
-    if u.divider.z > 0.5 {
-        let dx = abs(q.x - u.divider.x);
-        let dark = 1.0 - smoothstep(0.8, 2.1, dx);
-        let white_l = 1.0 - smoothstep(0.3, 0.95, dx);
-        col = mix(col, vec3<f32>(0.0), dark * 0.47);
-        col = mix(col, vec3<f32>(1.0), white_l * u.divider.y);
-    }
     if u.chip0_rect.z > u.chip0_rect.x + 0.01 && u.chip0_rect.w > u.chip0_rect.y + 0.01 {
         let hs0 = (u.chip0_rect.zw - u.chip0_rect.xy) * 0.5;
         let d0 = sd_round_box(q - (u.chip0_rect.xy + u.chip0_rect.zw) * 0.5, hs0, min(u.chip0_col.w, min(hs0.x, hs0.y)));
@@ -125,53 +120,41 @@ fn sat_boost(c: vec3<f32>, sat: f32) -> vec3<f32> {
     return clamp(mix(vec3<f32>(luma), c, sat), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn vibrance_boost(c: vec3<f32>, vib: f32) -> vec3<f32> {
+    let luma = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let mx = max(c.r, max(c.g, c.b));
+    let mn = min(c.r, min(c.g, c.b));
+    var s = 0.0;
+    if mx > 0.0001 {
+        s = (mx - mn) / mx;
+    }
+    let factor = 1.0 + (vib - 1.0) * (1.0 - s);
+    return clamp(mix(vec3<f32>(luma), c, factor), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 fn ign(p: vec2<f32>) -> f32 {
     return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    if u.fx.x > 0.5 {
+    if u.fx.x > 1.5 {
         let amt = clamp(u.fx.y, 0.0, 1.0);
-        let br = max(u.fx.z, 0.0) * amt;
-        let n = 28u;
-        let nf = f32(n);
-        let rot = ign(floor(in.pos_pt * 0.5)) * 6.2831853;
-        let cr = cos(rot);
-        let sr = sin(rot);
-        var acc = vec3<f32>(0.0);
-        var pmask = 0.0;
-        for (var i = 0u; i < n; i = i + 1u) {
-            let fi = f32(i) + 0.5;
-            let rr = sqrt(fi / nf) * br;
-            let a = f32(i) * 2.39996323;
-            let ox = cos(a) * rr;
-            let oy = sin(a) * rr;
-            let off = vec2<f32>(ox * cr - oy * sr, ox * sr + oy * cr);
-            let q = in.pos_pt + off;
-            acc = acc + sample_scene(q);
-            if u.misc.y > 0.5 {
-                let in0 = q.x >= u.l0_vis.x && q.x <= u.l0_vis.z && q.y >= u.l0_vis.y && q.y <= u.l0_vis.w;
-                let in1 = q.x >= u.l1_vis.x && q.x <= u.l1_vis.z && q.y >= u.l1_vis.y && q.y <= u.l1_vis.w;
-                if in0 || in1 {
-                    pmask = pmask + 1.0;
-                }
-            }
+        if amt <= 0.002 {
+            return vec4<f32>(0.0);
         }
-        var col = acc / nf;
-        let m = pmask / nf;
+        let uv = clamp(in.pos_pt / max(u.screen.xy, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
+        let c_soft = textureSampleLevel(tex0, tex_sampler, uv, 0.0).rgb;
+        let c_heavy = textureSampleLevel(tex1, tex_sampler, uv, 0.0).rgb;
+        let m = smoothstep(0.05, 0.95, amt);
+        var col = mix(c_soft, c_heavy, m);
         let luma = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));
-        col = mix(col, vec3<f32>(luma), 0.88 * amt);
-        col = col * (1.0 - 0.50 * amt);
-
+        col = mix(col, vec3<f32>(luma), 0.82 * amt);
+        col = col * (1.0 - 0.44 * amt);
         if u.misc.z > 0.5 {
             col = linear_from_gamma_rgb(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)));
         }
-
-        let w_photo = m * amt;
-        let dim_rest = u.fx.w * amt;
-        let out_a = clamp(w_photo + (1.0 - w_photo) * dim_rest, 0.0, 1.0);
-        return vec4<f32>(col * w_photo, out_a);
+        return vec4<f32>(col * amt, amt);
     }
 
     let center = (u.rect.xy + u.rect.zw) * 0.5;
@@ -180,19 +163,22 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let p = in.pos_pt - center;
 
     let d = sd_round_box(p, half_size, radius);
+    let aa = max(fwidth(d), 1.0);
     let grad = sdf_grad(p, half_size, radius);
 
-    let coverage = 1.0 - smoothstep(-0.55, 0.55, d);
+    let coverage = 1.0 - smoothstep(-0.5 * aa, 0.5 * aa, d);
 
     let shadow_strength = u.style.w;
     var shadow_alpha = 0.0;
     if shadow_strength > 0.001 {
         let s_blur = max(u.shadow_p.x, 0.5);
         let s_off = u.shadow_p.y;
-        let s_spread = max(u.shadow_p.z, 12.0);
+        let s_spread = max(u.shadow_p.z, 8.0);
         let d_sh = sd_round_box(p - vec2<f32>(0.0, s_off), half_size, radius);
         let outside = max(d_sh, 0.0);
-        shadow_alpha = shadow_strength * exp(-outside / s_blur) * (1.0 - smoothstep(s_spread - 10.0, s_spread, outside));
+        let t = clamp(outside / s_spread, 0.0, 1.0);
+        let fade = (1.0 - t) * (1.0 - t) * (1.0 + 2.0 * t);
+        shadow_alpha = shadow_strength * fade * exp(-outside / max(s_blur * 2.6, 2.0));
     }
 
     let opacity = clamp(u.style.z, 0.0, 1.0);
@@ -234,6 +220,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
         var bg = acc / nf;
         bg = sat_boost(bg, u.style.y);
+        bg = vibrance_boost(bg, u.color_adj.x);
+        bg = clamp((bg - vec3<f32>(0.42)) * u.color_adj.y + vec3<f32>(0.42), vec3<f32>(0.0), vec3<f32>(1.0));
         bg = clamp(bg * u.base_bg.w, vec3<f32>(0.0), vec3<f32>(1.0));
 
         let tint = u.tint;
@@ -246,18 +234,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
         let t_edge = max(-d, 0.0);
         let spec_env = pow(up_lit, 2.0) * 0.8 + 0.2 * pow(down_lit, 2.0);
-        let sx = (t_edge - u.spec.x) / max(u.spec.y, 0.05);
+        let sx = (t_edge - u.spec.x) / max(u.spec.y, aa * 0.9);
         let spec_val = exp(-sx * sx) * spec_env * u.style.x;
         glass_rgb = glass_rgb * (1.0 - spec_val * 0.25) + vec3<f32>(spec_val);
 
-        let shade_x = (t_edge - 1.6) / 3.8;
+        let shade_x = (t_edge - 1.6) / max(3.8, aa);
         let inner_shade = exp(-shade_x * shade_x) * pow(down_lit, 1.4) * u.spec.z;
         glass_rgb = glass_rgb * (1.0 - inner_shade);
 
         let rim_base = u.misc.x;
         let rim_bright = rim_base * (0.45 + 0.55 * clamp(0.5 + 0.5 * ndl, 0.0, 1.0));
-        let rw = max(u.spec.w, 0.15);
-        let rim_alpha = (1.0 - smoothstep(rw * 0.35, rw * 1.35, abs(d + rw * 0.8))) * rim_bright;
+        let rw = max(u.spec.w, 0.75);
+        let rim_alpha = (1.0 - smoothstep(rw * 0.3, rw * 0.3 + aa, abs(d + rw * 0.85))) * rim_bright;
         glass_rgb = mix(glass_rgb, vec3<f32>(1.0), rim_alpha);
 
         let rel_y = clamp((in.pos_pt.y - u.rect.y) / max(u.rect.w - u.rect.y, 1.0), 0.0, 1.0);
@@ -270,8 +258,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         out_rgb = linear_from_gamma_rgb(clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
     }
 
-    let out_a = mix(shadow_alpha, 1.0, coverage) * opacity;
-    let premul_rgb = out_rgb * (coverage * opacity);
+    let a_glass = coverage * opacity;
+    let a_shadow = shadow_alpha * (1.0 - coverage) * opacity;
+    let out_a = a_glass + a_shadow * (1.0 - a_glass);
+    if out_a <= 0.0004 {
+        return vec4<f32>(0.0);
+    }
+    let premul_rgb = out_rgb * a_glass;
     return vec4<f32>(premul_rgb, out_a);
 }
 "#;
@@ -301,6 +294,7 @@ struct GlassUniforms {
     chip1_rect: [f32; 4],
     chip1_col: [f32; 4],
     fx: [f32; 4],
+    color_adj: [f32; 4],
 }
 
 impl GlassUniforms {
@@ -335,12 +329,23 @@ pub struct GlassShared {
 
 static SHARED: OnceLock<Arc<GlassShared>> = OnceLock::new();
 static LIVE_PARAMS: OnceLock<RwLock<GlassParams>> = OnceLock::new();
+static PERF_MODE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_perf_mode(on: bool) {
+    PERF_MODE.store(on, Ordering::Relaxed);
+}
+
+pub fn perf_mode() -> bool {
+    PERF_MODE.load(Ordering::Relaxed)
+}
 
 pub fn sync_params(p: &GlassParams) {
+    let mut q = *p;
+    q.sanitize();
     if let Some(lock) = LIVE_PARAMS.get() {
-        *lock.write().unwrap_or_else(|e| e.into_inner()) = *p;
+        *lock.write().unwrap_or_else(|e| e.into_inner()) = q;
     } else {
-        let _ = LIVE_PARAMS.set(RwLock::new(*p));
+        let _ = LIVE_PARAMS.set(RwLock::new(q));
     }
 }
 
@@ -351,8 +356,16 @@ fn current_params() -> GlassParams {
     }
 }
 
+pub fn params() -> GlassParams {
+    current_params()
+}
+
+pub fn radius() -> f32 {
+    current_params().radius
+}
+
 pub fn is_enabled() -> bool {
-    is_available() && current_params().enabled
+    is_available() && current_params().enabled && !perf_mode()
 }
 
 pub fn init(render_state: &eframe::egui_wgpu::RenderState) {
@@ -458,8 +471,8 @@ pub fn init(render_state: &eframe::egui_wgpu::RenderState) {
                         operation: wgpu::BlendOperation::Add,
                     },
                     alpha: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
-                        dst_factor: wgpu::BlendFactor::One,
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
                         operation: wgpu::BlendOperation::Add,
                     },
                 }),
@@ -617,7 +630,6 @@ pub struct GlassScene {
     pub base_bg: Color32,
     pub layer0: Option<GlassLayer>,
     pub layer1: Option<GlassLayer>,
-    pub divider_x: Option<f32>,
     pub chips: [Option<GlassChip>; 2],
 }
 
@@ -627,7 +639,6 @@ impl Default for GlassScene {
             base_bg: Color32::from_rgb(20, 21, 25),
             layer0: None,
             layer1: None,
-            divider_x: None,
             chips: [None, None],
         }
     }
@@ -659,6 +670,7 @@ struct GlassCallback {
     params_bg: wgpu::BindGroup,
     uniforms: GlassUniforms,
     outer_rect: Rect,
+    clip_limit: Rect,
 }
 
 impl egui_wgpu::CallbackTrait for GlassCallback {
@@ -668,7 +680,7 @@ impl egui_wgpu::CallbackTrait for GlassCallback {
         render_pass: &mut wgpu::RenderPass<'static>,
         _callback_resources: &egui_wgpu::CallbackResources,
     ) {
-        let clip = info.clip_rect.intersect(self.outer_rect);
+        let clip = self.clip_limit.intersect(self.outer_rect);
         let ppp = info.pixels_per_point;
         let x0 = (clip.min.x * ppp).floor().max(0.0);
         let y0 = (clip.min.y * ppp).floor().max(0.0);
@@ -739,37 +751,68 @@ pub fn make_shape_over(
     opacity: f32,
     over: ShapeOverrides,
 ) -> Shape {
-    make_shape_impl(rect, scene, id, opacity, over, [0.0; 4], true)
+    make_shape_over_clipped(rect, scene, id, opacity, over, None)
 }
 
-pub fn paint_backdrop_fx(
-    painter: &egui::Painter,
+pub fn make_shape_over_clipped(
     rect: Rect,
     scene: Option<&GlassScene>,
     id: egui::Id,
+    opacity: f32,
+    over: ShapeOverrides,
+    clip_limit: Option<Rect>,
+) -> Shape {
+    make_shape_impl(rect, scene, id, opacity, over, [0.0; 4], true, clip_limit)
+}
+
+pub fn paint_screen_backdrop(
+    painter: &egui::Painter,
+    rect: Rect,
+    soft_tex: &Arc<GlassTexture>,
+    heavy_tex: &Arc<GlassTexture>,
+    id: egui::Id,
     amount: f32,
-    blur_px: f32,
 ) {
     let amt = amount.clamp(0.0, 1.0);
     if amt <= 0.002 || rect.width() < 2.0 || rect.height() < 2.0 {
         return;
     }
     if is_available() {
+        let full_uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        let layer = |tex: &Arc<GlassTexture>| {
+            Some(GlassLayer {
+                tex: tex.clone(),
+                draw_rect: rect,
+                uv: full_uv,
+                visible: rect,
+            })
+        };
+        let scene = GlassScene {
+            base_bg: Color32::from_rgb(18, 19, 23),
+            layer0: layer(soft_tex),
+            layer1: layer(heavy_tex),
+            chips: [None, None],
+        };
+        let over = ShapeOverrides {
+            shadow: Some(0.0),
+            ..ShapeOverrides::default()
+        };
         let sh = make_shape_impl(
             rect,
-            scene,
+            Some(&scene),
             id,
             1.0,
-            ShapeOverrides::default(),
-            [1.0, amt, blur_px, 0.68],
+            over,
+            [2.0, amt, 24.0, 0.0],
             false,
+            Some(rect),
         );
         painter.add(sh);
     } else {
         painter.rect_filled(
             rect,
             0.0,
-            Color32::from_rgba_unmultiplied(8, 9, 12, (150.0 * amt) as u8),
+            Color32::from_rgba_unmultiplied(8, 9, 12, (180.0 * amt) as u8),
         );
     }
 }
@@ -782,6 +825,7 @@ fn make_shape_impl(
     over: ShapeOverrides,
     fx: [f32; 4],
     require_enabled: bool,
+    clip_limit: Option<Rect>,
 ) -> Shape {
     if (require_enabled && !is_enabled()) || rect.width() < 2.0 || rect.height() < 2.0 {
         return Shape::Noop;
@@ -876,7 +920,7 @@ fn make_shape_impl(
     let lx = ang.cos();
     let ly = ang.sin();
 
-    let shadow_spread = (p.shadow_blur * 3.0 + p.shadow_offset + 12.0).clamp(15.0, 120.0);
+    let shadow_spread = (p.shadow_blur * 3.0 + p.shadow_offset + 12.0).clamp(15.0, 110.0);
 
     let radius = over.radius.unwrap_or(p.radius);
     let tint_rgb = over.tint.unwrap_or(p.tint);
@@ -903,7 +947,7 @@ fn make_shape_impl(
         ],
         misc: [
             rim_alpha,
-            if scene.map(|s| s.layer0.is_some() || s.layer1.is_some() || s.divider_x.is_some()).unwrap_or(false) {
+            if scene.map(|s| s.layer0.is_some() || s.layer1.is_some()).unwrap_or(false) {
                 1.0
             } else {
                 0.0
@@ -923,12 +967,7 @@ fn make_shape_impl(
         l1_draw,
         l1_uv,
         l1_vis,
-        divider: [
-            scene.and_then(|s| s.divider_x).unwrap_or(0.0),
-            1.0,
-            if scene.and_then(|s| s.divider_x).is_some() { 1.0 } else { 0.0 },
-            0.0,
-        ],
+        divider: [0.0; 4],
         spec: [p.highlight_offset, p.highlight_width, p.inner_shade, p.rim_width],
         shadow_p: [p.shadow_blur, p.shadow_offset, shadow_spread, p.blur_samples as f32],
         light: [lx, ly, 0.0, 0.0],
@@ -937,14 +976,20 @@ fn make_shape_impl(
         chip1_rect: chip_arrays(scene.and_then(|s| s.chips[1])).0,
         chip1_col: chip_arrays(scene.and_then(|s| s.chips[1])).1,
         fx,
+        color_adj: [p.vibrance, p.contrast, 0.0, 0.0],
     };
 
     let shadow_pad = if shadow > 0.01 {
-        shadow_spread * opacity.clamp(0.2, 1.0)
+        shadow_spread + 4.0
     } else {
         2.0
     };
     let outer_rect = rect.expand(shadow_pad);
+    let limit = clip_limit.unwrap_or(outer_rect);
+    let cb_rect = outer_rect.intersect(limit);
+    if cb_rect.width() < 1.0 || cb_rect.height() < 1.0 {
+        return Shape::Noop;
+    }
     let cb = GlassCallback {
         queue: shared.queue.clone(),
         pipeline: shared.pipeline.clone(),
@@ -953,8 +998,9 @@ fn make_shape_impl(
         params_bg,
         uniforms,
         outer_rect,
+        clip_limit: limit,
     };
-    let paint_cb = egui_wgpu::Callback::new_paint_callback(outer_rect, cb);
+    let paint_cb = egui_wgpu::Callback::new_paint_callback(cb_rect, cb);
     Shape::Callback(paint_cb)
 }
 

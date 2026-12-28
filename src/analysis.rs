@@ -4,6 +4,7 @@ use eframe::egui::{self, Color32, Rect, Stroke, Vec2, pos2};
 use image::RgbaImage;
 
 use crate::glass;
+use crate::tips::SlTip;
 use crate::i18n::{tr, trf};
 use crate::settings::Language;
 
@@ -28,13 +29,34 @@ pub fn set_accent(c: Color32) {
     }
 }
 
-pub fn accent_ink_for(bg: Color32) -> Color32 {
-    let luma = 0.299 * bg.r() as f32 + 0.587 * bg.g() as f32 + 0.114 * bg.b() as f32;
-    if luma >= 145.0 {
-        Color32::from_rgb(0x2b, 0x22, 0x3a)
+fn srgb_rel_luma(c: f32) -> f32 {
+    let v = c / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
     } else {
-        Color32::from_rgb(0xf5, 0xf3, 0xfa)
+        ((v + 0.055) / 1.055).powf(2.4)
     }
+}
+
+pub fn contrast_ink_for(bg: Color32) -> Color32 {
+    let l_bg = 0.2126 * srgb_rel_luma(bg.r() as f32)
+        + 0.7152 * srgb_rel_luma(bg.g() as f32)
+        + 0.0722 * srgb_rel_luma(bg.b() as f32);
+    let dark = Color32::from_rgb(0x1b, 0x14, 0x26);
+    let l_dark = 0.2126 * srgb_rel_luma(dark.r() as f32)
+        + 0.7152 * srgb_rel_luma(dark.g() as f32)
+        + 0.0722 * srgb_rel_luma(dark.b() as f32);
+    let cr_dark = (l_bg + 0.05) / (l_dark + 0.05);
+    let cr_white = 1.05 / (l_bg + 0.05);
+    if cr_dark >= cr_white {
+        dark
+    } else {
+        Color32::from_rgb(0xff, 0xff, 0xff)
+    }
+}
+
+pub fn accent_ink_for(bg: Color32) -> Color32 {
+    contrast_ink_for(bg)
 }
 pub const GOOD: Color32 = Color32::from_rgb(0x7b, 0xc9, 0x96);
 pub const WARN: Color32 = Color32::from_rgb(0xe0, 0xb3, 0x5c);
@@ -474,7 +496,6 @@ pub fn draw_analysis_card(
     let painter = ui.painter();
     if glass::is_enabled() {
         let over = glass::ShapeOverrides {
-            radius: Some(14.0),
             brightness: Some(0.60),
             ..glass::ShapeOverrides::default()
         };
@@ -532,7 +553,7 @@ pub fn draw_analysis_card(
                     INK,
                     Some((etag, ecol)),
                 )
-                .on_hover_text(tr(lang, "tip_exposure"));
+                .sl_tip(tr(lang, "tip_exposure"));
 
                 let sh_col = if fb.crushed_shadows > 0.05 { ALERT } else { INK };
                 draw_metric_row(
@@ -542,7 +563,7 @@ pub fn draw_analysis_card(
                     sh_col,
                     None,
                 )
-                .on_hover_text(tr(lang, "tip_shadows"));
+                .sl_tip(tr(lang, "tip_shadows"));
 
                 let hi_col = if fb.clipped_highlights > 0.02 { ALERT } else { INK };
                 draw_metric_row(
@@ -552,10 +573,10 @@ pub fn draw_analysis_card(
                     hi_col,
                     None,
                 )
-                .on_hover_text(tr(lang, "tip_highlights"));
+                .sl_tip(tr(lang, "tip_highlights"));
 
                 let (wtag, wcol) = fb.wb_tag(lang);
-                draw_metric_row(ui, tr(lang, "m_wb"), wtag, wcol, None).on_hover_text(trf(
+                draw_metric_row(ui, tr(lang, "m_wb"), wtag, wcol, None).sl_tip(trf(
                     lang,
                     "tip_wb_fmt",
                     &[("w", &format!("{:.2}", fb.warmth))],
@@ -569,7 +590,7 @@ pub fn draw_analysis_card(
                     INK,
                     Some((ctag, ccol)),
                 )
-                .on_hover_text(tr(lang, "tip_contrast"));
+                .sl_tip(tr(lang, "tip_contrast"));
 
                 draw_metric_row(
                     ui,
@@ -578,7 +599,7 @@ pub fn draw_analysis_card(
                     INK,
                     None,
                 )
-                .on_hover_text(tr(lang, "tip_sat"));
+                .sl_tip(tr(lang, "tip_sat"));
             });
         });
 
@@ -608,7 +629,6 @@ pub fn draw_delta_panel(
     let painter = ui.painter();
     if glass::is_enabled() {
         let over = glass::ShapeOverrides {
-            radius: Some(14.0),
             brightness: Some(0.60),
             ..glass::ShapeOverrides::default()
         };
@@ -619,12 +639,6 @@ pub fn draw_delta_panel(
             1.0,
             over,
         ));
-        painter.rect_stroke(
-            rect.shrink(0.5),
-            14.0,
-            Stroke::new(1.0, accent().gamma_multiply(0.28)),
-            egui::StrokeKind::Inside,
-        );
     } else {
         painter.rect_filled(rect, 10.0, Color32::from_rgb(21, 22, 25));
         painter.rect_stroke(
@@ -661,7 +675,7 @@ pub fn draw_delta_panel(
             &format!("{d_ev:+.2} EV"),
             if d_ev.abs() > 0.12 { accent() } else { MUTED },
         )
-        .on_hover_text(tr(lang, "d_tip_ev"));
+        .sl_tip(tr(lang, "d_tip_ev"));
         let (wb_txt, wb_col) = if d_warm_log > 0.05 {
             (tr(lang, "delta_warmer"), WARN)
         } else if d_warm_log < -0.05 {
@@ -670,21 +684,21 @@ pub fn draw_delta_panel(
             (tr(lang, "delta_same"), MUTED)
         };
         delta_row(ui, tr(lang, "m_wb"), wb_txt, wb_col)
-            .on_hover_text(tr(lang, "d_tip_wb"));
+            .sl_tip(tr(lang, "d_tip_wb"));
         delta_row(
             ui,
             tr(lang, "m_contrast"),
             &format!("{d_contrast:+.3}"),
             if d_contrast.abs() > 0.015 { INK } else { MUTED },
         )
-        .on_hover_text(tr(lang, "d_tip_contrast"));
+        .sl_tip(tr(lang, "d_tip_contrast"));
         delta_row(
             ui,
             tr(lang, "m_sat"),
             &format!("{d_sat:+.1}%"),
             if d_sat.abs() > 1.0 { INK } else { MUTED },
         )
-        .on_hover_text(trf(
+        .sl_tip(trf(
             lang,
             "d_tip_sat",
             &[
@@ -705,7 +719,7 @@ pub fn draw_delta_panel(
             &format!("{d_sh:+.2}%"),
             sh_col,
         )
-        .on_hover_text(tr(lang, "d_tip_sh"));
+        .sl_tip(tr(lang, "d_tip_sh"));
         let hi_col = if d_hi < -0.05 {
             GOOD
         } else if d_hi > 0.05 {
@@ -719,7 +733,7 @@ pub fn draw_delta_panel(
             &format!("{d_hi:+.2}%"),
             hi_col,
         )
-        .on_hover_text(tr(lang, "d_tip_hi"));
+        .sl_tip(tr(lang, "d_tip_hi"));
 
         ui.add_space(5.0);
         ui.add(

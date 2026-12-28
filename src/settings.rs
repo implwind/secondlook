@@ -40,7 +40,9 @@ pub struct GlassParams {
     pub tint: [u8; 3],
     pub tint_alpha: f32,
     pub saturation: f32,
+    pub vibrance: f32,
     pub brightness: f32,
+    pub contrast: f32,
     pub rim_alpha: f32,
     pub highlight: f32,
     pub highlight_offset: f32,
@@ -54,12 +56,28 @@ pub struct GlassParams {
     pub seg_spring: f32,
     pub seg_damping: f32,
     pub seg_stretch: f32,
+    pub sw_thumb_w: f32,
+    pub sw_lens_scale: f32,
+    pub sl_knob_w: f32,
+    pub sl_knob_h: f32,
+    pub sl_knob_scale: f32,
+    pub slider_track_h: f32,
+    pub picker_glass: bool,
+    pub picker_alpha: f32,
+    pub picker_lens: f32,
+    pub buttons_draggable: bool,
+    pub seg_pop: f32,
+    pub phys_resist: f32,
+    pub phys_stretch: f32,
+    pub phys_spring_k: f32,
+    pub phys_damping: f32,
+    pub phys_follow_k: f32,
 }
 
 impl Default for GlassParams {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             radius: 12.0,
             bevel: 12.0,
             rim_width: 0.85,
@@ -68,11 +86,13 @@ impl Default for GlassParams {
             center_ca: 0.3,
             blur_radius: 3.4,
             blur_samples: 16,
-            tint: [16, 18, 25],
-            tint_alpha: 0.58,
-            saturation: 1.08,
-            brightness: 1.0,
-            rim_alpha: 0.24,
+            tint: [0, 0, 0],
+            tint_alpha: 0.49,
+            saturation: 1.58,
+            vibrance: 2.0,
+            brightness: 1.31,
+            contrast: 1.44,
+            rim_alpha: 0.14,
             highlight: 0.13,
             highlight_offset: 3.2,
             highlight_width: 3.6,
@@ -85,6 +105,22 @@ impl Default for GlassParams {
             seg_spring: 360.0,
             seg_damping: 24.0,
             seg_stretch: 1.0,
+            sw_thumb_w: 1.42,
+            sw_lens_scale: 1.0,
+            sl_knob_w: 25.0,
+            sl_knob_h: 14.0,
+            sl_knob_scale: 1.55,
+            slider_track_h: 4.0,
+            picker_glass: true,
+            picker_alpha: 0.85,
+            picker_lens: 1.0,
+            buttons_draggable: true,
+            seg_pop: 1.45,
+            phys_resist: 7.62,
+            phys_stretch: 0.79,
+            phys_spring_k: 219.0,
+            phys_damping: 0.82,
+            phys_follow_k: 356.0,
         }
     }
 }
@@ -103,6 +139,11 @@ fn parse_u8(v: &str) -> Option<u8> {
 }
 
 impl GlassParams {
+    pub fn sanitize(&mut self) {
+        self.radius = self.radius.clamp(0.0, 40.0).round();
+        self.refraction = self.refraction.clamp(0.0, 20.0);
+    }
+
     fn set_kv(&mut self, key: &str, v: &str) {
         macro_rules! fset {
             ($field:ident, $min:expr, $max:expr) => {
@@ -117,10 +158,13 @@ impl GlassParams {
                     self.enabled = b;
                 }
             }
-            "radius" => fset!(radius, 0.0, 40.0),
+            "radius" => {
+                fset!(radius, 0.0, 40.0);
+                self.radius = self.radius.round();
+            }
             "bevel" => fset!(bevel, 1.0, 50.0),
             "rim_width" => fset!(rim_width, 0.2, 3.0),
-            "refraction" => fset!(refraction, 0.0, 60.0),
+            "refraction" => fset!(refraction, 0.0, 20.0),
             "dispersion" => fset!(dispersion, 0.0, 0.5),
             "center_ca" => fset!(center_ca, 0.0, 5.0),
             "blur_radius" => fset!(blur_radius, 0.0, 20.0),
@@ -146,7 +190,9 @@ impl GlassParams {
             }
             "tint_alpha" => fset!(tint_alpha, 0.0, 1.0),
             "saturation" => fset!(saturation, 0.0, 2.0),
+            "vibrance" => fset!(vibrance, 0.0, 2.0),
             "brightness" => fset!(brightness, 0.2, 1.8),
+            "contrast" => fset!(contrast, 0.2, 2.0),
             "rim_alpha" => fset!(rim_alpha, 0.0, 1.0),
             "highlight" => fset!(highlight, 0.0, 1.5),
             "highlight_offset" => fset!(highlight_offset, 0.0, 15.0),
@@ -160,13 +206,38 @@ impl GlassParams {
             "seg_spring" => fset!(seg_spring, 120.0, 1000.0),
             "seg_damping" => fset!(seg_damping, 8.0, 80.0),
             "seg_stretch" => fset!(seg_stretch, 0.0, 3.0),
+            "sw_thumb_w" => fset!(sw_thumb_w, 1.0, 1.9),
+            "sw_lens_scale" => fset!(sw_lens_scale, 0.8, 1.9),
+            "sl_knob_w" => fset!(sl_knob_w, 16.0, 36.0),
+            "sl_knob_h" => fset!(sl_knob_h, 9.0, 22.0),
+            "sl_knob_scale" => fset!(sl_knob_scale, 1.0, 2.2),
+            "slider_track_h" => fset!(slider_track_h, 3.0, 7.0),
+            "picker_glass" => {
+                if let Some(b) = parse_bool(v) {
+                    self.picker_glass = b;
+                }
+            }
+            "picker_alpha" => fset!(picker_alpha, 0.2, 1.4),
+            "picker_lens" => fset!(picker_lens, 0.6, 1.8),
+            "buttons_draggable" => {
+                if let Some(b) = parse_bool(v) {
+                    self.buttons_draggable = b;
+                }
+            }
+            "seg_pop" => fset!(seg_pop, 1.0, 1.9),
+            "phys_resist" => fset!(phys_resist, 0.0, 10.0),
+            "phys_stretch" => fset!(phys_stretch, 0.0, 2.5),
+            "phys_spring_k" => fset!(phys_spring_k, 100.0, 900.0),
+            "phys_damping" => fset!(phys_damping, 0.45, 1.4),
+            "phys_follow_k" => fset!(phys_follow_k, 120.0, 1200.0),
             _ => {}
         }
+        self.sanitize();
     }
 
     fn append_toml(&self, s: &mut String) {
         let _ = writeln!(s, "glass_enabled = {}", self.enabled);
-        let _ = writeln!(s, "glass_radius = {}", self.radius);
+        let _ = writeln!(s, "glass_radius = {}", self.radius.round());
         let _ = writeln!(s, "glass_bevel = {}", self.bevel);
         let _ = writeln!(s, "glass_rim_width = {}", self.rim_width);
         let _ = writeln!(s, "glass_refraction = {}", self.refraction);
@@ -179,7 +250,9 @@ impl GlassParams {
         let _ = writeln!(s, "glass_tint_b = {}", self.tint[2]);
         let _ = writeln!(s, "glass_tint_alpha = {}", self.tint_alpha);
         let _ = writeln!(s, "glass_saturation = {}", self.saturation);
+        let _ = writeln!(s, "glass_vibrance = {}", self.vibrance);
         let _ = writeln!(s, "glass_brightness = {}", self.brightness);
+        let _ = writeln!(s, "glass_contrast = {}", self.contrast);
         let _ = writeln!(s, "glass_rim_alpha = {}", self.rim_alpha);
         let _ = writeln!(s, "glass_highlight = {}", self.highlight);
         let _ = writeln!(s, "glass_highlight_offset = {}", self.highlight_offset);
@@ -193,6 +266,22 @@ impl GlassParams {
         let _ = writeln!(s, "glass_seg_spring = {}", self.seg_spring);
         let _ = writeln!(s, "glass_seg_damping = {}", self.seg_damping);
         let _ = writeln!(s, "glass_seg_stretch = {}", self.seg_stretch);
+        let _ = writeln!(s, "glass_sw_thumb_w = {}", self.sw_thumb_w);
+        let _ = writeln!(s, "glass_sw_lens_scale = {}", self.sw_lens_scale);
+        let _ = writeln!(s, "glass_sl_knob_w = {}", self.sl_knob_w);
+        let _ = writeln!(s, "glass_sl_knob_h = {}", self.sl_knob_h);
+        let _ = writeln!(s, "glass_sl_knob_scale = {}", self.sl_knob_scale);
+        let _ = writeln!(s, "glass_slider_track_h = {}", self.slider_track_h);
+        let _ = writeln!(s, "glass_picker_glass = {}", self.picker_glass);
+        let _ = writeln!(s, "glass_picker_alpha = {}", self.picker_alpha);
+        let _ = writeln!(s, "glass_picker_lens = {}", self.picker_lens);
+        let _ = writeln!(s, "glass_buttons_draggable = {}", self.buttons_draggable);
+        let _ = writeln!(s, "glass_seg_pop = {}", self.seg_pop);
+        let _ = writeln!(s, "glass_phys_resist = {}", self.phys_resist);
+        let _ = writeln!(s, "glass_phys_stretch = {}", self.phys_stretch);
+        let _ = writeln!(s, "glass_phys_spring_k = {}", self.phys_spring_k);
+        let _ = writeln!(s, "glass_phys_damping = {}", self.phys_damping);
+        let _ = writeln!(s, "glass_phys_follow_k = {}", self.phys_follow_k);
     }
 }
 
@@ -210,11 +299,11 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            language: Language::Ru,
+            language: Language::En,
             beautiful_animations: true,
             color_probe: true,
             sync_zoom: true,
-            pixel_zoom: false,
+            pixel_zoom: true,
             accent_color: [0xcd, 0xbd, 0xf0],
             glass: GlassParams::default(),
         }
@@ -299,6 +388,7 @@ impl AppSettings {
                 }
             }
         }
+        out.glass.sanitize();
         out
     }
 
