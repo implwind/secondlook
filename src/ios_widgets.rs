@@ -10,6 +10,7 @@ pub struct SliderOpts {
     pub suffix: &'static str,
     pub clip_limit: Option<Rect>,
     pub text_scale: f32,
+    pub enabled: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -132,9 +133,11 @@ fn toggle_at(
     value: &mut bool,
     tip: &str,
     clip_limit: Option<Rect>,
+    enabled: bool,
 ) -> bool {
     let hit_rect = track_rect.expand2(Vec2::new(5.0, 3.0));
-    let resp = ui.interact(hit_rect, id, Sense::click_and_drag());
+    let sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
+    let resp = ui.interact(hit_rect, id, sense);
 
     let mut st = ui.ctx().data(|d| d.get_temp::<SwitchState>(id)).unwrap_or_default();
     if !st.init {
@@ -142,7 +145,7 @@ fn toggle_at(
         st.pos = if *value { 1.0 } else { 0.0 };
     }
 
-    let (btn_down, pointer_x, pointer_pos, press_origin) = ui.input(|i| {
+    let (btn_down_raw, pointer_x, pointer_pos, press_origin) = ui.input(|i| {
         (
             i.pointer.button_down(egui::PointerButton::Primary),
             i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()).map(|p| p.x),
@@ -150,11 +153,16 @@ fn toggle_at(
             i.pointer.press_origin(),
         )
     });
+    let btn_down = enabled && btn_down_raw;
 
     let mut changed = false;
 
-    if btn_down {
+    if !enabled {
+        st.down = false;
+        st.dragging = false;
+    } else if btn_down {
         if !st.down
+            && resp.is_pointer_button_down_on()
             && press_origin.map(|po| hit_rect.contains(po)).unwrap_or(false)
         {
             st.down = true;
@@ -301,7 +309,7 @@ fn toggle_at(
 
     ui.ctx().data_mut(|d| d.insert_temp(id, st));
 
-    if !tip.is_empty() && !st.down && !st.dragging {
+    if enabled && !tip.is_empty() && !st.down && !st.dragging {
         resp.sl_tip(tip);
     }
 
@@ -326,6 +334,19 @@ pub fn ios_toggle_row_opts(
     value: &mut bool,
     clip_limit: Option<Rect>,
 ) -> bool {
+    ios_toggle_row_opts_enabled(ui, id, label, tip, value, clip_limit, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ios_toggle_row_opts_enabled(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    label: &str,
+    tip: &str,
+    value: &mut bool,
+    clip_limit: Option<Rect>,
+    enabled: bool,
+) -> bool {
     let avail_w = ui.available_width();
     let row_h = 26.0;
     let (row_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, row_h), Sense::hover());
@@ -348,7 +369,7 @@ pub fn ios_toggle_row_opts(
         FontId::proportional(12.0),
         INK,
     );
-    toggle_at(ui, track_rect, id, value, tip, clip_limit)
+    toggle_at(ui, track_rect, id, value, tip, clip_limit, enabled)
 }
 
 pub fn ios_slider_at(
@@ -386,7 +407,8 @@ pub fn ios_slider_at(
         pos2(area.left(), area.top()),
         pos2(track_right + gp.sl_knob_w * 0.5, area.bottom()),
     );
-    let sresp = ui.interact(area, id.with("hit"), Sense::click_and_drag());
+    let sense = if opts.enabled { Sense::click_and_drag() } else { Sense::hover() };
+    let sresp = ui.interact(area, id.with("hit"), sense);
 
     let mut st = ui.ctx().data(|d| d.get_temp::<SliderState>(id)).unwrap_or_default();
     if !st.init {
@@ -394,13 +416,14 @@ pub fn ios_slider_at(
         st.disp = *val;
     }
 
-    let (btn_down, pointer_pos, press_origin) = ui.input(|i| {
+    let (btn_down_raw, pointer_pos, press_origin) = ui.input(|i| {
         (
             i.pointer.button_down(egui::PointerButton::Primary),
             i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
             i.pointer.press_origin(),
         )
     });
+    let btn_down = opts.enabled && btn_down_raw;
     let mut changed = false;
 
     let value_to_t = |v: f32| ((v - min) / (max - min)).clamp(0.0, 1.0);
@@ -417,7 +440,7 @@ pub fn ios_slider_at(
         st.down = false;
         st.dragging = false;
     } else {
-        if !st.down && press_origin.map(|po| hit_rect.contains(po)).unwrap_or(false) {
+        if !st.down && sresp.is_pointer_button_down_on() && press_origin.map(|po| hit_rect.contains(po)).unwrap_or(false) {
             st.down = true;
             st.dragging = true;
             if let Some(po) = press_origin {
@@ -439,7 +462,7 @@ pub fn ios_slider_at(
         }
     }
 
-    if sresp.double_clicked() {
+    if opts.enabled && sresp.double_clicked() {
         let dv = round_val(opts.default_val);
         if (*val - dv).abs() > 1e-6 {
             *val = dv;

@@ -21,12 +21,17 @@ struct BtnState {
 pub struct GlassBtnResponse {
     pub inner: egui::Response,
     clicked_flag: bool,
+    pressed_flag: bool,
     tip_ok: bool,
 }
 
 impl GlassBtnResponse {
     pub fn clicked(&self) -> bool {
         self.clicked_flag
+    }
+
+    pub fn pressed(&self) -> bool {
+        self.pressed_flag
     }
 
     pub fn sl_tip(self, text: impl Into<egui::WidgetText>) -> Self {
@@ -77,6 +82,7 @@ fn center_alloc(ui: &mut egui::Ui, w: f32, h: f32) -> Rect {
     r
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn glass_button_clipped(
     ui: &mut egui::Ui,
     w: f32,
@@ -88,16 +94,36 @@ pub fn glass_button_clipped(
     danger: bool,
     clip_limit: Option<Rect>,
 ) -> GlassBtnResponse {
-    let r = center_alloc(ui, w, h);
-    let resp = ui.interact(r, id, Sense::click_and_drag());
+    glass_button_clipped_opts(ui, w, h, id, label, scene, accent_style, danger, clip_limit, true)
+}
 
-    let (btn_down, pointer_pos, press_origin) = ui.input(|i| {
+#[allow(clippy::too_many_arguments)]
+pub fn glass_button_clipped_opts(
+    ui: &mut egui::Ui,
+    w: f32,
+    h: f32,
+    id: egui::Id,
+    label: &str,
+    scene: Option<&glass::GlassScene>,
+    accent_style: bool,
+    danger: bool,
+    clip_limit: Option<Rect>,
+    enabled: bool,
+) -> GlassBtnResponse {
+    let r = center_alloc(ui, w, h);
+    let sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
+    let resp = ui.interact(r, id, sense);
+
+    let (btn_down_raw, button_pressed, pointer_pos, press_origin) = ui.input(|i| {
         (
             i.pointer.button_down(egui::PointerButton::Primary),
+            i.pointer.button_pressed(egui::PointerButton::Primary),
             i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
             i.pointer.press_origin(),
         )
     });
+    let btn_down = enabled && btn_down_raw;
+    let pressed_flag = enabled && button_pressed && resp.is_pointer_button_down_on();
 
     let mut st = ui.ctx().data(|d| d.get_temp::<BtnState>(id)).unwrap_or_default();
     if !st.init {
@@ -107,12 +133,15 @@ pub fn glass_button_clipped(
 
     let gp = glass::params();
     let perf = glass::perf_mode();
-    let draggable = gp.buttons_draggable && glass::is_enabled() && !perf;
+    let draggable = enabled && gp.buttons_draggable && glass::is_enabled() && !perf;
     let hit_r = r.expand(2.0);
 
     let mut clicked_flag = false;
-    if btn_down {
-        if !st.down && press_origin.map(|po| hit_r.contains(po)).unwrap_or(false) {
+    if !enabled {
+        st.down = false;
+        st.dragging = false;
+    } else if btn_down {
+        if !st.down && resp.is_pointer_button_down_on() && press_origin.map(|po| hit_r.contains(po)).unwrap_or(false) {
             st.down = true;
             st.dragging = false;
             st.press_pos = press_origin.unwrap_or(pos2(r.center().x, r.center().y));
@@ -141,7 +170,7 @@ pub fn glass_button_clipped(
     }
 
     let dt = ui.input(|i| i.stable_dt).min(0.05);
-    let hovered_now = pointer_pos.map(|p| r.contains(p)).unwrap_or(false) && !st.down;
+    let hovered_now = enabled && pointer_pos.map(|p| r.contains(p)).unwrap_or(false) && !st.down;
     let pressed_visual = st.down && !st.dragging;
 
     if perf {
@@ -299,12 +328,13 @@ pub fn glass_button_clipped(
     if busy {
         ui.ctx().request_repaint();
     }
-    let tip_ok = !st.down;
+    let tip_ok = enabled && !st.down;
     ui.ctx().data_mut(|d| d.insert_temp(id, st));
 
     GlassBtnResponse {
         inner: resp,
         clicked_flag,
+        pressed_flag,
         tip_ok,
     }
 }
