@@ -303,13 +303,16 @@ impl ViewTransform {
         response: &egui::Response,
         pane_rect: Rect,
         base_size: Vec2,
+        input_blocked: bool,
     ) {
-        self.apply_wheel(ui, response.hovered(), response.hover_pos(), pane_rect);
-        if response.double_clicked() {
-            self.reset();
-        }
-        if response.dragged() {
-            self.pan += response.drag_delta();
+        if !input_blocked {
+            self.apply_wheel(ui, response.hovered(), response.hover_pos(), pane_rect);
+            if response.double_clicked() {
+                self.reset();
+            }
+            if response.dragged() {
+                self.pan += response.drag_delta();
+            }
         }
         if self.zoom <= 1.0005 {
             self.reset();
@@ -739,7 +742,43 @@ struct SecondLookApp {
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
     gate: Arc<DecodeGate>,
+    dock_show: f32,
+    dock_show_vel: f32,
+    dock_btn_hover: [f32; 4],
+    dock_btn_hover_vel: [f32; 4],
+    dock_btn_rects: [Rect; 4],
+    dock_ui_rects: Vec<Rect>,
+    center_pane_rect: Option<Rect>,
+    loupe_frames: Vec<(usize, Rect, Rect, Rect)>,
+    loupe_on: bool,
+    loupe_t: f32,
+    loupe_vel: f32,
+    loupe_mag_target: f32,
+    loupe_mag_cur: f32,
+    loupe_mag_vel: f32,
+    loupe_panel_t: f32,
+    loupe_panel_vel: f32,
+    loupe_last_rgb: [u8; 3],
+    blink_active: bool,
+    blink_interval: f32,
+    blink_timer: f32,
+    blink_show_b: bool,
+    blink_pop_t: f32,
+    blink_pop_vel: f32,
+    blink_pop_dismissed: bool,
+    auto_wipe: bool,
+    auto_wipe_phase: f32,
+    ev_panel_open: bool,
+    ev_panel_t: f32,
+    ev_panel_vel: f32,
+    ev_b_value: f32,
+    ev_preview_tex: Option<(egui::TextureId, i32, TextureHandle)>,
+    ev_in_flight: bool,
+    ev_tx: Sender<(egui::TextureId, i32, RgbaImage)>,
+    ev_rx: Receiver<(egui::TextureId, i32, RgbaImage)>,
 }
+
+
 
 fn next_rand_u64(state: &mut u64) -> u64 {
     let mut x = *state;
@@ -781,10 +820,13 @@ fn paint_shot(
     clip_hi_on: bool,
     clip_sh_on: bool,
     nearest_on: bool,
+    tex_override: Option<&TextureHandle>,
 ) {
-    let nearest_on = nearest_on && loading_amount <= 0.001;
+    let nearest_on = nearest_on && loading_amount <= 0.001 && tex_override.is_none();
     let tex_id = if nearest_on {
         shot.texture_nearest.id()
+    } else if let Some(t) = tex_override {
+        t.id()
     } else {
         shot.texture.id()
     };
@@ -1057,6 +1099,25 @@ fn draw_probe_row(painter: &egui::Painter, card: Rect, idx: usize, label: &str, 
     );
 }
 
+fn apply_ev_rgba(src: &RgbaImage, ev: f32) -> RgbaImage {
+    let mut lut = [0u8; 256];
+    let gain = 2.0f32.powf(ev);
+    for i in 0..256usize {
+        let s = i as f32 / 255.0;
+        let lin = if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) };
+        let v = (lin * gain).clamp(0.0, 1.0);
+        let out_s = if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+        lut[i] = (out_s * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+    let mut out = src.clone();
+    for px in out.pixels_mut() {
+        px.0[0] = lut[px.0[0] as usize];
+        px.0[1] = lut[px.0[1] as usize];
+        px.0[2] = lut[px.0[2] as usize];
+    }
+    out
+}
+
 fn compute_diff_texture(
     ctx: &egui::Context,
     a: &Shot,
@@ -1103,6 +1164,7 @@ impl SecondLookApp {
             style.interaction.multi_widget_text_select = false;
         });
         let (tx, rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
         let settings = AppSettings::load();
         glass::sync_params(&settings.glass);
         let init_accent = Color32::from_rgb(
@@ -1174,6 +1236,40 @@ impl SecondLookApp {
                 count: Mutex::new(0),
                 cv: Condvar::new(),
             }),
+            dock_show: 0.0,
+            dock_show_vel: 0.0,
+            dock_btn_hover: [0.0; 4],
+            dock_btn_hover_vel: [0.0; 4],
+            dock_btn_rects: [Rect::NOTHING; 4],
+            dock_ui_rects: Vec::new(),
+            center_pane_rect: None,
+            loupe_frames: Vec::new(),
+            loupe_on: false,
+            loupe_t: 0.0,
+            loupe_vel: 0.0,
+            loupe_mag_target: 3.0,
+            loupe_mag_cur: 3.0,
+            loupe_mag_vel: 0.0,
+            loupe_panel_t: 0.0,
+            loupe_panel_vel: 0.0,
+            loupe_last_rgb: [128, 128, 128],
+            blink_active: false,
+            blink_interval: 0.65,
+            blink_timer: 0.0,
+            blink_show_b: false,
+            blink_pop_t: 0.0,
+            blink_pop_vel: 0.0,
+            blink_pop_dismissed: false,
+            auto_wipe: false,
+            auto_wipe_phase: 0.0,
+            ev_panel_open: false,
+            ev_panel_t: 0.0,
+            ev_panel_vel: 0.0,
+            ev_b_value: 0.0,
+            ev_preview_tex: None,
+            ev_in_flight: false,
+            ev_tx,
+            ev_rx,
         };
         if !initial_paths.is_empty() {
             app.ipc_pending_paths = initial_paths;
@@ -1718,6 +1814,994 @@ impl SecondLookApp {
         }
     }
 
+
+    fn morph_lerp(a: Rect, b: Rect, t: f32) -> Rect {
+        Rect::from_min_max(
+            pos2(a.min.x + (b.min.x - a.min.x) * t, a.min.y + (b.min.y - a.min.y) * t),
+            pos2(a.max.x + (b.max.x - a.max.x) * t, a.max.y + (b.max.y - a.max.y) * t),
+        )
+    }
+
+    fn toggle_blink_tool(&mut self) {
+        if self.shot_a.is_none() || self.shot_b.is_none() {
+            return;
+        }
+        self.blink_active = !self.blink_active;
+        self.blink_timer = 0.0;
+        if self.blink_active {
+            self.blink_show_b = false;
+            self.blink_pop_dismissed = false;
+            self.loupe_on = false;
+        }
+    }
+
+    fn toggle_loupe_tool(&mut self) {
+        if self.shot_a.is_none() {
+            return;
+        }
+        self.loupe_on = !self.loupe_on;
+        if self.loupe_on {
+            self.blink_active = false;
+        }
+    }
+
+    fn toggle_autowipe_tool(&mut self) {
+        if self.shot_a.is_none() || self.shot_b.is_none() {
+            return;
+        }
+        if self.auto_wipe {
+            self.auto_wipe = false;
+            return;
+        }
+        self.compare_mode = true;
+        self.compare_view = CompareView::Wipe;
+        self.auto_wipe = true;
+        let norm = ((self.wipe_pos - 0.5) / 0.40).clamp(-1.0, 1.0);
+        self.auto_wipe_phase = norm.asin();
+        self.blink_active = false;
+    }
+
+    fn poll_ev_results(&mut self, ctx: &egui::Context) {
+        while let Ok((tex_id, key, rgba)) = self.ev_rx.try_recv() {
+            self.ev_in_flight = false;
+            let img = ColorImage::from_rgba_unmultiplied(
+                [rgba.width() as usize, rgba.height() as usize],
+                rgba.as_raw(),
+            );
+            let handle = ctx.load_texture("secondlook_ev_preview", img, TextureOptions::LINEAR);
+            self.ev_preview_tex = Some((tex_id, key, handle));
+        }
+    }
+
+    fn ensure_ev_preview(&mut self, ctx: &egui::Context) {
+        if self.ev_b_value.abs() <= 0.0005 {
+            return;
+        }
+        let Some(b) = self.shot_b.as_ref() else {
+            return;
+        };
+        let tex_id = b.texture.id();
+        let key = (self.ev_b_value * 100.0).round() as i32;
+        let have_current = self
+            .ev_preview_tex
+            .as_ref()
+            .map(|(t, k, _)| *t == tex_id && *k == key)
+            .unwrap_or(false);
+        if have_current || self.ev_in_flight {
+            return;
+        }
+        self.ev_in_flight = true;
+        let rgba = b.rgba.clone();
+        let ev = (key as f32) / 100.0;
+        let tx = self.ev_tx.clone();
+        thread::spawn(move || {
+            let out = apply_ev_rgba(&rgba, ev);
+            let _ = tx.send((tex_id, key, out));
+        });
+        ctx.request_repaint_after(Duration::from_millis(16));
+    }
+
+    fn ev_texture_for(&self, shot: &Shot) -> Option<TextureHandle> {
+        if self.ev_b_value.abs() <= 0.0005 {
+            return None;
+        }
+        if let Some((tid, _, h)) = &self.ev_preview_tex {
+            if *tid == shot.texture.id() {
+                return Some(h.clone());
+            }
+        }
+        None
+    }
+
+    fn paint_loupe(
+        &mut self,
+        root_ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        scene: Option<&glass::GlassScene>,
+    ) {
+        let dt = ctx.input(|i| i.stable_dt).min(0.05);
+        let pane_rect = self.center_pane_rect.unwrap_or_else(|| ctx.content_rect());
+        let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+        let over_dock = pointer_pos
+            .map(|p| self.dock_ui_rects.iter().any(|r| r.contains(p)))
+            .unwrap_or(false);
+        let want_visible = self.loupe_on
+            && !self.settings_open
+            && self.settings_dd.menu_anim < 0.05
+            && pointer_pos
+                .map(|p| pane_rect.contains(p) && !over_dock)
+                .unwrap_or(false);
+
+        step_dd_spring(
+            &mut self.loupe_t,
+            &mut self.loupe_vel,
+            if want_visible { 1.0 } else { 0.0 },
+            360.0,
+            26.0,
+            dt,
+        );
+        step_dd_spring(
+            &mut self.loupe_mag_cur,
+            &mut self.loupe_mag_vel,
+            self.loupe_mag_target,
+            280.0,
+            25.0,
+            dt,
+        );
+
+        if self.loupe_t < 0.012 {
+            if !want_visible {
+                self.loupe_t = 0.0;
+                self.loupe_vel = 0.0;
+            }
+            if (self.loupe_t - if want_visible { 1.0 } else { 0.0 }).abs() > 0.005 {
+                ctx.request_repaint();
+            }
+            return;
+        }
+
+        let Some(pos) = pointer_pos else { return; };
+        let found = self
+            .loupe_frames
+            .iter()
+            .find(|(_, dr, _, pr)| pr.contains(pos) && dr.contains(pos))
+            .copied();
+        let Some((slot, draw_rect, uv, pane_clip)) = found else {
+            if (self.loupe_t - if want_visible { 1.0 } else { 0.0 }).abs() > 0.005 {
+                ctx.request_repaint();
+            }
+            return;
+        };
+        let shot = if slot == 0 { self.shot_a.as_ref() } else { self.shot_b.as_ref() };
+        let Some(shot) = shot else { return; };
+
+        let fx = ((pos.x - draw_rect.min.x) / draw_rect.width()).clamp(0.0, 1.0);
+        let fy = ((pos.y - draw_rect.min.y) / draw_rect.height()).clamp(0.0, 1.0);
+        let u0 = uv.min.x + fx * uv.width();
+        let v0 = uv.min.y + fy * uv.height();
+        let rgb = sample_shot_rgb(shot, u0, v0);
+        self.loupe_last_rgb = rgb;
+
+        let t_raw = self.loupe_t.clamp(0.0, 1.0);
+        let ease = t_raw * t_raw * (3.0 - 2.0 * t_raw);
+        let r_img = 92.0 * (0.45 + 0.55 * ease);
+        let r_ring = r_img + 13.0 * ease.max(0.3);
+        let lc = pos;
+        let screen = ctx.content_rect();
+        let clip_all = pane_clip.intersect(pane_rect).intersect(screen);
+        let layer_id = egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::unique("loupe_overlay_layer"),
+        );
+
+        let mag = self.loupe_mag_cur.clamp(1.0, 20.0);
+        root_ui.scope_builder(
+            egui::UiBuilder::new().layer_id(layer_id).max_rect(clip_all),
+            |ui| {
+                ui.set_clip_rect(clip_all);
+                let painter = ui.painter();
+
+                let ring_rect = Rect::from_center_size(lc, Vec2::new(r_ring * 2.0, r_ring * 2.0));
+                if glass::is_enabled() {
+                    let over = glass::ShapeOverrides {
+                        radius: Some(r_ring),
+                        brightness: Some(1.12),
+                        ..glass::ShapeOverrides::default()
+                    };
+                    painter.add(glass::make_shape_over(
+                        ring_rect,
+                        scene,
+                        egui::Id::unique("loupe_glass_ring"),
+                        ease,
+                        over,
+                    ));
+                } else {
+                    painter.circle_filled(
+                        lc,
+                        r_ring,
+                        Color32::from_rgba_unmultiplied(20, 21, 26, (235.0 * ease) as u8),
+                    );
+                    painter.circle_stroke(
+                        lc,
+                        r_ring,
+                        Stroke::new(1.4, accent().gamma_multiply(0.6 * ease)),
+                    );
+                }
+
+                let mut mesh = egui::Mesh::with_texture(shot.texture.id());
+                let vcol = Color32::from_white_alpha((255.0 * ease).round() as u8);
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: lc,
+                    uv: pos2(u0, v0),
+                    color: vcol,
+                });
+                let segs = 72usize;
+                for k in 0..=segs {
+                    let a = k as f32 / segs as f32 * std::f32::consts::TAU;
+                    let (sa, ca) = a.sin_cos();
+                    let dx = ca * r_img;
+                    let dy = sa * r_img;
+                    let u = u0 + (dx / mag) / draw_rect.width().max(1.0) * uv.width();
+                    let v = v0 + (dy / mag) / draw_rect.height().max(1.0) * uv.height();
+                    mesh.vertices.push(egui::epaint::Vertex {
+                        pos: pos2(lc.x + dx, lc.y + dy),
+                        uv: pos2(u, v),
+                        color: vcol,
+                    });
+                }
+                for k in 0..segs {
+                    mesh.indices.push(0);
+                    mesh.indices.push((k + 1) as u32);
+                    mesh.indices.push((k + 2) as u32);
+                }
+                painter.add(egui::Shape::mesh(mesh));
+
+                painter.circle_stroke(
+                    lc,
+                    r_img,
+                    Stroke::new(1.3, Color32::from_rgba_unmultiplied(255, 255, 255, (110.0 * ease) as u8)),
+                );
+
+                for (ox, oy) in [(1.0f32, 0.0f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                    let p_a = pos2(lc.x + ox * 5.5, lc.y + oy * 5.5);
+                    let p_b = pos2(lc.x + ox * 11.5, lc.y + oy * 11.5);
+                    painter.line_segment(
+                        [p_a, p_b],
+                        Stroke::new(2.6, Color32::from_rgba_unmultiplied(0, 0, 0, (170.0 * ease) as u8)),
+                    );
+                    painter.line_segment(
+                        [p_a, p_b],
+                        Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 255, 255, (230.0 * ease) as u8)),
+                    );
+                }
+            },
+        );
+
+        if (self.loupe_t - if want_visible { 1.0 } else { 0.0 }).abs() > 0.004
+            || self.loupe_vel.abs() > 0.01
+            || (self.loupe_mag_cur - self.loupe_mag_target).abs() > 0.005
+            || self.loupe_mag_vel.abs() > 0.01
+        {
+            ctx.request_repaint();
+        }
+    }
+
+    fn paint_tool_dock(
+        &mut self,
+        root_ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        lang: Language,
+        scene: Option<&glass::GlassScene>,
+    ) {
+        let dt = ctx.input(|i| i.stable_dt).min(0.05);
+        let pane_rect = self.center_pane_rect.unwrap_or_else(|| ctx.content_rect());
+        let has_shot = self.shot_a.is_some();
+        let target_show = if has_shot { 1.0 } else { 0.0 };
+        step_dd_spring(&mut self.dock_show, &mut self.dock_show_vel, target_show, 220.0, 24.0, dt);
+        let show_t = self.dock_show.clamp(0.0, 1.0);
+
+        let allow_interact = !self.settings_open && self.settings_dd.menu_anim < 0.05 && show_t > 0.6;
+
+        if !has_shot && show_t < 0.01 {
+            self.dock_ui_rects.clear();
+            self.dock_show = 0.0;
+            return;
+        }
+
+        let items = [
+            tr(lang, "dock_blink"),
+            tr(lang, "dock_autowipe"),
+            tr(lang, "dock_loupe"),
+            tr(lang, "dock_ev_b"),
+        ];
+        let tips = [
+            tr(lang, "dock_blink_tip"),
+            tr(lang, "dock_autowipe_tip"),
+            tr(lang, "dock_loupe_tip"),
+            tr(lang, "dock_ev_b_tip"),
+        ];
+        let font = FontId::proportional(12.0);
+        let btn_h = 30.0f32;
+        let dock_h = 40.0f32;
+        let pad = 5.0f32;
+        let gap = 5.0f32;
+        let mut bw = [0.0f32; 4];
+        for i in 0..4 {
+            let tw = root_ui
+                .painter()
+                .layout_no_wrap(items[i].to_string(), font.clone(), INK)
+                .size()
+                .x;
+            bw[i] = (tw + 24.0).ceil().max(54.0);
+        }
+        let total_w = pad * 2.0 + bw.iter().sum::<f32>() + gap * 3.0;
+        let cx = pane_rect.center().x;
+        let top_y = pane_rect.top() + 10.0 - (1.0 - show_t) * 48.0;
+        let dock_rect = Rect::from_center_size(
+            pos2(cx, top_y + dock_h * 0.5),
+            Vec2::new(total_w, dock_h),
+        );
+
+        let mut btn_rects = [Rect::NOTHING; 4];
+        let mut bx = dock_rect.left() + pad;
+        for i in 0..4 {
+            btn_rects[i] = Rect::from_min_size(
+                pos2(bx, dock_rect.top() + pad),
+                Vec2::new(bw[i], btn_h),
+            );
+            bx += bw[i] + gap;
+        }
+        self.dock_btn_rects = btn_rects;
+
+        let ev_active_flag = self.ev_b_value.abs() > 0.0005 || self.ev_panel_open;
+        let actives = [self.blink_active, self.auto_wipe, self.loupe_on, ev_active_flag];
+        let enableds = [
+            self.shot_a.is_some() && self.shot_b.is_some(),
+            self.shot_a.is_some() && self.shot_b.is_some(),
+            has_shot,
+            self.shot_b.is_some(),
+        ];
+        let screen = ctx.content_rect();
+        let layer_id = egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::unique("tool_dock_overlay_layer"),
+        );
+
+        let mut dock_busy = false;
+        let out = root_ui.scope_builder(
+            egui::UiBuilder::new().layer_id(layer_id).max_rect(screen),
+            |ui| {
+                ui.set_clip_rect(screen);
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                let painter = ui.painter();
+                let alpha = show_t.clamp(0.0, 1.0);
+                let rad = dock_rect.height() * 0.5;
+
+                if glass::is_enabled() {
+                    let over = glass::ShapeOverrides {
+                        radius: Some(rad),
+                        brightness: Some(0.85),
+                        ..glass::ShapeOverrides::default()
+                    };
+                    painter.add(glass::make_shape_over(
+                        dock_rect,
+                        scene,
+                        egui::Id::unique("tool_dock_glass"),
+                        alpha,
+                        over,
+                    ));
+                } else {
+                    painter.rect_filled(
+                        dock_rect,
+                        rad,
+                        color_alpha_mul(Color32::from_rgb(24, 25, 31), alpha),
+                    );
+                    painter.rect_stroke(
+                        dock_rect,
+                        rad,
+                        Stroke::new(1.0, color_alpha_mul(Color32::WHITE, 0.10 * alpha)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+
+                let mut clicked_idx: Option<usize> = None;
+                for i in 0..4 {
+                    let r = btn_rects[i];
+                    let enabled = enableds[i];
+                    let sense = if allow_interact && enabled { Sense::click() } else { Sense::hover() };
+                    let id = egui::Id::unique("tool_dock_btn").with(i);
+                    let resp = ui.interact(r, id, sense);
+                    let hov = resp.hovered() && enabled && allow_interact;
+                    let t_hov = if hov { 1.0 } else { 0.0 };
+                    step_dd_spring(
+                        &mut self.dock_btn_hover[i],
+                        &mut self.dock_btn_hover_vel[i],
+                        t_hov,
+                        380.0,
+                        28.0,
+                        dt,
+                    );
+                    if (self.dock_btn_hover[i] - t_hov).abs() > 0.01 || self.dock_btn_hover_vel[i].abs() > 0.02 {
+                        dock_busy = true;
+                    }
+                    let hov_c = self.dock_btn_hover[i].clamp(0.0, 1.0);
+
+                    let btn_rad = r.height() * 0.5;
+                    if actives[i] {
+                        painter.rect_filled(r, btn_rad, accent().gamma_multiply(0.24 * alpha));
+                        painter.rect_stroke(
+                            r.shrink(0.5),
+                            btn_rad,
+                            Stroke::new(1.0, accent().gamma_multiply((0.55 + 0.2 * hov_c) * alpha)),
+                            egui::StrokeKind::Inside,
+                        );
+                    } else if hov_c > 0.02 {
+                        painter.rect_filled(r, btn_rad, Color32::from_white_alpha((22.0 * hov_c * alpha) as u8));
+                    }
+
+                    let txt_col = if !enabled {
+                        color_alpha_mul(MUTED, alpha * 0.45)
+                    } else if actives[i] || hov_c > 0.4 {
+                        color_alpha_mul(Color32::WHITE, alpha)
+                    } else {
+                        color_alpha_mul(INK, alpha * 0.92)
+                    };
+                    painter.text(
+                        r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        items[i],
+                        font.clone(),
+                        txt_col,
+                    );
+
+                    let resp = if hov { resp.on_hover_text(tips[i]) } else { resp };
+                    if resp.clicked() {
+                        clicked_idx = Some(i);
+                    }
+                }
+                clicked_idx
+            },
+        );
+
+        match out.inner {
+            Some(0) => self.toggle_blink_tool(),
+            Some(1) => self.toggle_autowipe_tool(),
+            Some(2) => self.toggle_loupe_tool(),
+            Some(3) => {
+                self.ev_panel_open = !self.ev_panel_open;
+            }
+            _ => {}
+        }
+
+        let mut blockers = Vec::new();
+        if has_shot && show_t > 0.15 {
+            blockers.push(dock_rect);
+        }
+        if let Some(r) = self.paint_blink_popup(root_ui, ctx, lang, scene, layer_id, allow_interact) {
+            blockers.push(r);
+        }
+        if let Some(r) = self.paint_loupe_popup(root_ui, ctx, lang, scene, layer_id, allow_interact) {
+            blockers.push(r);
+        }
+        if let Some(r) = self.paint_ev_popup(root_ui, ctx, lang, scene, layer_id, allow_interact) {
+            blockers.push(r);
+        }
+        self.dock_ui_rects = blockers;
+
+        if dock_busy || (self.dock_show - target_show).abs() > 0.001 || self.dock_show_vel.abs() > 0.01 {
+            ctx.request_repaint();
+        }
+    }
+
+    fn paint_blink_popup(
+        &mut self,
+        root_ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        lang: Language,
+        scene: Option<&glass::GlassScene>,
+        layer_id: egui::LayerId,
+        allow_interact: bool,
+    ) -> Option<Rect> {
+        let dt = ctx.input(|i| i.stable_dt).min(0.05);
+        let target = if self.blink_active
+            && !self.blink_pop_dismissed
+            && self.shot_a.is_some()
+            && self.shot_b.is_some()
+        {
+            1.0
+        } else {
+            0.0
+        };
+        step_dd_spring(&mut self.blink_pop_t, &mut self.blink_pop_vel, target, 330.0, 28.0, dt);
+
+        let t_cl = self.blink_pop_t.clamp(0.0, 1.05);
+        if t_cl < 0.01 && target < 0.5 {
+            self.blink_pop_t = 0.0;
+            self.blink_pop_vel = 0.0;
+            return None;
+        }
+
+        let screen = ctx.content_rect();
+        let anchor = self.dock_btn_rects[0];
+        let pw = 310.0f32;
+        let ph = 96.0f32;
+        let px0 = (anchor.center().x - pw * 0.5)
+            .clamp(screen.left() + 12.0, (screen.right() - pw - 12.0).max(screen.left() + 12.0));
+        let py0 = (anchor.bottom() + 12.0).min((screen.bottom() - ph - 12.0).max(screen.top() + 12.0));
+        let full_target = Rect::from_min_size(pos2(px0, py0), Vec2::new(pw, ph));
+
+        let tm = self.blink_pop_t.clamp(-0.04, 1.08);
+        let cur = Self::morph_lerp(anchor, full_target, tm);
+        let t_norm = t_cl.clamp(0.0, 1.0);
+        let rad = anchor.height() * 0.5 * (1.0 - t_norm) + 15.0 * t_norm;
+        let alpha = (t_cl * 1.5).clamp(0.0, 1.0);
+
+        let mut close_clicked = false;
+        root_ui.scope_builder(
+            egui::UiBuilder::new().layer_id(layer_id).max_rect(screen),
+            |ui| {
+                ui.set_clip_rect(screen);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let _blk = ui.interact(
+                    cur,
+                    egui::Id::unique("blink_pop_blocker"),
+                    Sense::click_and_drag(),
+                );
+                if glass::is_enabled() {
+                    let over = glass::ShapeOverrides {
+                        radius: Some(rad),
+                        brightness: Some(0.60),
+                        ..glass::ShapeOverrides::default()
+                    };
+                    ui.painter().add(glass::make_shape_over(
+                        cur,
+                        scene,
+                        egui::Id::unique("blink_pop_glass"),
+                        alpha,
+                        over,
+                    ));
+                } else {
+                    ui.painter().rect_filled(
+                        cur,
+                        rad.min(cur.height() * 0.5),
+                        color_alpha_mul(Color32::from_rgb(22, 23, 29), alpha),
+                    );
+                }
+
+                if t_cl > 0.42 {
+                    let content_a = ((t_cl - 0.42) / 0.58).clamp(0.0, 1.0);
+                    let inner_w = full_target.width() - 24.0;
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(Rect::from_min_size(
+                                full_target.min + Vec2::new(12.0, 10.0),
+                                Vec2::new(inner_w, ph - 20.0),
+                            ))
+                            .layout(egui::Layout::top_down(egui::Align::Center)),
+                        |ui| {
+                            ui.set_clip_rect(cur.intersect(screen));
+                            ui.spacing_mut().item_spacing.y = 0.0;
+
+                            let hr = snap_center_rect(ui, inner_w, 18.0);
+                            ui.painter().text(
+                                pos2(full_target.center().x, hr.center().y),
+                                egui::Align2::CENTER_CENTER,
+                                tr(lang, "blink_title"),
+                                FontId::proportional(12.0),
+                                color_alpha_mul(Color32::WHITE, content_a),
+                            );
+                            if content_a > 0.15 {
+                                let close_r = Rect::from_center_size(
+                                    pos2(full_target.right() - 18.0, full_target.top() + 19.0),
+                                    Vec2::splat(22.0),
+                                );
+                                let cr = ui.interact(
+                                    close_r,
+                                    egui::Id::unique("blink_pop_close"),
+                                    if allow_interact { Sense::click() } else { Sense::hover() },
+                                );
+                                let xc = close_r.center();
+                                let col = if cr.hovered() { INK } else { MUTED };
+                                let st = Stroke::new(1.4, color_alpha_mul(col, content_a));
+                                ui.painter().line_segment([pos2(xc.x - 4.0, xc.y - 4.0), pos2(xc.x + 4.0, xc.y + 4.0)], st);
+                                ui.painter().line_segment([pos2(xc.x - 4.0, xc.y + 4.0), pos2(xc.x + 4.0, xc.y - 4.0)], st);
+                                if cr.clicked() {
+                                    close_clicked = true;
+                                }
+                            }
+
+                            ui.add_space(8.0);
+                            let sr = snap_center_rect(ui, inner_w, 26.0);
+                            if content_a > 0.2 {
+                                ios_widgets::ios_slider_at(
+                                    ui,
+                                    sr,
+                                    egui::Id::unique("blink_tempo_slider"),
+                                    &mut self.blink_interval,
+                                    0.2,
+                                    1.6,
+                                    2,
+                                );
+                            }
+
+                            ui.add_space(4.0);
+                            let h2 = snap_center_rect(ui, inner_w, 16.0);
+                            ui.painter().text(
+                                pos2(full_target.center().x, h2.center().y),
+                                egui::Align2::CENTER_CENTER,
+                                tr(lang, "blink_hint"),
+                                FontId::proportional(10.5),
+                                color_alpha_mul(MUTED, content_a),
+                            );
+                        },
+                    );
+                }
+            },
+        );
+
+        if close_clicked {
+            self.blink_pop_dismissed = true;
+        }
+        if (self.blink_pop_t - target).abs() > 0.001 || self.blink_pop_vel.abs() > 0.01 {
+            ctx.request_repaint();
+        }
+
+        Some(cur)
+    }
+
+    fn paint_loupe_popup(
+        &mut self,
+        root_ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        lang: Language,
+        scene: Option<&glass::GlassScene>,
+        layer_id: egui::LayerId,
+        allow_interact: bool,
+    ) -> Option<Rect> {
+        let dt = ctx.input(|i| i.stable_dt).min(0.05);
+        let target = if self.loupe_on { 1.0 } else { 0.0 };
+        step_dd_spring(&mut self.loupe_panel_t, &mut self.loupe_panel_vel, target, 330.0, 28.0, dt);
+
+        let t_cl = self.loupe_panel_t.clamp(0.0, 1.05);
+        if t_cl < 0.01 && target < 0.5 {
+            self.loupe_panel_t = 0.0;
+            self.loupe_panel_vel = 0.0;
+            return None;
+        }
+
+        let screen = ctx.content_rect();
+        let anchor = self.dock_btn_rects[2];
+        let pw = 316.0f32;
+        let ph = 104.0f32;
+        let px0 = (anchor.center().x - pw * 0.5)
+            .clamp(screen.left() + 12.0, (screen.right() - pw - 12.0).max(screen.left() + 12.0));
+        let py0 = (anchor.bottom() + 12.0).min((screen.bottom() - ph - 12.0).max(screen.top() + 12.0));
+        let full_target = Rect::from_min_size(pos2(px0, py0), Vec2::new(pw, ph));
+
+        let tm = self.loupe_panel_t.clamp(-0.04, 1.08);
+        let cur = Self::morph_lerp(anchor, full_target, tm);
+        let t_norm = t_cl.clamp(0.0, 1.0);
+        let rad = anchor.height() * 0.5 * (1.0 - t_norm) + 15.0 * t_norm;
+        let alpha = (t_cl * 1.5).clamp(0.0, 1.0);
+        let rgb = self.loupe_last_rgb;
+
+        let mut close_clicked = false;
+        root_ui.scope_builder(
+            egui::UiBuilder::new().layer_id(layer_id).max_rect(screen),
+            |ui| {
+                ui.set_clip_rect(screen);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let _blk = ui.interact(
+                    cur,
+                    egui::Id::unique("loupe_pop_blocker"),
+                    Sense::click_and_drag(),
+                );
+                if glass::is_enabled() {
+                    let over = glass::ShapeOverrides {
+                        radius: Some(rad),
+                        brightness: Some(0.60),
+                        ..glass::ShapeOverrides::default()
+                    };
+                    ui.painter().add(glass::make_shape_over(
+                        cur,
+                        scene,
+                        egui::Id::unique("loupe_pop_glass"),
+                        alpha,
+                        over,
+                    ));
+                } else {
+                    ui.painter().rect_filled(
+                        cur,
+                        rad.min(cur.height() * 0.5),
+                        color_alpha_mul(Color32::from_rgb(22, 23, 29), alpha),
+                    );
+                }
+
+                if t_cl > 0.42 {
+                    let content_a = ((t_cl - 0.42) / 0.58).clamp(0.0, 1.0);
+                    let inner_w = full_target.width() - 24.0;
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(Rect::from_min_size(
+                                full_target.min + Vec2::new(12.0, 10.0),
+                                Vec2::new(inner_w, ph - 20.0),
+                            ))
+                            .layout(egui::Layout::top_down(egui::Align::Center)),
+                        |ui| {
+                            ui.set_clip_rect(cur.intersect(screen));
+                            ui.spacing_mut().item_spacing.y = 0.0;
+
+                            let hr = snap_center_rect(ui, inner_w, 18.0);
+                            ui.painter().text(
+                                pos2(full_target.center().x, hr.center().y),
+                                egui::Align2::CENTER_CENTER,
+                                tr(lang, "dock_loupe"),
+                                FontId::proportional(12.0),
+                                color_alpha_mul(Color32::WHITE, content_a),
+                            );
+                            if content_a > 0.15 {
+                                let close_r = Rect::from_center_size(
+                                    pos2(full_target.right() - 18.0, full_target.top() + 19.0),
+                                    Vec2::splat(22.0),
+                                );
+                                let cr = ui.interact(
+                                    close_r,
+                                    egui::Id::unique("loupe_pop_close"),
+                                    if allow_interact { Sense::click() } else { Sense::hover() },
+                                );
+                                let xc = close_r.center();
+                                let col = if cr.hovered() { INK } else { MUTED };
+                                let st = Stroke::new(1.4, color_alpha_mul(col, content_a));
+                                ui.painter().line_segment([pos2(xc.x - 4.0, xc.y - 4.0), pos2(xc.x + 4.0, xc.y + 4.0)], st);
+                                ui.painter().line_segment([pos2(xc.x - 4.0, xc.y + 4.0), pos2(xc.x + 4.0, xc.y - 4.0)], st);
+                                if cr.clicked() {
+                                    close_clicked = true;
+                                }
+                            }
+
+                            ui.add_space(8.0);
+                            let sr = snap_center_rect(ui, inner_w, 26.0);
+                            if content_a > 0.2 {
+                                ios_widgets::ios_slider_at(
+                                    ui,
+                                    sr,
+                                    egui::Id::unique("loupe_mag_slider"),
+                                    &mut self.loupe_mag_target,
+                                    2.0,
+                                    12.0,
+                                    1,
+                                );
+                            }
+
+                            ui.add_space(8.0);
+                            let rr = snap_center_rect(ui, inner_w, 24.0);
+                            let sw = Rect::from_center_size(
+                                pos2(rr.left() + 12.0, rr.center().y),
+                                Vec2::splat(20.0),
+                            );
+                            ui.painter().rect_filled(
+                                sw,
+                                5.0,
+                                Color32::from_rgba_unmultiplied(
+                                    rgb[0],
+                                    rgb[1],
+                                    rgb[2],
+                                    (255.0 * content_a) as u8,
+                                ),
+                            );
+                            ui.painter().rect_stroke(
+                                sw,
+                                5.0,
+                                Stroke::new(1.0, color_alpha_mul(Color32::WHITE, 0.35 * content_a)),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.painter().text(
+                                pos2(sw.right() + 10.0, rr.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                format!(
+                                    "#{:02X}{:02X}{:02X}  ·  {} {} {}",
+                                    rgb[0], rgb[1], rgb[2], rgb[0], rgb[1], rgb[2]
+                                ),
+                                FontId::monospace(11.0),
+                                color_alpha_mul(INK, content_a),
+                            );
+                        },
+                    );
+                }
+            },
+        );
+
+        if close_clicked {
+            self.loupe_on = false;
+        }
+        if (self.loupe_panel_t - target).abs() > 0.001 || self.loupe_panel_vel.abs() > 0.01 {
+            ctx.request_repaint();
+        }
+
+        Some(cur)
+    }
+
+    fn paint_ev_popup(
+        &mut self,
+        root_ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        lang: Language,
+        scene: Option<&glass::GlassScene>,
+        layer_id: egui::LayerId,
+        allow_interact: bool,
+    ) -> Option<Rect> {
+        let dt = ctx.input(|i| i.stable_dt).min(0.05);
+        let target = if self.ev_panel_open && self.shot_b.is_some() { 1.0 } else { 0.0 };
+        step_dd_spring(&mut self.ev_panel_t, &mut self.ev_panel_vel, target, 330.0, 28.0, dt);
+
+        let t_cl = self.ev_panel_t.clamp(0.0, 1.05);
+        if t_cl < 0.01 && target < 0.5 {
+            self.ev_panel_t = 0.0;
+            self.ev_panel_vel = 0.0;
+            return None;
+        }
+
+        let screen = ctx.content_rect();
+        let anchor = self.dock_btn_rects[3];
+        let pw = 396.0f32;
+        let ph = 114.0f32;
+        let px0 = (anchor.center().x - pw * 0.5)
+            .clamp(screen.left() + 12.0, (screen.right() - pw - 12.0).max(screen.left() + 12.0));
+        let py0 = (anchor.bottom() + 12.0).min((screen.bottom() - ph - 12.0).max(screen.top() + 12.0));
+        let full_target = Rect::from_min_size(pos2(px0, py0), Vec2::new(pw, ph));
+
+        let tm = self.ev_panel_t.clamp(-0.04, 1.08);
+        let cur = Self::morph_lerp(anchor, full_target, tm);
+        let t_norm = t_cl.clamp(0.0, 1.0);
+        let rad = anchor.height() * 0.5 * (1.0 - t_norm) + 16.0 * t_norm;
+        let alpha = (t_cl * 1.5).clamp(0.0, 1.0);
+
+        let mut close_clicked = false;
+        root_ui.scope_builder(
+            egui::UiBuilder::new().layer_id(layer_id).max_rect(screen),
+            |ui| {
+                ui.set_clip_rect(screen);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let _blk = ui.interact(
+                    cur,
+                    egui::Id::unique("ev_pop_blocker"),
+                    Sense::click_and_drag(),
+                );
+                if glass::is_enabled() {
+                    let over = glass::ShapeOverrides {
+                        radius: Some(rad),
+                        brightness: Some(0.60),
+                        ..glass::ShapeOverrides::default()
+                    };
+                    ui.painter().add(glass::make_shape_over(
+                        cur,
+                        scene,
+                        egui::Id::unique("ev_pop_glass"),
+                        alpha,
+                        over,
+                    ));
+                } else {
+                    ui.painter().rect_filled(
+                        cur,
+                        rad.min(cur.height() * 0.5),
+                        color_alpha_mul(Color32::from_rgb(22, 23, 29), alpha),
+                    );
+                }
+
+                if t_cl > 0.42 {
+                    let content_a = ((t_cl - 0.42) / 0.58).clamp(0.0, 1.0);
+                    let inner_w = full_target.width() - 24.0;
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(Rect::from_min_size(
+                                full_target.min + Vec2::new(12.0, 10.0),
+                                Vec2::new(inner_w, ph - 20.0),
+                            ))
+                            .layout(egui::Layout::top_down(egui::Align::Center)),
+                        |ui| {
+                            ui.set_clip_rect(cur.intersect(screen));
+                            ui.spacing_mut().item_spacing.y = 0.0;
+
+                            let hr = snap_center_rect(ui, inner_w, 18.0);
+                            ui.painter().text(
+                                pos2(full_target.center().x, hr.center().y),
+                                egui::Align2::CENTER_CENTER,
+                                tr(lang, "ev_title"),
+                                FontId::proportional(12.0),
+                                color_alpha_mul(Color32::WHITE, content_a),
+                            );
+                            if content_a > 0.15 {
+                                let close_r = Rect::from_center_size(
+                                    pos2(full_target.right() - 18.0, full_target.top() + 19.0),
+                                    Vec2::splat(22.0),
+                                );
+                                let cr = ui.interact(
+                                    close_r,
+                                    egui::Id::unique("ev_pop_close"),
+                                    if allow_interact { Sense::click() } else { Sense::hover() },
+                                );
+                                let xc = close_r.center();
+                                let col = if cr.hovered() { INK } else { MUTED };
+                                let st = Stroke::new(1.4, color_alpha_mul(col, content_a));
+                                ui.painter().line_segment([pos2(xc.x - 4.0, xc.y - 4.0), pos2(xc.x + 4.0, xc.y + 4.0)], st);
+                                ui.painter().line_segment([pos2(xc.x - 4.0, xc.y + 4.0), pos2(xc.x + 4.0, xc.y - 4.0)], st);
+                                if cr.clicked() {
+                                    close_clicked = true;
+                                }
+                            }
+
+                            ui.add_space(8.0);
+                            let sr = snap_center_rect(ui, inner_w, 26.0);
+                            if content_a > 0.2 {
+                                ios_widgets::ios_slider_at(
+                                    ui,
+                                    sr,
+                                    egui::Id::unique("ev_b_slider"),
+                                    &mut self.ev_b_value,
+                                    -2.0,
+                                    2.0,
+                                    2,
+                                );
+                            }
+
+                            ui.add_space(10.0);
+                            let row_r = Rect::from_min_size(
+                                ui.available_rect_before_wrap().min,
+                                Vec2::new(inner_w, 32.0),
+                            );
+                            ui.allocate_rect(row_r, Sense::hover());
+                            let r1 = Rect::from_min_max(row_r.min, pos2(row_r.center().x - 5.0, row_r.bottom()));
+                            let r2 = Rect::from_min_max(pos2(row_r.center().x + 5.0, row_r.top()), row_r.max);
+
+                            let o1 = ui.scope_builder(egui::UiBuilder::new().max_rect(r1), |ui| {
+                                glass_widgets::glass_button(
+                                    ui,
+                                    r1.width(),
+                                    32.0,
+                                    egui::Id::unique("ev_match_a_btn"),
+                                    tr(lang, "ev_match_a"),
+                                    scene,
+                                    true,
+                                    false,
+                                )
+                            });
+                            let o2 = ui.scope_builder(egui::UiBuilder::new().max_rect(r2), |ui| {
+                                glass_widgets::glass_button(
+                                    ui,
+                                    r2.width(),
+                                    32.0,
+                                    egui::Id::unique("ev_reset_btn"),
+                                    tr(lang, "ev_reset"),
+                                    scene,
+                                    false,
+                                    false,
+                                )
+                            });
+
+                            if o1.inner.clicked() {
+                                if let (Some(a), Some(b)) = (&self.shot_a, &self.shot_b) {
+                                    self.ev_b_value = (a.feedback.ev_offset() - b.feedback.ev_offset())
+                                        .clamp(-2.0, 2.0);
+                                }
+                            }
+                            if o2.inner.clicked() {
+                                self.ev_b_value = 0.0;
+                            }
+                        },
+                    );
+                }
+            },
+        );
+
+        if close_clicked {
+            self.ev_panel_open = false;
+        }
+        if (self.ev_panel_t - target).abs() > 0.001 || self.ev_panel_vel.abs() > 0.01 {
+            ctx.request_repaint();
+        }
+
+        Some(cur)
+    }
 
     fn paint_bottom_tab(
         &mut self,
@@ -3415,6 +4499,8 @@ impl eframe::App for SecondLookApp {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
         self.poll_workers(&ctx);
+        self.poll_ev_results(&ctx);
+        self.ensure_ev_preview(&ctx);
 
         let lang = self.settings.language;
         if !self.settings.beautiful_animations {
@@ -3446,6 +4532,52 @@ impl eframe::App for SecondLookApp {
         }
 
         let dt = ctx.input(|input| input.stable_dt).min(0.05);
+        if self.blink_active && self.shot_b.is_some() && !self.settings_open {
+            self.blink_timer += dt;
+            if self.blink_timer >= self.blink_interval.max(0.1) {
+                self.blink_timer = 0.0;
+                self.blink_show_b = !self.blink_show_b;
+            }
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if self.blink_active && self.shot_b.is_none() {
+            self.blink_active = false;
+        }
+
+        if self.auto_wipe {
+            if self.compare_mode
+                && self.compare_view == CompareView::Wipe
+                && self.shot_b.is_some()
+                && !self.settings_open
+            {
+                self.auto_wipe_phase += dt * 1.6;
+                self.wipe_pos = (0.5 + 0.40 * self.auto_wipe_phase.sin()).clamp(0.03, 0.97);
+                ctx.request_repaint_after(Duration::from_millis(16));
+            } else if self.settings_open
+                || !self.compare_mode
+                || self.compare_view != CompareView::Wipe
+                || self.shot_b.is_none()
+            {
+                self.auto_wipe = false;
+            }
+        }
+
+        let ptr_now_for_dock = ctx.input(|i| i.pointer.hover_pos());
+        let ptr_over_dock_ui = ptr_now_for_dock
+            .map(|p| self.dock_ui_rects.iter().any(|r| r.contains(p)))
+            .unwrap_or(false);
+        let loupe_wheel_capture = self.loupe_on
+            && !self.settings_open
+            && !ptr_over_dock_ui
+            && ptr_now_for_dock
+                .map(|p| self.center_pane_rect.map(|r| r.contains(p)).unwrap_or(false))
+                .unwrap_or(false);
+        if loupe_wheel_capture {
+            let wy = ctx.input(|i| i.smooth_scroll_delta.y);
+            if wy.abs() > 0.01 {
+                self.loupe_mag_target = (self.loupe_mag_target + (wy * 0.012).clamp(-0.6, 0.6)).clamp(2.0, 12.0);
+            }
+        }
+        let input_blocked_central = ptr_over_dock_ui || loupe_wheel_capture;
         self.loading_fx.update(
             self.loading > 0,
             dt,
@@ -3471,6 +4603,16 @@ impl eframe::App for SecondLookApp {
             ))
         }) {
             self.start_open(false);
+        }
+        if !self.settings_open && self.shot_a.is_some() && self.shot_b.is_some() {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::B)) {
+                self.toggle_blink_tool();
+            }
+        }
+        if !self.settings_open && self.shot_a.is_some() {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::M)) {
+                self.toggle_loupe_tool();
+            }
         }
         if !self.settings_open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::J)) {
             let next = !(self.clip_hi_overlay || self.clip_sh_overlay);
@@ -3504,6 +4646,10 @@ impl eframe::App for SecondLookApp {
             if self.settings_open {
                 self.settings_open = false;
                 self.confirm_delete_until = None;
+            } else if self.blink_active {
+                self.blink_active = false;
+            } else if self.loupe_on {
+                self.loupe_on = false;
             } else if self.loading_fx.is_visible() {
                 self.loading_fx.dismiss();
             } else if self.fullscreen {
@@ -4036,7 +5182,68 @@ impl eframe::App for SecondLookApp {
             let clip_sh_on = self.clip_sh_overlay ^ hold_sh;
             let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
             let mut hovered_hex: Option<String> = None;
+            self.center_pane_rect = Some(ui.available_rect_before_wrap());
+            self.loupe_frames.clear();
+            let ev_tex_b = self.shot_b.as_ref().and_then(|b| self.ev_texture_for(b));
+            let pane_sense = if input_blocked_central { Sense::hover() } else { Sense::click_and_drag() };
 
+            if self.blink_active && self.shot_a.is_some() && self.shot_b.is_some() {
+                let (a_ref, b_ref) = (self.shot_a.as_ref().unwrap(), self.shot_b.as_ref().unwrap());
+                let peek_b = self.blink_show_b;
+                let shown = if peek_b { b_ref } else { a_ref };
+                let full = ui.available_rect_before_wrap();
+                ui.allocate_rect(full, Sense::hover());
+                let (_, base) = fit_rect(full, tex_size(&shown.texture), 1.0);
+                let resp = ui.interact(full, ui.scope_id().with("blink_pane"), pane_sense);
+                view_a.handle_input(ui, &resp, full, base, input_blocked_central);
+                let draw_rect = view_draw_rect(full, base, &view_a);
+                let shown_ev = if peek_b { ev_tex_b.as_ref() } else { None };
+                paint_shot(ui, shown, draw_rect, full_uv(), full, loading_amount, clip_hi_on, clip_sh_on, self.settings.pixel_zoom && view_a.zoom > 1.02, shown_ev);
+                self.loupe_frames.push((if peek_b { 1 } else { 0 }, draw_rect, full_uv(), full));
+
+                let scene = glass::GlassScene {
+                    base_bg: panel_bg,
+                    layer0: shown.glass_blur.clone().map(|tex| glass::GlassLayer {
+                        tex,
+                        draw_rect,
+                        uv: full_uv(),
+                        visible: draw_rect.intersect(full),
+                    }),
+                    layer1: None,
+                    divider_x: None,
+                    chips: [None, None],
+                };
+                let scene_opt = if scene.layer0.is_some() { Some(&scene) } else { None };
+                let slot_col = if peek_b { SLOT_B_COLOR } else { SLOT_A_COLOR };
+                let slot_name = if peek_b { "B" } else { "A" };
+                let badge_text = format!("{} · {}", tr(lang, "blink_badge"), slot_name);
+                let ind_rect = paint_chip_at(
+                    ui.painter(),
+                    full.min + Vec2::new(10.0, 10.0),
+                    &badge_text,
+                    Some(slot_col),
+                    1.0,
+                    scene_opt,
+                    "chip_blink_badge",
+                );
+                let ind_resp = ui.interact(ind_rect, egui::Id::unique("blink_badge_click"), Sense::click());
+                if ind_resp.clicked() {
+                    self.blink_pop_dismissed = !self.blink_pop_dismissed;
+                }
+                if loading_amount < 0.01 {
+                    let bot_inset = if self.bottom_panel_collapsed { 30.0 } else { 0.0 };
+                    paint_chip_bottom(
+                        ui.painter(),
+                        full.center().x,
+                        full.bottom() - 4.0 - bot_inset,
+                        tr(lang, "chip_blink_hint"),
+                        1.0,
+                        scene_opt,
+                        "chip_hint_blink",
+                    );
+                }
+                center_scene = Some(scene);
+            } else {
             match (&self.shot_a, &self.shot_b, self.compare_mode) {
                 (Some(a), Some(b), true) => match self.compare_view {
                     CompareView::SideBySide => {
@@ -4053,25 +5260,27 @@ impl eframe::App for SecondLookApp {
                         let (_, base_a) = fit_rect(r_a, tex_size(&a.texture), 1.0);
                         let (_, base_b) = fit_rect(r_b, tex_size(&b.texture), 1.0);
                         let resp_a =
-                            ui.interact(r_a, ui.scope_id().with("compare_pane_a"), Sense::click_and_drag());
+                            ui.interact(r_a, ui.scope_id().with("compare_pane_a"), pane_sense);
                         let resp_b =
-                            ui.interact(r_b, ui.scope_id().with("compare_pane_b"), Sense::click_and_drag());
+                            ui.interact(r_b, ui.scope_id().with("compare_pane_b"), pane_sense);
 
                         if self.settings.sync_zoom {
                             let mut shared = view_a;
-                            shared.handle_input(ui, &resp_a, r_a, base_a);
-                            shared.handle_input(ui, &resp_b, r_b, base_b);
+                            shared.handle_input(ui, &resp_a, r_a, base_a, input_blocked_central);
+                            shared.handle_input(ui, &resp_b, r_b, base_b, input_blocked_central);
                             view_a = shared;
                             view_b = shared;
                         } else {
-                            view_a.handle_input(ui, &resp_a, r_a, base_a);
-                            view_b.handle_input(ui, &resp_b, r_b, base_b);
+                            view_a.handle_input(ui, &resp_a, r_a, base_a, input_blocked_central);
+                            view_b.handle_input(ui, &resp_b, r_b, base_b, input_blocked_central);
                         }
 
                         let draw_a = view_draw_rect(r_a, base_a, &view_a);
                         let draw_b = view_draw_rect(r_b, base_b, &view_b);
-                        paint_shot(ui, a, draw_a, full_uv(), r_a, loading_amount, clip_hi_on, clip_sh_on, self.settings.pixel_zoom && view_a.zoom > 1.02);
-                        paint_shot(ui, b, draw_b, full_uv(), r_b, loading_amount, clip_hi_on, clip_sh_on, self.settings.pixel_zoom && view_b.zoom > 1.02);
+                        paint_shot(ui, a, draw_a, full_uv(), r_a, loading_amount, clip_hi_on, clip_sh_on, self.settings.pixel_zoom && view_a.zoom > 1.02, None);
+                        paint_shot(ui, b, draw_b, full_uv(), r_b, loading_amount, clip_hi_on, clip_sh_on, self.settings.pixel_zoom && view_b.zoom > 1.02, ev_tex_b.as_ref());
+                        self.loupe_frames.push((0, draw_a, full_uv(), r_a));
+                        self.loupe_frames.push((1, draw_b, full_uv(), r_b));
 
                         let scene = glass::GlassScene {
                             base_bg: panel_bg,
@@ -4114,6 +5323,21 @@ impl eframe::App for SecondLookApp {
                             scene_opt,
                             "chip_b_side",
                         );
+                        if ev_tex_b.is_some() {
+                            paint_chip_at(
+                                ui.painter(),
+                                pos2(r_b.left() + 10.0, r_b.top() + 40.0),
+                                &trf(
+                                    lang,
+                                    "ev_badge_fmt",
+                                    &[("ev", &format!("{:+.2}", self.ev_b_value))],
+                                ),
+                                Some(accent()),
+                                1.0,
+                                scene_opt,
+                                "chip_ev_side",
+                            );
+                        }
                         if view_a.zoom > 1.02 {
                             paint_chip_at(
                                 ui.painter(),
@@ -4125,7 +5349,7 @@ impl eframe::App for SecondLookApp {
                                 "chip_zoom_a",
                             );
                         }
-                        if self.settings.color_probe && loading_amount < 0.01 {
+                        if self.settings.color_probe && !self.loupe_on && loading_amount < 0.01 {
                             let p = paint_color_probe(ui, r_a, draw_a, full_uv(), pointer_pos, a, "A", Some((b, "B")), scene_opt);
                             let q = paint_color_probe(ui, r_b, draw_b, full_uv(), pointer_pos, b, "B", Some((a, "A")), scene_opt);
                             hovered_hex = p.or(q);
@@ -4157,21 +5381,24 @@ impl eframe::App for SecondLookApp {
                             pos2(split_x, pane.center().y),
                             Vec2::new(34.0, pane.height()),
                         );
+                        let div_sense = if input_blocked_central { Sense::hover() } else { Sense::drag() };
                         let div_resp =
-                            ui.interact(div_rect, ui.scope_id().with("wipe_divider"), Sense::drag());
+                            ui.interact(div_rect, ui.scope_id().with("wipe_divider"), div_sense);
                         let pane_resp =
-                            ui.interact(pane, ui.scope_id().with("wipe_pane"), Sense::click_and_drag());
+                            ui.interact(pane, ui.scope_id().with("wipe_pane"), pane_sense);
 
                         if div_resp.dragged() || div_resp.hovered() {
                             ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
                         }
                         if div_resp.dragged() {
+                            self.auto_wipe = false;
                             if let Some(ptr) = ctx.input(|i| i.pointer.interact_pos()) {
                                 self.wipe_pos =
                                     ((ptr.x - pane.left()) / pane.width()).clamp(0.03, 0.97);
                                 split_x = pane.left() + pane.width() * self.wipe_pos;
                             }
                         } else if pane_resp.dragged() {
+                            self.auto_wipe = false;
                             if let Some(ptr) = ctx.input(|i| i.pointer.interact_pos()) {
                                 self.wipe_pos =
                                     ((ptr.x - pane.left()) / pane.width()).clamp(0.03, 0.97);
@@ -4182,7 +5409,7 @@ impl eframe::App for SecondLookApp {
                         let fit_view = ViewTransform::default();
                         let draw_full_b = view_draw_rect(pane, base_b, &fit_view);
                         let draw_full_a = view_draw_rect(pane, base_a, &fit_view);
-                        paint_shot(ui, b, draw_full_b, full_uv(), pane, loading_amount, clip_hi_on, clip_sh_on, false);
+                        paint_shot(ui, b, draw_full_b, full_uv(), pane, loading_amount, clip_hi_on, clip_sh_on, false, ev_tex_b.as_ref());
 
                         let u_max =
                             ((split_x - draw_full_a.left()) / draw_full_a.width()).clamp(0.0, 1.0);
@@ -4194,7 +5421,7 @@ impl eframe::App for SecondLookApp {
                                 pos2(right_x, draw_full_a.bottom()),
                             );
                             let uv_a = Rect::from_min_max(pos2(0.0, 0.0), pos2(u_max, 1.0));
-                            paint_shot(ui, a, rect_a_vis, uv_a, pane, loading_amount, clip_hi_on, clip_sh_on, false);
+                            paint_shot(ui, a, rect_a_vis, uv_a, pane, loading_amount, clip_hi_on, clip_sh_on, false, None);
                             layer_a = a.glass_blur.clone().map(|tex| glass::GlassLayer {
                                 tex,
                                 draw_rect: rect_a_vis,
@@ -4278,7 +5505,21 @@ impl eframe::App for SecondLookApp {
                             scene_opt,
                             "chip_b_wipe",
                         );
-                        if self.settings.color_probe && loading_amount < 0.01 {
+                        if ev_tex_b.is_some() {
+                            paint_chip_right(
+                                ui.painter(),
+                                pos2(pane.right() - 8.0, pane.top() + 40.0),
+                                &trf(
+                                    lang,
+                                    "ev_badge_fmt",
+                                    &[("ev", &format!("{:+.2}", self.ev_b_value))],
+                                ),
+                                Some(accent()),
+                                scene_opt,
+                                "chip_ev_wipe",
+                            );
+                        }
+                        if self.settings.color_probe && !self.loupe_on && loading_amount < 0.01 {
                             let over_a = pointer_pos.map(|p| p.x < split_x).unwrap_or(true);
                             let (ms, ml, os, ol, dr) = if over_a {
                                 (a, "A", b, "B", draw_full_a)
@@ -4298,6 +5539,15 @@ impl eframe::App for SecondLookApp {
                                 scene_opt,
                                 "chip_hint_wipe",
                             );
+                        }
+                        if u_max > 0.0005 {
+                            let split_px = draw_full_a.left() + u_max * draw_full_a.width();
+                            let pane_a_vis = Rect::from_min_max(pane.min, pos2(split_px.min(pane.right()), pane.bottom()));
+                            self.loupe_frames.push((0, draw_full_a, full_uv(), pane_a_vis));
+                            let pane_b_vis = Rect::from_min_max(pos2(split_px.min(pane.right()), pane.top()), pane.max);
+                            self.loupe_frames.push((1, draw_full_b, full_uv(), pane_b_vis));
+                        } else {
+                            self.loupe_frames.push((1, draw_full_b, full_uv(), pane));
                         }
                         center_scene = Some(scene);
                     }
@@ -4324,8 +5574,8 @@ impl eframe::App for SecondLookApp {
                         let diff_glass = self.diff_cache.as_ref().unwrap().4.clone();
                         let (_, base) = fit_rect(full, tex_size(&diff_tex), 1.0);
                         let resp =
-                            ui.interact(full, ui.scope_id().with("diff_pane"), Sense::click_and_drag());
-                        view_diff.handle_input(ui, &resp, full, base);
+                            ui.interact(full, ui.scope_id().with("diff_pane"), pane_sense);
+                        view_diff.handle_input(ui, &resp, full, base, input_blocked_central);
                         let draw_rect = view_draw_rect(full, base, &view_diff);
                         ui.painter().with_clip_rect(full).image(
                             diff_tex.id(),
@@ -4393,10 +5643,11 @@ impl eframe::App for SecondLookApp {
                     let full = ui.available_rect_before_wrap();
                     ui.allocate_rect(full, Sense::hover());
                     let (_, base) = fit_rect(full, tex_size(&shown.texture), 1.0);
-                    let resp = ui.interact(full, ui.scope_id().with("single_pane"), Sense::click_and_drag());
-                    view_a.handle_input(ui, &resp, full, base);
+                    let resp = ui.interact(full, ui.scope_id().with("single_pane"), pane_sense);
+                    view_a.handle_input(ui, &resp, full, base, input_blocked_central);
                     let draw_rect = view_draw_rect(full, base, &view_a);
-                    paint_shot(ui, shown, draw_rect, full_uv(), full, loading_amount, clip_hi_on, clip_sh_on, self.settings.pixel_zoom && view_a.zoom > 1.02);
+                    paint_shot(ui, shown, draw_rect, full_uv(), full, loading_amount, clip_hi_on, clip_sh_on, self.settings.pixel_zoom && view_a.zoom > 1.02, if peek_b { ev_tex_b.as_ref() } else { None });
+                    self.loupe_frames.push((if peek_b { 1 } else { 0 }, draw_rect, full_uv(), full));
                     let (badge_text, badge_color) = if peek_b {
                         (
                             trf(lang, "peek_b_fmt", &[("name", &shown.name)]),
@@ -4427,6 +5678,21 @@ impl eframe::App for SecondLookApp {
                         scene_opt,
                         "chip_single_badge",
                     );
+                    if peek_b && ev_tex_b.is_some() {
+                        paint_chip_at(
+                            ui.painter(),
+                            pos2(full.left() + 10.0, full.top() + 40.0),
+                            &trf(
+                                lang,
+                                "ev_badge_fmt",
+                                &[("ev", &format!("{:+.2}", self.ev_b_value))],
+                            ),
+                            Some(accent()),
+                            1.0,
+                            scene_opt,
+                            "chip_ev_single",
+                        );
+                    }
                     if view_a.zoom > 1.02 {
                         paint_chip_at(
                             ui.painter(),
@@ -4438,7 +5704,7 @@ impl eframe::App for SecondLookApp {
                             "chip_zoom_single",
                         );
                     }
-                    if self.settings.color_probe && loading_amount < 0.01 {
+                    if self.settings.color_probe && !self.loupe_on && loading_amount < 0.01 {
                         hovered_hex = paint_color_probe(ui, full, draw_rect, full_uv(), pointer_pos, shown, if peek_b { "B" } else { "A" }, None, scene_opt);
                     }
                     center_scene = Some(scene);
@@ -4446,6 +5712,7 @@ impl eframe::App for SecondLookApp {
                 _ => {
                     self.paint_empty_screen(ui);
                 }
+            }
             }
 
             self.view_a = view_a;
@@ -4500,12 +5767,17 @@ impl eframe::App for SecondLookApp {
                 self.loading_fx.dismiss();
             }
         }
+        self.paint_loupe(root_ui, &ctx, center_scene.as_ref());
+        self.paint_tool_dock(root_ui, &ctx, self.settings.language, center_scene.as_ref());
         self.paint_review_tab(root_ui, &ctx, self.settings.language);
         self.paint_bottom_tab(root_ui, &ctx, self.settings.language, center_scene.as_ref());
         self.paint_settings_backdrop(root_ui, center_scene.as_ref());
         self.paint_settings(root_ui, &ctx, center_scene.as_ref());
         self.paint_settings_morph_button(root_ui, center_scene.as_ref(), self.settings.language);
         self.prev_center_scene = center_scene.clone();
+        if self.ev_in_flight {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
         if self.loading > 0
             || self.loading_fx.is_visible()
             || (hold_hi || hold_sh)
