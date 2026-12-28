@@ -609,11 +609,30 @@ pub fn paint(
     painter.add(make_shape(rect, scene, id, opacity));
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct ShapeOverrides {
+    pub radius: Option<f32>,
+    pub tint: Option<[u8; 3]>,
+    pub rim_alpha: Option<f32>,
+    pub highlight: Option<f32>,
+    pub shadow: Option<f32>,
+}
+
 pub fn make_shape(
     rect: Rect,
     scene: Option<&GlassScene>,
     id: egui::Id,
     opacity: f32,
+) -> Shape {
+    make_shape_over(rect, scene, id, opacity, ShapeOverrides::default())
+}
+
+pub fn make_shape_over(
+    rect: Rect,
+    scene: Option<&GlassScene>,
+    id: egui::Id,
+    opacity: f32,
+    over: ShapeOverrides,
 ) -> Shape {
     if !is_enabled() || rect.width() < 2.0 || rect.height() < 2.0 {
         return Shape::Noop;
@@ -710,24 +729,30 @@ pub fn make_shape(
 
     let shadow_spread = (p.shadow_blur * 3.0 + p.shadow_offset + 12.0).clamp(15.0, 120.0);
 
+    let radius = over.radius.unwrap_or(p.radius);
+    let tint_rgb = over.tint.unwrap_or(p.tint);
+    let rim_alpha = over.rim_alpha.unwrap_or(p.rim_alpha);
+    let highlight = over.highlight.unwrap_or(p.highlight);
+    let shadow = over.shadow.unwrap_or(p.shadow);
+
     let uniforms = GlassUniforms {
         rect: rect_minmax(rect),
-        screen: [0.0, 0.0, p.radius, p.bevel],
+        screen: [0.0, 0.0, radius, p.bevel],
         optics: [p.refraction, p.dispersion, p.blur_radius, p.center_ca],
         tint: [
-            p.tint[0] as f32 / 255.0,
-            p.tint[1] as f32 / 255.0,
-            p.tint[2] as f32 / 255.0,
+            tint_rgb[0] as f32 / 255.0,
+            tint_rgb[1] as f32 / 255.0,
+            tint_rgb[2] as f32 / 255.0,
             p.tint_alpha.clamp(0.0, 1.0),
         ],
         style: [
-            p.highlight,
+            highlight,
             p.saturation,
             opacity.clamp(0.0, 1.0),
-            p.shadow,
+            shadow,
         ],
         misc: [
-            p.rim_alpha,
+            rim_alpha,
             if scene.map(|s| s.layer0.is_some() || s.layer1.is_some() || s.divider_x.is_some()).unwrap_or(false) {
                 1.0
             } else {
@@ -754,7 +779,7 @@ pub fn make_shape(
         light: [lx, ly, 0.0, 0.0],
     };
 
-    let shadow_pad = if p.shadow > 0.01 {
+    let shadow_pad = if shadow > 0.01 {
         shadow_spread * opacity.clamp(0.2, 1.0)
     } else {
         2.0

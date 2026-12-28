@@ -578,6 +578,25 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
         "glass_grp_tint" => pick(lang, "Тонировка и цвет стекла", "Glass tint and color"),
         "glass_grp_light" => pick(lang, "Подсветка кромок и блики", "Rim lighting and highlights"),
         "glass_grp_shadow" => pick(lang, "Тень под стеклом", "Drop shadow"),
+        "glass_grp_seg" => pick(lang, "Селектор и морфинг", "Selector motion"),
+        "g_seg_spring" => pick(lang, "Упругость селектора", "Selector spring stiffness"),
+        "g_seg_spring_tip" => pick(
+            lang,
+            "Насколько быстро и резко капсула селектора летит к выбранному сегменту.",
+            "How fast and snappy the selector capsule travels to the chosen segment.",
+        ),
+        "g_seg_damping" => pick(lang, "Затухание колебаний", "Spring damping"),
+        "g_seg_damping_tip" => pick(
+            lang,
+            "Меньше значение — больше перелёта и колебаний капсулы при прилипании. Больше — движение без перелёта.",
+            "Lower values add overshoot and jiggle when the capsule lands. Higher values settle without overshooting.",
+        ),
+        "g_seg_stretch" => pick(lang, "Вытягивание капли", "Capsule stretch"),
+        "g_seg_stretch_tip" => pick(
+            lang,
+            "Насколько сильно капсула растягивается по ходу движения и тянет хвост за собой.",
+            "How strongly the capsule stretches with velocity and pulls a trailing tail.",
+        ),
 
         "g_radius" => pick(lang, "Радиус скругления углов", "Corner radius"),
         "g_radius_tip" => pick(

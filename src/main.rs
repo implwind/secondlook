@@ -7,6 +7,7 @@ mod i18n;
 mod loading;
 mod logging;
 mod raw_support;
+mod seg;
 mod settings;
 
 use std::io::{Read, Write};
@@ -632,6 +633,7 @@ impl SettingsNote {
 struct SecondLookApp {
     shot_a: Option<Shot>,
     shot_b: Option<Shot>,
+    compare_seg: seg::SegMorph,
     compare_mode: bool,
     compare_view: CompareView,
     diff_gain: f32,
@@ -1055,6 +1057,7 @@ impl SecondLookApp {
         let mut app = Self {
             shot_a: None,
             shot_b: None,
+            compare_seg: seg::SegMorph::default(),
             compare_mode: false,
             compare_view: CompareView::SideBySide,
             diff_gain: 4.0,
@@ -2396,6 +2399,11 @@ fn glass_params_widgets(ui: &mut egui::Ui, lang: Language, w: f32, p: &mut setti
     changed |= glass_slider_f32(ui, w, lang, "g_shadow_blur", "g_shadow_blur_tip", &mut p.shadow_blur, 1.0, 30.0, 1);
     changed |= glass_slider_f32(ui, w, lang, "g_shadow_offset", "g_shadow_offset_tip", &mut p.shadow_offset, 0.0, 20.0, 1);
 
+    glass_group_header(ui, tr(lang, "glass_grp_seg"), w);
+    changed |= glass_slider_f32(ui, w, lang, "g_seg_spring", "g_seg_spring_tip", &mut p.seg_spring, 120.0, 1000.0, 0);
+    changed |= glass_slider_f32(ui, w, lang, "g_seg_damping", "g_seg_damping_tip", &mut p.seg_damping, 8.0, 80.0, 1);
+    changed |= glass_slider_f32(ui, w, lang, "g_seg_stretch", "g_seg_stretch_tip", &mut p.seg_stretch, 0.0, 3.0, 2);
+
     changed
 }
 
@@ -2620,20 +2628,36 @@ impl eframe::App for SecondLookApp {
                         ui.separator();
                         ui.checkbox(&mut self.compare_mode, tr(lang, "compare"));
                         if self.compare_mode {
-                            ui.selectable_value(
-                                &mut self.compare_view,
-                                CompareView::SideBySide,
+                            let labels = [
                                 tr(lang, "view_side"),
-                            )
-                            .on_hover_text(tr(lang, "view_side_tip"));
-                            ui.selectable_value(&mut self.compare_view, CompareView::Wipe, tr(lang, "view_wipe"))
-                                .on_hover_text(tr(lang, "view_wipe_tip"));
-                            ui.selectable_value(
-                                &mut self.compare_view,
-                                CompareView::Difference,
+                                tr(lang, "view_wipe"),
                                 tr(lang, "view_diff"),
-                            )
-                            .on_hover_text(tr(lang, "view_diff_tip"));
+                            ];
+                            let tips = [
+                                tr(lang, "view_side_tip"),
+                                tr(lang, "view_wipe_tip"),
+                                tr(lang, "view_diff_tip"),
+                            ];
+                            let selected = match self.compare_view {
+                                CompareView::SideBySide => 0,
+                                CompareView::Wipe => 1,
+                                CompareView::Difference => 2,
+                            };
+                            if let Some(idx) = seg::show_seg_selector(
+                                ui,
+                                egui::Id::unique("compare_view_selector"),
+                                labels,
+                                tips,
+                                selected,
+                                &mut self.compare_seg,
+                                &self.settings.glass,
+                            ) {
+                                self.compare_view = match idx {
+                                    0 => CompareView::SideBySide,
+                                    1 => CompareView::Wipe,
+                                    _ => CompareView::Difference,
+                                };
+                            }
                         }
                         if ui
                             .button("<-> A/B (F)")

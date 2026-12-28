@@ -51,6 +51,9 @@ pub struct GlassParams {
     pub shadow_blur: f32,
     pub shadow_offset: f32,
     pub light_angle: f32,
+    pub seg_spring: f32,
+    pub seg_damping: f32,
+    pub seg_stretch: f32,
 }
 
 impl Default for GlassParams {
@@ -79,6 +82,9 @@ impl Default for GlassParams {
             shadow_blur: 8.0,
             shadow_offset: 5.0,
             light_angle: -120.0,
+            seg_spring: 360.0,
+            seg_damping: 24.0,
+            seg_stretch: 1.0,
         }
     }
 }
@@ -151,6 +157,9 @@ impl GlassParams {
             "shadow_blur" => fset!(shadow_blur, 1.0, 30.0),
             "shadow_offset" => fset!(shadow_offset, 0.0, 20.0),
             "light_angle" => fset!(light_angle, -180.0, 180.0),
+            "seg_spring" => fset!(seg_spring, 120.0, 1000.0),
+            "seg_damping" => fset!(seg_damping, 8.0, 80.0),
+            "seg_stretch" => fset!(seg_stretch, 0.0, 3.0),
             _ => {}
         }
     }
@@ -181,6 +190,9 @@ impl GlassParams {
         let _ = writeln!(s, "glass_shadow_blur = {}", self.shadow_blur);
         let _ = writeln!(s, "glass_shadow_offset = {}", self.shadow_offset);
         let _ = writeln!(s, "glass_light_angle = {}", self.light_angle);
+        let _ = writeln!(s, "glass_seg_spring = {}", self.seg_spring);
+        let _ = writeln!(s, "glass_seg_damping = {}", self.seg_damping);
+        let _ = writeln!(s, "glass_seg_stretch = {}", self.seg_stretch);
     }
 }
 
