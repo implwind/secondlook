@@ -29,6 +29,7 @@ struct Uniforms {
     chip0_col: vec4<f32>,
     chip1_rect: vec4<f32>,
     chip1_col: vec4<f32>,
+    fx: vec4<f32>,
 };
 
 @group(0) @binding(0) var tex0: texture_2d<f32>;
@@ -130,6 +131,49 @@ fn ign(p: vec2<f32>) -> f32 {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    if u.fx.x > 0.5 {
+        let amt = clamp(u.fx.y, 0.0, 1.0);
+        let br = max(u.fx.z, 0.0) * amt;
+        let n = 28u;
+        let nf = f32(n);
+        let rot = ign(floor(in.pos_pt * 0.5)) * 6.2831853;
+        let cr = cos(rot);
+        let sr = sin(rot);
+        var acc = vec3<f32>(0.0);
+        var pmask = 0.0;
+        for (var i = 0u; i < n; i = i + 1u) {
+            let fi = f32(i) + 0.5;
+            let rr = sqrt(fi / nf) * br;
+            let a = f32(i) * 2.39996323;
+            let ox = cos(a) * rr;
+            let oy = sin(a) * rr;
+            let off = vec2<f32>(ox * cr - oy * sr, ox * sr + oy * cr);
+            let q = in.pos_pt + off;
+            acc = acc + sample_scene(q);
+            if u.misc.y > 0.5 {
+                let in0 = q.x >= u.l0_vis.x && q.x <= u.l0_vis.z && q.y >= u.l0_vis.y && q.y <= u.l0_vis.w;
+                let in1 = q.x >= u.l1_vis.x && q.x <= u.l1_vis.z && q.y >= u.l1_vis.y && q.y <= u.l1_vis.w;
+                if in0 || in1 {
+                    pmask = pmask + 1.0;
+                }
+            }
+        }
+        var col = acc / nf;
+        let m = pmask / nf;
+        let luma = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));
+        col = mix(col, vec3<f32>(luma), 0.88 * amt);
+        col = col * (1.0 - 0.50 * amt);
+
+        if u.misc.z > 0.5 {
+            col = linear_from_gamma_rgb(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)));
+        }
+
+        let w_photo = m * amt;
+        let dim_rest = u.fx.w * amt;
+        let out_a = clamp(w_photo + (1.0 - w_photo) * dim_rest, 0.0, 1.0);
+        return vec4<f32>(col * w_photo, out_a);
+    }
+
     let center = (u.rect.xy + u.rect.zw) * 0.5;
     let half_size = max((u.rect.zw - u.rect.xy) * 0.5, vec2<f32>(0.5));
     let radius = clamp(u.screen.z, 0.0, min(half_size.x, half_size.y));
@@ -256,6 +300,7 @@ struct GlassUniforms {
     chip0_col: [f32; 4],
     chip1_rect: [f32; 4],
     chip1_col: [f32; 4],
+    fx: [f32; 4],
 }
 
 impl GlassUniforms {
@@ -675,6 +720,7 @@ pub struct ShapeOverrides {
     pub rim_alpha: Option<f32>,
     pub highlight: Option<f32>,
     pub shadow: Option<f32>,
+    pub brightness: Option<f32>,
 }
 
 pub fn make_shape(
@@ -693,7 +739,51 @@ pub fn make_shape_over(
     opacity: f32,
     over: ShapeOverrides,
 ) -> Shape {
-    if !is_enabled() || rect.width() < 2.0 || rect.height() < 2.0 {
+    make_shape_impl(rect, scene, id, opacity, over, [0.0; 4], true)
+}
+
+pub fn paint_backdrop_fx(
+    painter: &egui::Painter,
+    rect: Rect,
+    scene: Option<&GlassScene>,
+    id: egui::Id,
+    amount: f32,
+    blur_px: f32,
+) {
+    let amt = amount.clamp(0.0, 1.0);
+    if amt <= 0.002 || rect.width() < 2.0 || rect.height() < 2.0 {
+        return;
+    }
+    if is_available() {
+        let sh = make_shape_impl(
+            rect,
+            scene,
+            id,
+            1.0,
+            ShapeOverrides::default(),
+            [1.0, amt, blur_px, 0.68],
+            false,
+        );
+        painter.add(sh);
+    } else {
+        painter.rect_filled(
+            rect,
+            0.0,
+            Color32::from_rgba_unmultiplied(8, 9, 12, (150.0 * amt) as u8),
+        );
+    }
+}
+
+fn make_shape_impl(
+    rect: Rect,
+    scene: Option<&GlassScene>,
+    id: egui::Id,
+    opacity: f32,
+    over: ShapeOverrides,
+    fx: [f32; 4],
+    require_enabled: bool,
+) -> Shape {
+    if (require_enabled && !is_enabled()) || rect.width() < 2.0 || rect.height() < 2.0 {
         return Shape::Noop;
     }
     let Some(shared) = shared() else {
@@ -821,7 +911,12 @@ pub fn make_shape_over(
             if shared.output_is_srgb { 1.0 } else { 0.0 },
             p.sheen,
         ],
-        base_bg: [base_bg.r() as f32 / 255.0, base_bg.g() as f32 / 255.0, base_bg.b() as f32 / 255.0, p.brightness],
+        base_bg: [
+            base_bg.r() as f32 / 255.0,
+            base_bg.g() as f32 / 255.0,
+            base_bg.b() as f32 / 255.0,
+            over.brightness.unwrap_or(p.brightness),
+        ],
         l0_draw,
         l0_uv,
         l0_vis,
@@ -841,6 +936,7 @@ pub fn make_shape_over(
         chip0_col: chip_arrays(scene.and_then(|s| s.chips[0])).1,
         chip1_rect: chip_arrays(scene.and_then(|s| s.chips[1])).0,
         chip1_col: chip_arrays(scene.and_then(|s| s.chips[1])).1,
+        fx,
     };
 
     let shadow_pad = if shadow > 0.01 {

@@ -638,8 +638,7 @@ struct SettingsDropState {
     menu_anim: f32,
     menu_vel: f32,
     menu_time: f32,
-    open_cat: Option<usize>,
-    last_cat: usize,
+    cat_open: [bool; 5],
     open_anim: [f32; 5],
     open_vel: [f32; 5],
     panel_h: [f32; 5],
@@ -662,8 +661,7 @@ impl Default for SettingsDropState {
             menu_anim: 0.0,
             menu_vel: 0.0,
             menu_time: 0.0,
-            open_cat: None,
-            last_cat: 0,
+            cat_open: [true; 5],
             open_anim: [0.0; 5],
             open_vel: [0.0; 5],
             panel_h: [0.0; 5],
@@ -1910,12 +1908,14 @@ impl SecondLookApp {
         }
     }
 
-    fn paint_settings(&mut self, root_ui: &mut egui::Ui, ctx: &egui::Context, scene: Option<&glass::GlassScene>) {
-        let dt = ctx.input(|i| i.stable_dt).min(0.05);
+    fn paint_settings_backdrop(&mut self, root_ui: &mut egui::Ui, scene: Option<&glass::GlassScene>) {
+        let dt = root_ui.input(|i| i.stable_dt).min(0.05);
 
         if self.settings_open && !self.settings_dd.prev_open {
-            self.settings_dd.open_cat = Some(self.settings_dd.last_cat);
+            self.settings_dd.cat_open = [true; 5];
             self.settings_dd.menu_time = 0.0;
+            self.settings_dd.glass_scroll_target = 0.0;
+            self.settings_dd.glass_scroll = 0.0;
         }
         self.settings_dd.prev_open = self.settings_open;
         if self.settings_open {
@@ -1923,41 +1923,61 @@ impl SecondLookApp {
         }
 
         let target_menu = if self.settings_open { 1.0 } else { 0.0 };
-        step_dd_spring(&mut self.settings_dd.menu_anim, &mut self.settings_dd.menu_vel, target_menu, 260.0, 28.0, dt);
+        step_dd_spring(&mut self.settings_dd.menu_anim, &mut self.settings_dd.menu_vel, target_menu, 250.0, 28.0, dt);
+
+        let amt = self.settings_dd.menu_anim.clamp(0.0, 1.0);
+        if amt > 0.002 {
+            let screen = root_ui.ctx().content_rect();
+            let layer_id = egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::unique("settings_backdrop_fx_layer"),
+            );
+            root_ui.scope_builder(
+                egui::UiBuilder::new().layer_id(layer_id).max_rect(screen),
+                |ui| {
+                    ui.set_clip_rect(screen);
+                    glass::paint_backdrop_fx(
+                        ui.painter(),
+                        screen,
+                        scene,
+                        egui::Id::unique("settings_backdrop_fx_shape"),
+                        amt,
+                        26.0,
+                    );
+                },
+            );
+            root_ui.ctx().request_repaint();
+        } else if !self.settings_open && self.settings_dd.menu_anim != 0.0 {
+            self.settings_dd.menu_anim = 0.0;
+            self.settings_dd.menu_vel = 0.0;
+        }
+    }
+
+    fn paint_settings(&mut self, root_ui: &mut egui::Ui, ctx: &egui::Context, scene: Option<&glass::GlassScene>) {
+        let dt = ctx.input(|i| i.stable_dt).min(0.05);
         let vis = self.settings_dd.menu_anim.clamp(0.0, 1.0);
+        let target_menu = if self.settings_open { 1.0 } else { 0.0 };
 
         for i in 0..5 {
-            let want_open = self.settings_open && self.settings_dd.open_cat == Some(i);
+            let cascade_ready = !self.settings_open || self.settings_dd.menu_time >= i as f32 * 0.03;
+            let want_open = self.settings_open && self.settings_dd.cat_open[i] && cascade_ready;
             let target_o = if want_open { 1.0 } else { 0.0 };
             step_dd_spring(
                 &mut self.settings_dd.open_anim[i],
                 &mut self.settings_dd.open_vel[i],
                 target_o,
-                310.0,
-                24.5,
+                330.0,
+                27.0,
                 dt,
             );
         }
 
-        let any_anim_cats_open_vel = {
-            let menu_busy = (self.settings_dd.menu_anim - target_menu).abs() > 0.001
-                || self.settings_dd.menu_vel.abs() > 0.01
-                || (self.settings_open && self.settings_dd.menu_time < 0.45);
-            let cats_busy = (0..5).any(|i| {
-                let want_open = self.settings_open && self.settings_dd.open_cat == Some(i);
-                let to = if want_open { 1.0 } else { 0.0 };
-                (self.settings_dd.open_anim[i] - to).abs() > 0.001
-                    || self.settings_dd.open_vel[i].abs() > 0.01
-            });
-            menu_busy || cats_busy
-        };
-
         if !self.settings_open && vis < 0.004 {
             let had_residual = self.settings_dd.panel_h.iter().any(|h| *h > 0.01);
-            self.settings_dd.menu_anim = 0.0;
-            self.settings_dd.menu_vel = 0.0;
             self.settings_dd.panel_h = [0.0; 5];
             self.settings_dd.panel_h_vel = [0.0; 5];
+            self.settings_dd.open_anim = [0.0; 5];
+            self.settings_dd.open_vel = [0.0; 5];
             if had_residual {
                 ctx.request_repaint();
             }
@@ -1965,11 +1985,13 @@ impl SecondLookApp {
         }
 
         let screen = ctx.content_rect();
-        let btn_rect = self.settings_dd.btn_rect.unwrap_or_else(|| {
-            Rect::from_min_size(pos2(screen.right() - 110.0, screen.top()), Vec2::new(80.0, 26.0))
-        });
-        let bar_right = screen.right() - 12.0;
-        let bar_top = (btn_rect.bottom() + 8.0).max(screen.top() + 4.0);
+        let area = Rect::from_min_max(
+            pos2(screen.left() + 32.0, screen.top() + 64.0),
+            pos2(
+                (screen.right() - 32.0).max(screen.left() + 240.0),
+                (screen.bottom() - 28.0).max(screen.top() + 280.0),
+            ),
+        );
 
         let lang_now = self.settings.language;
         let labels = [
@@ -1980,83 +2002,78 @@ impl SecondLookApp {
             tr(lang_now, "dd_tools"),
         ];
 
-        let mut label_ws = [0.0f32; 5];
-        let panel_ws = [304.0f32, 424.0f32, 474.0f32, 396.0f32, 420.0f32];
+        const HEADER_H: f32 = 36.0;
+        const COLLAPSED_H: f32 = 38.0;
+
+        let col_w = (((area.width() - 48.0) / 3.0).min(480.0)).max(180.0);
+        let inner_w = (col_w - 24.0).max(100.0);
+
+        let desc_h_mode = desc_wrapped_height(root_ui, lang_now, inner_w - 16.0, 11.5);
+        let mut body_h = [0.0f32; 5];
+        body_h[0] = 30.0;
+        body_h[1] = 30.0 + 6.0 + desc_h_mode;
+
+        let ctx_note = self.note.as_ref().filter(|n| {
+            matches!(n, SettingsNote::CtxAdded | SettingsNote::CtxRemoved | SettingsNote::CtxError(_))
+        });
+        let ctx_note_h = note_slot_height(root_ui, lang_now, inner_w, false, ctx_note, 11.5);
+        body_h[3] = 18.0 + 8.0 + 28.0 + 6.0 + ctx_note_h;
+
+        let confirming = self.confirm_delete_until.is_some();
+        let tools_note = self.note.as_ref().filter(|n| {
+            !matches!(n, SettingsNote::CtxAdded | SettingsNote::CtxRemoved | SettingsNote::CtxError(_))
+        });
+        let tools_note_h = note_slot_height(root_ui, lang_now, inner_w, confirming, tools_note, 11.5);
+        body_h[4] = 132.0 + tools_note_h;
+
         let mut full_hs = [0.0f32; 5];
-
-        let desc_h_mode = {
-            let inner_w = panel_ws[1] - 24.0;
-            desc_wrapped_height(root_ui, lang_now, inner_w - 16.0, 11.5)
-        };
-        full_hs[0] = 10.0 + 30.0 + 14.0;
-        full_hs[1] = 10.0 + 30.0 + 6.0 + desc_h_mode + 14.0;
-
-        {
-            let glass_on = self.settings.glass.enabled;
-            let scroll_h = (screen.height() - 420.0).clamp(120.0, 250.0).round();
-            if glass_on {
-                full_hs[2] = 10.0 + 54.0 + 12.0 + 20.0 + 4.0 + 28.0 + 8.0 + 28.0 + 8.0 + scroll_h + 14.0;
-            } else {
-                let hint_h = desc_wrapped_height_font(root_ui, lang_now, panel_ws[2] - 40.0, "glass_off_hint", 11.5);
-                full_hs[2] = 10.0 + 54.0 + 12.0 + 20.0 + 4.0 + 28.0 + 6.0 + hint_h + 14.0;
-            }
+        full_hs[0] = 54.0 + body_h[0];
+        full_hs[1] = 54.0 + body_h[1];
+        if self.settings.glass.enabled {
+            full_hs[2] = area.height().max(300.0);
+        } else {
+            let hint_h = desc_wrapped_height_font(root_ui, lang_now, inner_w - 16.0, "glass_off_hint", 11.5);
+            full_hs[2] = 176.0 + hint_h;
         }
+        full_hs[3] = 54.0 + body_h[3];
+        full_hs[4] = 54.0 + body_h[4];
 
-        {
-            let ctx_note = self.note.as_ref().filter(|n| {
-                matches!(n, SettingsNote::CtxAdded | SettingsNote::CtxRemoved | SettingsNote::CtxError(_))
-            });
-            let ctx_note_h = match ctx_note {
-                Some(n) => (root_ui.painter().layout(n.text(lang_now), FontId::proportional(11.5), MUTED, panel_ws[3] - 24.0).size().y + 8.0).ceil().max(20.0),
-                None => 12.0,
-            };
-            full_hs[3] = 10.0 + 18.0 + 8.0 + 28.0 + 6.0 + ctx_note_h + 14.0;
-
-            let confirming = self.confirm_delete_until.is_some();
-            let tools_note = self.note.as_ref().filter(|n| {
-                !matches!(n, SettingsNote::CtxAdded | SettingsNote::CtxRemoved | SettingsNote::CtxError(_))
-            });
-            let tools_note_text = if confirming {
-                Some(tr(lang_now, "del_cfg_confirm").to_string())
-            } else {
-                tools_note.map(|n| n.text(lang_now))
-            };
-            let tools_note_h = match tools_note_text {
-                Some(txt) => (root_ui.painter().layout(txt, FontId::proportional(11.5), MUTED, panel_ws[4] - 24.0).size().y + 8.0).ceil().max(20.0),
-                None => 12.0,
-            };
-            full_hs[4] = 10.0 + 28.0 + 8.0 + 28.0 + 8.0 + 28.0 + 8.0 + tools_note_h + 6.0 + 18.0 + 14.0;
-        }
-
+        let mut cur_hs = [0.0f32; 5];
         let mut panel_busy = false;
         for i in 0..5 {
-            let target_ph = full_hs[i] * self.settings_dd.open_anim[i].max(0.0) * vis;
+            let base_h = COLLAPSED_H + (full_hs[i] - COLLAPSED_H) * self.settings_dd.open_anim[i].max(0.0);
+            let target_ph = base_h * vis;
             step_dd_spring(
                 &mut self.settings_dd.panel_h[i],
                 &mut self.settings_dd.panel_h_vel[i],
                 target_ph,
                 340.0,
-                30.0,
+                31.0,
                 dt,
             );
+            cur_hs[i] = self.settings_dd.panel_h[i];
             if (self.settings_dd.panel_h[i] - target_ph).abs() > 0.4 || self.settings_dd.panel_h_vel[i].abs() > 2.0 {
                 panel_busy = true;
             }
         }
-        let any_anim = any_anim_cats_open_vel || panel_busy;
 
-        let mut close_clicked = false;
+        let menu_busy = (self.settings_dd.menu_anim - target_menu).abs() > 0.001
+            || self.settings_dd.menu_vel.abs() > 0.01
+            || (0..5).any(|i| {
+                self.settings_dd.open_vel[i].abs() > 0.01
+                    || (self.settings_dd.open_anim[i] - if self.settings_open && self.settings_dd.cat_open[i] { 1.0 } else { 0.0 }).abs() > 0.001
+            });
+        let any_anim = menu_busy || panel_busy;
 
         let layer_id = egui::LayerId::new(
             egui::Order::Foreground,
             egui::Id::unique("settings_dropdown_overlay_layer"),
         );
 
-        let root_max = screen;
-        let out = root_ui.scope_builder(
+        let backdrop_clicked = root_ui.scope_builder(
             egui::UiBuilder::new()
                 .layer_id(layer_id)
-                .max_rect(root_max)
+                .max_rect(screen)
                 .layout(egui::Layout::top_down(egui::Align::Min)),
             |ui| {
                 ui.set_clip_rect(screen);
@@ -2068,68 +2085,47 @@ impl SecondLookApp {
                     Sense::click_and_drag(),
                 );
 
-                let mut cap_ws = [0.0f32; 5];
-                let mut total_row_w = 0.0f32;
-                for i in 0..5 {
-                    let g = ui.painter().layout_no_wrap(
-                        labels[i].to_string(),
-                        FontId::proportional(12.0),
-                        INK,
-                    );
-                    label_ws[i] = g.size().x;
-                    cap_ws[i] = (g.size().x + 40.0).max(78.0);
-                    total_row_w += cap_ws[i];
-                }
-                total_row_w += 8.0 * 4.0 + 10.0 + 32.0;
+                let col_x = [
+                    area.left(),
+                    area.center().x - col_w * 0.5,
+                    area.right() - col_w,
+                ];
 
-                let mut row_left = bar_right - total_row_w;
-                if row_left < screen.left() + 12.0 {
-                    row_left = screen.left() + 12.0;
-                }
-                let row_base_cy = bar_top + 24.0;
+                let mut positions = [pos2(0.0, 0.0); 5];
+                positions[0] = pos2(col_x[0], area.top());
+                positions[3] = pos2(col_x[2], area.top());
+                positions[2] = pos2(col_x[1], area.top());
 
-                let mut cap_rects = [Rect::NOTHING; 5];
-                for i in 0..5 {
-                    let left_i = row_left + (0..i).map(|k| cap_ws[k] + 8.0).sum::<f32>();
-                    let base_cx = left_i + cap_ws[i] * 0.5;
-                    let oa = self.settings_dd.open_anim[i];
-                    let w_eff = (cap_ws[i] + 8.0 * oa).max(40.0);
-                    let h_eff = (30.0 + 3.0 * oa).max(18.0);
-                    let lift_y = -11.0 * oa;
+                let y1_des = area.bottom() - cur_hs[1];
+                let y1_min = positions[0].y + cur_hs[0] + 14.0;
+                positions[1] = pos2(col_x[0], y1_des.max(y1_min));
 
-                    let cascade_t = ((self.settings_dd.menu_time - i as f32 * 0.032) / 0.22).clamp(0.0, 1.0);
-                    let c_ease = cascade_t * cascade_t * (3.0 - 2.0 * cascade_t);
-                    let drop_in_y = -(1.0 - c_ease) * 16.0 * vis;
-                    let row_fade_y = (1.0 - vis) * -10.0;
-                    let cy = row_base_cy + lift_y + drop_in_y + row_fade_y;
+                let y4_des = area.bottom() - cur_hs[4];
+                let y4_min = positions[3].y + cur_hs[3] + 14.0;
+                positions[4] = pos2(col_x[2], y4_des.max(y4_min));
 
-                    cap_rects[i] = Rect::from_center_size(pos2(base_cx, cy), Vec2::new(w_eff, h_eff));
-                }
-
-                let mut panel_order: Vec<usize> = (0..5).collect();
-                panel_order.sort_by(|a, b| {
-                    self.settings_dd.open_anim[*a]
-                        .partial_cmp(&self.settings_dd.open_anim[*b])
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-
-                for &i in &panel_order {
-                    let h_vis = self.settings_dd.panel_h[i];
-                    let oa = self.settings_dd.open_anim[i].clamp(0.0, 1.0);
-                    if h_vis < 1.5 || oa < 0.01 || vis < 0.01 {
+                for &i in &[0usize, 3, 1, 4, 2] {
+                    let h_vis = cur_hs[i];
+                    if h_vis < 1.5 || vis < 0.01 {
                         continue;
                     }
-                    let panel_w = panel_ws[i].min(screen.width() - 20.0);
-                    let cap = cap_rects[i];
-                    let mut pl = cap.center().x - panel_w * 0.5;
-                    pl = pl.clamp(screen.left() + 10.0, screen.right() - panel_w - 10.0);
-                    let pt = cap.bottom() + 5.0;
-                    let max_h_avail = (screen.bottom() - pt - 8.0).max(20.0);
+                    let oa = self.settings_dd.open_anim[i].clamp(0.0, 1.0);
+                    let alpha = vis.clamp(0.0, 1.0);
+                    let is_bottom_anchored = i == 1 || i == 4;
+                    let enter_dy = (1.0 - vis) * if is_bottom_anchored { 22.0 } else { -22.0 };
+                    let enter_dx = (1.0 - vis) * if i == 0 || i == 1 { -16.0 } else if i == 3 || i == 4 { 16.0 } else { 0.0 };
+                    let px = positions[i].x + enter_dx;
+                    let py = positions[i].y + enter_dy;
+                    let max_h_avail = (screen.bottom() - py - 4.0).max(8.0);
                     let cur_h = h_vis.min(max_h_avail);
+                    if cur_h < 1.0 {
+                        continue;
+                    }
 
-                    let panel_rect = Rect::from_min_size(pos2(pl, pt), Vec2::new(panel_w, cur_h));
-                    let alpha = (oa * vis).clamp(0.0, 1.0);
+                    let panel_w = col_w.min((screen.right() - px - 4.0).max(40.0));
+                    let panel_rect = Rect::from_min_size(pos2(px, py), Vec2::new(panel_w, cur_h));
                     let glass_id = egui::Id::unique("settings_dd_panel_glass").with(i);
+                    let hdr_id = egui::Id::unique("settings_card_hdr").with(i);
 
                     ui.scope_builder(
                         egui::UiBuilder::new()
@@ -2139,40 +2135,105 @@ impl SecondLookApp {
                             ui.set_clip_rect(panel_rect.intersect(screen));
                             ui.spacing_mut().item_spacing.y = 0.0;
 
+                            let _card_block = ui.interact(
+                                panel_rect,
+                                egui::Id::unique("settings_card_block").with(i),
+                                Sense::click(),
+                            );
+
                             if glass::is_enabled() {
-                                ui.painter().add(glass::make_shape(
+                                let over = glass::ShapeOverrides {
+                                    brightness: Some(0.42),
+                                    ..glass::ShapeOverrides::default()
+                                };
+                                ui.painter().add(glass::make_shape_over(
                                     panel_rect,
                                     scene,
                                     glass_id,
                                     alpha,
+                                    over,
                                 ));
                             } else {
+                                let rad = 12.0f32.min(cur_h * 0.5);
                                 ui.painter().rect_filled(
                                     panel_rect,
-                                    14.0,
-                                    Color32::from_rgba_unmultiplied(23, 24, 29, (246.0 * alpha) as u8),
+                                    rad,
+                                    Color32::from_rgba_unmultiplied(23, 24, 29, (248.0 * alpha) as u8),
                                 );
                                 ui.painter().rect_stroke(
                                     panel_rect,
-                                    14.0,
-                                    Stroke::new(1.0, Color32::from_white_alpha((20.0 * alpha) as u8)),
+                                    rad,
+                                    Stroke::new(1.0, Color32::from_white_alpha((22.0 * alpha) as u8)),
                                     egui::StrokeKind::Inside,
                                 );
                             }
 
-                            let inner_w = (panel_w - 24.0).max(80.0);
-                            let full_rect = Rect::from_min_size(
-                                pos2(panel_rect.left() + 12.0, panel_rect.top() + 10.0),
-                                Vec2::new(inner_w, (full_hs[i] - 22.0).max(cur_h)),
+                            let hdr_h_vis = HEADER_H.min(cur_h);
+                            let header_rect = Rect::from_min_max(
+                                panel_rect.min,
+                                pos2(panel_rect.right(), panel_rect.top() + hdr_h_vis),
                             );
-                            let content_alpha = (oa * vis).clamp(0.0, 1.0);
-                            ui.scope_builder(
-                                egui::UiBuilder::new()
-                                    .max_rect(full_rect)
-                                    .layout(egui::Layout::top_down(egui::Align::Center)),
-                                |ui| {
-                                    ui.set_clip_rect(panel_rect.intersect(screen));
-                                    ui.spacing_mut().item_spacing.y = 0.0;
+                            let header_resp = ui.interact(header_rect, hdr_id, Sense::click());
+                            if header_resp.clicked() {
+                                self.settings_dd.cat_open[i] = !self.settings_dd.cat_open[i];
+                            }
+
+                            let is_open_now = self.settings_dd.cat_open[i];
+                            let hdr_txt_col = if header_resp.hovered() {
+                                accent().gamma_multiply(alpha)
+                            } else if is_open_now {
+                                color_alpha_mul(Color32::WHITE, alpha)
+                            } else {
+                                color_alpha_mul(INK, alpha * 0.9)
+                            };
+                            if hdr_h_vis > 16.0 {
+                                ui.painter().with_clip_rect(header_rect.shrink2(Vec2::new(30.0, 0.0))).text(
+                                    pos2(panel_rect.center().x, panel_rect.top() + hdr_h_vis * 0.5),
+                                    egui::Align2::CENTER_CENTER,
+                                    labels[i],
+                                    FontId::proportional(12.5),
+                                    hdr_txt_col,
+                                );
+                                let tri_y = panel_rect.top() + hdr_h_vis * 0.5;
+                                draw_small_triangle(
+                                    ui.painter(),
+                                    pos2(panel_rect.right() - 18.0, tri_y),
+                                    self.settings_dd.open_anim[i] * std::f32::consts::PI,
+                                    4.2,
+                                    accent().gamma_multiply(alpha),
+                                );
+                            }
+
+                            let div_y = panel_rect.top() + HEADER_H;
+                            if panel_rect.bottom() - div_y > 6.0 {
+                                ui.painter().line_segment(
+                                    [
+                                        pos2(panel_rect.left() + 14.0, div_y),
+                                        pos2(panel_rect.right() - 14.0, div_y),
+                                    ],
+                                    Stroke::new(1.0, Color32::from_white_alpha((16.0 * oa * alpha).round() as u8)),
+                                );
+                            }
+
+                            if cur_h > HEADER_H + 8.0 {
+                                let content_clip = Rect::from_min_max(
+                                    pos2(panel_rect.left(), panel_rect.top() + HEADER_H + 1.0),
+                                    pos2(panel_rect.right(), panel_rect.bottom() - 2.0),
+                                )
+                                .intersect(screen);
+                                let content_top = panel_rect.top() + HEADER_H + 6.0;
+                                let full_rect = Rect::from_min_size(
+                                    pos2(panel_rect.left() + 12.0, content_top),
+                                    Vec2::new(inner_w, (body_h[i] + 40.0).max(content_clip.height())),
+                                );
+                                let content_alpha = (oa * vis).clamp(0.0, 1.0);
+                                ui.scope_builder(
+                                    egui::UiBuilder::new()
+                                        .max_rect(full_rect)
+                                        .layout(egui::Layout::top_down(egui::Align::Center)),
+                                    |ui| {
+                                        ui.set_clip_rect(content_clip);
+                                        ui.spacing_mut().item_spacing.y = 0.0;
 
                                     match i {
                                         0 => {
@@ -2280,14 +2341,14 @@ impl SecondLookApp {
                                                     glass_dirty = true;
                                                 }
                                                 ui.add_space(8.0);
-                                                let scroll_h = (screen.height() - 420.0).clamp(120.0, 250.0).round();
+                                                let scroll_h = (full_hs[2] - 216.0).max(120.0);
                                                 let avail_sv = ui.available_rect_before_wrap();
                                                 let sv_rect = Rect::from_min_size(
                                                     pos2(avail_sv.left(), avail_sv.top()),
                                                     Vec2::new(avail_sv.width(), scroll_h),
                                                 );
                                                 ui.allocate_rect(sv_rect, Sense::hover());
-                                                let sv_vis = sv_rect.intersect(panel_rect).intersect(screen);
+                                                let sv_vis = sv_rect.intersect(panel_rect).intersect(screen).intersect(content_clip);
 
                                                 let max_scroll = (self.settings_dd.glass_content_h - sv_vis.height()).max(0.0);
                                                 self.settings_dd.glass_scroll_target = self.settings_dd.glass_scroll_target.clamp(0.0, max_scroll);
@@ -2571,143 +2632,18 @@ impl SecondLookApp {
                                             cfg_resp.on_hover_text(settings::config_file().display().to_string());
                                         }
                                     }
-                                },
-                            );
+                                    },
+                                );
+                            }
                         },
                     );
                 }
 
-                let mut cap_order: Vec<usize> = (0..5).collect();
-                cap_order.sort_by(|a, b| {
-                    self.settings_dd.open_anim[*a]
-                        .partial_cmp(&self.settings_dd.open_anim[*b])
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-
-                for &i in &cap_order {
-                    let cap = cap_rects[i];
-                    if cap.width() < 4.0 {
-                        continue;
-                    }
-                    let oa = self.settings_dd.open_anim[i];
-                    let oa_cl = oa.clamp(0.0, 1.0);
-                    let alpha = vis.clamp(0.0, 1.0);
-                    let id = egui::Id::unique("settings_dd_capsule").with(i);
-                    let resp = ui.interact(cap, id, Sense::click());
-                    if resp.clicked() {
-                        if self.settings_dd.open_cat == Some(i) {
-                            self.settings_dd.open_cat = None;
-                        } else {
-                            self.settings_dd.open_cat = Some(i);
-                            self.settings_dd.last_cat = i;
-                        }
-                    }
-                    let is_open_active = self.settings_dd.open_cat == Some(i);
-                    let hovered = resp.hovered();
-
-                    let radius = cap.height() * 0.5;
-                    if glass::is_enabled() {
-                        let over = glass::ShapeOverrides {
-                            radius: Some(radius),
-                            ..glass::ShapeOverrides::default()
-                        };
-                        ui.painter().add(glass::make_shape_over(
-                            cap,
-                            scene,
-                            id.with("glass"),
-                            alpha,
-                            over,
-                        ));
-                    } else {
-                        let bg = if hovered {
-                            Color32::from_rgba_unmultiplied(44, 45, 53, (245.0 * alpha) as u8)
-                        } else {
-                            Color32::from_rgba_unmultiplied(28, 29, 35, (245.0 * alpha) as u8)
-                        };
-                        ui.painter().rect_filled(cap, radius, bg);
-                    }
-
-                    if oa_cl > 0.02 || is_open_active {
-                        ui.painter().rect_stroke(
-                            cap.shrink(0.5),
-                            radius,
-                            Stroke::new(1.2, accent().gamma_multiply(oa_cl * 0.75 * alpha)),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-
-                    let text_col = if is_open_active {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * alpha) as u8)
-                    } else {
-                        color_alpha_mul(INK, alpha)
-                    };
-                    let text_area = Rect::from_min_max(
-                        pos2(cap.left() + 4.0, cap.top()),
-                        pos2(cap.right() - 24.0, cap.bottom()),
-                    );
-                    ui.painter().with_clip_rect(text_area).text(
-                        text_area.center(),
-                        egui::Align2::CENTER_CENTER,
-                        labels[i],
-                        FontId::proportional(12.0),
-                        text_col,
-                    );
-                    draw_small_triangle(
-                        ui.painter(),
-                        pos2(cap.right() - 15.0, cap.center().y),
-                        oa * std::f32::consts::PI,
-                        4.4,
-                        accent().gamma_multiply(alpha),
-                    );
-                }
-
-                if self.settings_open || vis > 0.05 {
-                    let close_r = Rect::from_center_size(
-                        pos2(row_left + total_row_w - 16.0, row_base_cy + (1.0 - vis) * -10.0),
-                        Vec2::splat(28.0 * vis.max(0.3)),
-                    );
-                    let cr = ui.interact(close_r, egui::Id::unique("settings_dd_close_x"), Sense::click());
-                    if cr.hovered() && !close_clicked {
-                        cr.clone().on_hover_text(tr(self.settings.language, "dd_close_tip"));
-                    }
-                    let rad = close_r.height() * 0.5;
-                    let a = vis.clamp(0.0, 1.0);
-                    if glass::is_enabled() {
-                        let over = glass::ShapeOverrides {
-                            radius: Some(rad),
-                            ..glass::ShapeOverrides::default()
-                        };
-                        ui.painter().add(glass::make_shape_over(
-                            close_r,
-                            scene,
-                            egui::Id::unique("settings_dd_close_glass"),
-                            a,
-                            over,
-                        ));
-                    } else {
-                        ui.painter().rect_filled(close_r, rad, color_alpha_mul(Color32::from_rgb(30, 31, 37), a));
-                    }
-                    let xc = close_r.center();
-                    let xr = 4.5;
-                    ui.painter().line_segment(
-                        [pos2(xc.x - xr, xc.y - xr), pos2(xc.x + xr, xc.y + xr)],
-                        Stroke::new(1.5, color_alpha_mul(INK, a)),
-                    );
-                    ui.painter().line_segment(
-                        [pos2(xc.x + xr, xc.y - xr), pos2(xc.x - xr, xc.y + xr)],
-                        Stroke::new(1.5, color_alpha_mul(INK, a)),
-                    );
-                    if cr.clicked() {
-                        close_clicked = true;
-                    }
-                }
-
-                (catcher.clicked(), close_clicked)
+                catcher.clicked()
             },
         );
 
-        let (backdrop_clicked, close_x) = out.inner;
-        if backdrop_clicked || close_x {
+        if backdrop_clicked.inner {
             self.settings_open = false;
             self.confirm_delete_until = None;
         }
@@ -4393,6 +4329,7 @@ impl eframe::App for SecondLookApp {
             }
         }
         self.paint_review_tab(root_ui, &ctx, self.settings.language);
+        self.paint_settings_backdrop(root_ui, center_scene.as_ref());
         self.paint_settings(root_ui, &ctx, center_scene.as_ref());
         self.paint_settings_morph_button(root_ui, center_scene.as_ref(), self.settings.language);
         if self.loading > 0
