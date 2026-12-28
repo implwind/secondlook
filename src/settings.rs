@@ -203,6 +203,7 @@ pub struct AppSettings {
     pub color_probe: bool,
     pub sync_zoom: bool,
     pub pixel_zoom: bool,
+    pub accent_color: [u8; 3],
     pub glass: GlassParams,
 }
 
@@ -214,6 +215,7 @@ impl Default for AppSettings {
             color_probe: true,
             sync_zoom: true,
             pixel_zoom: false,
+            accent_color: [0xcd, 0xbd, 0xf0],
             glass: GlassParams::default(),
         }
     }
@@ -228,6 +230,15 @@ pub fn config_dir() -> PathBuf {
 
 pub fn config_file() -> PathBuf {
     config_dir().join("config.toml")
+}
+
+fn parse_hex_color(v: &str) -> Option<[u8; 3]> {
+    let s = v.trim().trim_matches('"').trim_start_matches('#');
+    if s.len() != 6 {
+        return None;
+    }
+    let n = u32::from_str_radix(s, 16).ok()?;
+    Some([(n >> 16) as u8, (n >> 8) as u8, n as u8])
 }
 
 fn parse_bool(v: &str) -> Option<bool> {
@@ -276,6 +287,11 @@ impl AppSettings {
                         out.pixel_zoom = b;
                     }
                 }
+                "accent_color" => {
+                    if let Some(rgb) = parse_hex_color(v) {
+                        out.accent_color = rgb;
+                    }
+                }
                 _ => {
                     if let Some(short) = k.strip_prefix("glass_") {
                         out.glass.set_kv(short, v);
@@ -289,12 +305,15 @@ impl AppSettings {
     pub fn save(&self) -> io::Result<()> {
         fs::create_dir_all(config_dir())?;
         let mut text = format!(
-            "# secondlook settings\nlanguage = \"{}\"\nbeautiful_animations = {}\ncolor_probe = {}\nsync_zoom = {}\npixel_zoom = {}\n",
+            "# secondlook settings\nlanguage = \"{}\"\nbeautiful_animations = {}\ncolor_probe = {}\nsync_zoom = {}\npixel_zoom = {}\naccent_color = \"#{:02x}{:02x}{:02x}\"\n",
             self.language.code(),
             self.beautiful_animations,
             self.color_probe,
             self.sync_zoom,
-            self.pixel_zoom
+            self.pixel_zoom,
+            self.accent_color[0],
+            self.accent_color[1],
+            self.accent_color[2]
         );
         self.glass.append_toml(&mut text);
         fs::write(config_file(), text)

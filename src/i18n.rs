@@ -597,6 +597,23 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
             "Насколько сильно капсула растягивается по ходу движения и тянет хвост за собой.",
             "How strongly the capsule stretches with velocity and pulls a trailing tail.",
         ),
+        "accent_section" => pick(lang, "Акцентный цвет", "Accent color"),
+        "accent_pick_tip" => pick(
+            lang,
+            "Выбрать любой свой акцентный цвет. Цвет сразу применяется к кнопкам, слайдерам, переключателям, подсветке и индикаторам.",
+            "Pick any custom accent color. Applies immediately to buttons, sliders, toggles, highlights and indicators.",
+        ),
+        "accent_presets_tip" => pick(
+            lang,
+            "Готовые акцентные цвета — нажми, чтобы применить сразу ко всему интерфейсу.",
+            "Accent presets — click to apply immediately across the interface.",
+        ),
+        "accent_reset_btn" => pick(lang, "Сброс акцента", "Reset accent"),
+        "accent_reset_tip" => pick(
+            lang,
+            "Вернуть лавандовый акцент по умолчанию.",
+            "Restore the default lavender accent.",
+        ),
 
         "g_radius" => pick(lang, "Радиус скругления углов", "Corner radius"),
         "g_radius_tip" => pick(

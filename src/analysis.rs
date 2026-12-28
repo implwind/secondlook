@@ -10,7 +10,31 @@ pub const HIST_BINS: usize = 64;
 pub const SHADOW_CLIP_LEVEL: u8 = 5;
 pub const HIGHLIGHT_CLIP_LEVEL: u8 = 250;
 
-pub const ACCENT: Color32 = Color32::from_rgb(0xa2, 0x84, 0xdb);
+static LIVE_ACCENT: std::sync::OnceLock<std::sync::RwLock<Color32>> = std::sync::OnceLock::new();
+
+pub fn accent() -> Color32 {
+    match LIVE_ACCENT.get() {
+        Some(lock) => *lock.read().unwrap_or_else(|e| e.into_inner()),
+        None => Color32::from_rgb(0xcd, 0xbd, 0xf0),
+    }
+}
+
+pub fn set_accent(c: Color32) {
+    if let Some(lock) = LIVE_ACCENT.get() {
+        *lock.write().unwrap_or_else(|e| e.into_inner()) = c;
+    } else {
+        let _ = LIVE_ACCENT.set(std::sync::RwLock::new(c));
+    }
+}
+
+pub fn accent_ink_for(bg: Color32) -> Color32 {
+    let luma = 0.299 * bg.r() as f32 + 0.587 * bg.g() as f32 + 0.114 * bg.b() as f32;
+    if luma >= 145.0 {
+        Color32::from_rgb(0x2b, 0x22, 0x3a)
+    } else {
+        Color32::from_rgb(0xf5, 0xf3, 0xfa)
+    }
+}
 pub const GOOD: Color32 = Color32::from_rgb(0x7b, 0xc9, 0x96);
 pub const WARN: Color32 = Color32::from_rgb(0xe0, 0xb3, 0x5c);
 pub const ALERT: Color32 = Color32::from_rgb(0xe0, 0x6c, 0x75);
@@ -562,7 +586,10 @@ pub fn draw_delta_panel(ui: &mut egui::Ui, rect: Rect, a: &Feedback, b: &Feedbac
     painter.rect_stroke(
         rect,
         10.0,
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(162, 132, 219, 45)),
+        Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(accent().r(), accent().g(), accent().b(), 45),
+        ),
         egui::StrokeKind::Inside,
     );
 
@@ -572,7 +599,7 @@ pub fn draw_delta_panel(ui: &mut egui::Ui, rect: Rect, a: &Feedback, b: &Feedbac
         ui.label(
             egui::RichText::new(tr(lang, "delta_title"))
                 .size(12.0)
-                .color(ACCENT)
+                .color(accent())
                 .strong(),
         );
 
@@ -587,7 +614,7 @@ pub fn draw_delta_panel(ui: &mut egui::Ui, rect: Rect, a: &Feedback, b: &Feedbac
             ui,
             tr(lang, "m_exposure"),
             &format!("{d_ev:+.2} EV"),
-            if d_ev.abs() > 0.12 { ACCENT } else { MUTED },
+            if d_ev.abs() > 0.12 { accent() } else { MUTED },
         )
         .on_hover_text(tr(lang, "d_tip_ev"));
         let (wb_txt, wb_col) = if d_warm_log > 0.05 {

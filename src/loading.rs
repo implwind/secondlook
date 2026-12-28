@@ -1,3 +1,4 @@
+use crate::analysis::accent;
 use crate::{branding, glass};
 use crate::i18n::tr;
 use crate::settings::Language;
@@ -7,7 +8,6 @@ const BACKGROUND: Color32 = Color32::from_rgb(11, 15, 21);
 const SURFACE: Color32 = Color32::from_rgb(26, 26, 27);
 const INK: Color32 = Color32::from_rgb(245, 245, 245);
 const MUTED: Color32 = Color32::from_rgb(125, 140, 151);
-const ACCENT: Color32 = Color32::from_rgb(0xa2, 0x84, 0xdb);
 
 fn with_alpha(color: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
@@ -196,7 +196,7 @@ impl LoadingAnimation {
                             pos2(sweep_x, card.top() - 10.0 * unit),
                             pos2(sweep_x - 56.0 * unit, card.bottom() + 10.0 * unit),
                         ],
-                        Stroke::new(width * unit, ACCENT.gamma_multiply(opacity * alpha)),
+                        Stroke::new(width * unit, accent().gamma_multiply(opacity * alpha)),
                     );
                 }
 
@@ -225,7 +225,7 @@ impl LoadingAnimation {
                         ring_radius,
                         ring_start,
                         std::f32::consts::TAU * self.progress,
-                        Stroke::new(6.0, ACCENT.gamma_multiply(opacity * 0.10)),
+                        Stroke::new(6.0, accent().gamma_multiply(opacity * 0.10)),
                     );
                     branding::paint_arc(
                         painter,
@@ -233,7 +233,7 @@ impl LoadingAnimation {
                         ring_radius,
                         ring_start,
                         std::f32::consts::TAU * self.progress,
-                        Stroke::new(2.5, ACCENT.gamma_multiply(opacity * 0.95)),
+                        Stroke::new(2.5, accent().gamma_multiply(opacity * 0.95)),
                     );
                 }
                 let tip_vis = smoothstep01(self.progress / 0.03)
@@ -249,7 +249,7 @@ impl LoadingAnimation {
                     painter.circle_filled(
                         tip,
                         6.0 * unit,
-                        ACCENT.gamma_multiply(opacity * tip_vis * 0.25),
+                        accent().gamma_multiply(opacity * tip_vis * 0.25),
                     );
                 }
                 branding::paint_mark(
@@ -363,7 +363,7 @@ impl LoadingAnimation {
                     painter.rect_filled(
                         Rect::from_min_size(bar.min, Vec2::new(fill_w, bar.height())),
                         2.0,
-                        ACCENT.gamma_multiply(opacity * 0.95),
+                        accent().gamma_multiply(opacity * 0.95),
                     );
                 }
                 let sweep_t = (self.elapsed * 1.1).fract();
@@ -374,7 +374,7 @@ impl LoadingAnimation {
                     pos2((sweep_x + sweep_w).min(bar.right()), bar.bottom()),
                 );
                 if sweep_rect.width() > 0.5 {
-                    painter.rect_filled(sweep_rect, 2.0, ACCENT.gamma_multiply(opacity * 0.55));
+                    painter.rect_filled(sweep_rect, 2.0, accent().gamma_multiply(opacity * 0.55));
                 }
 
                 let close_rect = Rect::from_center_size(
@@ -423,7 +423,7 @@ fn paint_symbols(
         let pulse = (elapsed * 2.4 - index as f32 * 0.38).sin() * 0.5 + 0.5;
         let x = card_center.x + (index as f32 - (count - 1) as f32 / 2.0) * 14.0 * unit;
         let y_pos = y + wave * 2.4 * unit;
-        let color = if index % 4 == 0 { INK } else { ACCENT };
+        let color = if index % 4 == 0 { INK } else { accent() };
         painter.text(
             pos2(x, y_pos),
             Align2::CENTER_CENTER,

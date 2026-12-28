@@ -1,4 +1,4 @@
-use crate::analysis::INK;
+use crate::analysis::{INK, accent, accent_ink_for};
 use crate::glass;
 use crate::settings::GlassParams;
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Stroke, pos2, vec2};
@@ -310,18 +310,11 @@ pub fn show_seg_selector(
     );
 
     let glass_on = glass::is_enabled();
+    let ac = accent();
     if glass_on {
-        let lift = |v: u8| (v as u16 + 42).min(255) as u8;
         let over = glass::ShapeOverrides {
             radius: Some(pill_radius),
-            tint: Some([
-                lift(params.tint[0]),
-                lift(params.tint[1]),
-                lift(params.tint[2]),
-            ]),
-            rim_alpha: Some((params.rim_alpha + 0.16).min(1.0)),
-            highlight: Some((params.highlight + 0.10).min(1.5)),
-            shadow: Some(params.shadow.max(0.20)),
+            ..glass::ShapeOverrides::default()
         };
         painter.add(glass::make_shape_over(
             pill_rect,
@@ -331,11 +324,7 @@ pub fn show_seg_selector(
             over,
         ));
     } else {
-        painter.rect_filled(
-            pill_rect,
-            pill_radius,
-            Color32::from_rgb(0xcd, 0xbd, 0xf0),
-        );
+        painter.rect_filled(pill_rect, pill_radius, ac);
     }
 
     let text_clip = Rect::from_min_max(
@@ -349,7 +338,7 @@ pub fn show_seg_selector(
             Color32::from_rgb(255, 255, 255),
         )
     } else {
-        (INK, Color32::from_rgb(0x23, 0x1c, 0x33))
+        (INK, accent_ink_for(ac))
     };
 
     for i in 0..3 {

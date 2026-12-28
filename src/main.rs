@@ -25,7 +25,8 @@ use eframe::egui::{
 use image::{DynamicImage, ImageDecoder, RgbaImage};
 
 use analysis::{
-    ACCENT, ALERT, Feedback, INK, MUTED, draw_analysis_card, draw_delta_panel, paint_histogram,
+    ALERT, Feedback, INK, MUTED, accent, accent_ink_for, draw_analysis_card, draw_delta_panel,
+    paint_histogram, set_accent,
 };
 use i18n::{tr, trf};
 use settings::{AppSettings, Language};
@@ -1040,13 +1041,17 @@ impl SecondLookApp {
         cc.egui_ctx.all_styles_mut(|style| {
             style.interaction.selectable_labels = false;
             style.interaction.multi_widget_text_select = false;
-            style.visuals.selection.bg_fill = Color32::from_rgb(0xcd, 0xbd, 0xf0);
-            style.visuals.selection.stroke =
-                egui::Stroke::new(1.0, Color32::from_rgb(0x2b, 0x22, 0x3a));
         });
         let (tx, rx) = mpsc::channel();
         let settings = AppSettings::load();
         glass::sync_params(&settings.glass);
+        let init_accent = Color32::from_rgb(
+            settings.accent_color[0],
+            settings.accent_color[1],
+            settings.accent_color[2],
+        );
+        set_accent(init_accent);
+        apply_accent_style(&cc.egui_ctx, init_accent);
         let mut tip_seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
@@ -1163,9 +1168,9 @@ impl SecondLookApp {
                 Stroke::new(
                     1.0,
                     if tip_resp.hovered() {
-                        ACCENT.gamma_multiply(0.65)
+                        accent().gamma_multiply(0.65)
                     } else {
-                        Color32::from_rgba_unmultiplied(0xcd, 0xbd, 0xf0, 38)
+                        Color32::from_rgba_unmultiplied(accent().r(), accent().g(), accent().b(), 38)
                     },
                 ),
                 egui::StrokeKind::Inside,
@@ -1176,7 +1181,7 @@ impl SecondLookApp {
             egui::Align2::CENTER_TOP,
             label_text,
             FontId::proportional(10.5),
-            ACCENT,
+            accent(),
         );
         p.galley(
             pos2(card_rect.left() + 18.0, card_rect.top() + 31.0),
@@ -1651,6 +1656,22 @@ impl SecondLookApp {
                 ui.add(egui::Separator::default().horizontal().shrink(0.0));
                 ui.add_space(12.0);
 
+                if accent_section_widgets(ui, lang, content_w, &mut self.settings.accent_color) {
+                    let ac = Color32::from_rgb(
+                        self.settings.accent_color[0],
+                        self.settings.accent_color[1],
+                        self.settings.accent_color[2],
+                    );
+                    set_accent(ac);
+                    apply_accent_style(ctx, ac);
+                    self.save_settings();
+                    ctx.request_repaint();
+                }
+
+                ui.add_space(12.0);
+                ui.add(egui::Separator::default().horizontal().shrink(0.0));
+                ui.add_space(12.0);
+
                 let r = snap_center_rect(ui, content_w, 20.0);
                 ui.put(
                     r,
@@ -1689,7 +1710,7 @@ impl SecondLookApp {
                     ui.add_space(8.0);
 
                     let avail_h = ctx.content_rect().height();
-                    let scroll_h = (avail_h - 735.0).clamp(170.0, 320.0).round();
+                    let scroll_h = (avail_h - 813.0).clamp(120.0, 320.0).round();
                     egui::ScrollArea::vertical()
                         .max_height(scroll_h)
                         .auto_shrink([false, true])
@@ -2063,6 +2084,87 @@ impl SecondLookApp {
     }
 }
 
+const ACCENT_PRESETS: [[u8; 3]; 8] = [
+    [0xcd, 0xbd, 0xf0],
+    [0xa2, 0x84, 0xdb],
+    [0x9f, 0xe3, 0xc0],
+    [0x9c, 0xcb, 0xf2],
+    [0xf5, 0xc3, 0x9b],
+    [0xf2, 0xa1, 0xa1],
+    [0xef, 0xb3, 0xd4],
+    [0xd4, 0xeb, 0xa1],
+];
+
+fn accent_section_widgets(
+    ui: &mut egui::Ui,
+    lang: Language,
+    content_w: f32,
+    accent_rgb: &mut [u8; 3],
+) -> bool {
+    let mut changed = false;
+    let r = snap_center_rect(ui, content_w, 20.0);
+    ui.put(
+        r,
+        egui::Label::new(
+            egui::RichText::new(tr(lang, "accent_section"))
+                .size(12.0)
+                .color(Color32::WHITE)
+                .strong(),
+        )
+        .truncate()
+        .halign(egui::Align::Center),
+    );
+    ui.add_space(6.0);
+
+    let row = snap_center_rect(ui, content_w, 28.0);
+    let block_w = 240.0f32;
+    let x0 = row.center().x - block_w * 0.5;
+    let cy = row.center().y;
+
+    for (i, pcol) in ACCENT_PRESETS.iter().enumerate() {
+        let c = pos2(x0 + 12.0 + i as f32 * 25.0, cy);
+        let hit = Rect::from_center_size(c, Vec2::splat(24.0));
+        let resp = ui.interact(hit, ui.scope_id().with(("accent_preset", i)), Sense::click());
+        let selected = *accent_rgb == *pcol;
+        let rad = if resp.hovered() { 10.5 } else { 9.0 };
+        ui.painter().circle_filled(c, rad, Color32::from_rgb(pcol[0], pcol[1], pcol[2]));
+        if selected {
+            ui.painter().circle_stroke(c, 12.0, Stroke::new(1.6, Color32::WHITE));
+        } else {
+            ui.painter().circle_stroke(c, rad, Stroke::new(1.0, Color32::from_white_alpha(40)));
+        }
+        if resp.clicked() {
+            *accent_rgb = *pcol;
+            changed = true;
+        }
+        resp.on_hover_text(tr(lang, "accent_presets_tip"));
+    }
+
+    let pr = Rect::from_min_size(pos2(x0 + 208.0, row.top() + 1.0), Vec2::new(28.0, 26.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(pr), |ui| {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        let mut col = Color32::from_rgb(accent_rgb[0], accent_rgb[1], accent_rgb[2]);
+        if ui
+            .color_edit_button_srgba(&mut col)
+            .on_hover_text(tr(lang, "accent_pick_tip"))
+            .changed()
+        {
+            *accent_rgb = [col.r(), col.g(), col.b()];
+            changed = true;
+        }
+    });
+
+    changed
+}
+
+fn apply_accent_style(ctx: &egui::Context, ac: Color32) {
+    ctx.all_styles_mut(|style| {
+        style.visuals.selection.bg_fill = ac;
+        style.visuals.selection.stroke = Stroke::new(1.0, accent_ink_for(ac));
+        style.visuals.slider_trailing_fill = true;
+    });
+}
+
 fn painter_tab_width(ui: &egui::Ui, text: &str) -> f32 {
     ui.painter()
         .layout_no_wrap(text.to_string(), FontId::proportional(11.5), INK)
@@ -2206,8 +2308,9 @@ fn centered_glass_checkbox(
         Vec2::splat(icon_s),
     );
     if *value {
-        ui.painter().rect_filled(icon_rect, 4.0, Color32::from_rgb(0xcd, 0xbd, 0xf0));
-        let dark = Color32::from_rgb(0x2b, 0x22, 0x3a);
+        let ac = accent();
+        ui.painter().rect_filled(icon_rect, 4.0, ac);
+        let dark = accent_ink_for(ac);
         ui.painter().line_segment(
             [pos2(icon_rect.left() + 3.8, cy + 0.3), pos2(icon_rect.left() + 6.5, cy + 3.0)],
             Stroke::new(1.8, dark),
@@ -2258,7 +2361,7 @@ fn glass_group_header(ui: &mut egui::Ui, text: &str, w: f32) {
         egui::Align2::LEFT_CENTER,
         text,
         FontId::proportional(11.0),
-        ACCENT,
+        accent(),
     );
 }
 
@@ -2586,6 +2689,13 @@ impl eframe::App for SecondLookApp {
         }
 
         glass::sync_params(&self.settings.glass);
+        let ac_now = Color32::from_rgb(
+            self.settings.accent_color[0],
+            self.settings.accent_color[1],
+            self.settings.accent_color[2],
+        );
+        set_accent(ac_now);
+        apply_accent_style(&ctx, ac_now);
 
         egui::Panel::top("top").show(root_ui, |ui| {
             let lang_now = self.settings.language;
@@ -2751,7 +2861,7 @@ impl eframe::App for SecondLookApp {
                         9.0,
                         Stroke::new(
                             1.0,
-                            ACCENT.gamma_multiply(if resp.hovered() { 0.85 } else { 0.4 }),
+                            accent().gamma_multiply(if resp.hovered() { 0.85 } else { 0.4 }),
                         ),
                         egui::StrokeKind::Inside,
                     );
@@ -2759,14 +2869,14 @@ impl eframe::App for SecondLookApp {
                     let ty = handle_rect.top() + 18.0;
                     painter.add(egui::Shape::convex_polygon(
                         vec![pos2(cx - 3.5, ty), pos2(cx + 3.0, ty - 4.5), pos2(cx + 3.0, ty + 4.5)],
-                        ACCENT,
+                        accent(),
                         Stroke::NONE,
                     ));
                     for idx in 0..3 {
                         let ly = (handle_rect.top() + 42.0 + idx as f32 * 9.0).round();
                         painter.line_segment(
                             [pos2(cx - 5.5, ly), pos2(cx + 5.5, ly)],
-                            Stroke::new(1.8, if idx == 0 { ACCENT } else { INK.gamma_multiply(0.8) }),
+                            Stroke::new(1.8, if idx == 0 { accent() } else { INK.gamma_multiply(0.8) }),
                         );
                     }
                     if resp.hovered() {
@@ -2808,7 +2918,7 @@ impl eframe::App for SecondLookApp {
                     10.0,
                     Stroke::new(
                         1.0,
-                        ACCENT.gamma_multiply(if tab_resp.hovered() { 0.85 } else { 0.4 }),
+                        accent().gamma_multiply(if tab_resp.hovered() { 0.85 } else { 0.4 }),
                     ),
                     egui::StrokeKind::Inside,
                 );
@@ -2821,10 +2931,9 @@ impl eframe::App for SecondLookApp {
                 );
                 let ax = tab_rect.right() - 15.0;
                 let ay = tab_rect.center().y;
-                // Collapse button points right (panel collapses to the right)
                 painter.add(egui::Shape::convex_polygon(
                     vec![pos2(ax + 3.0, ay), pos2(ax - 3.5, ay - 4.5), pos2(ax - 3.5, ay + 4.5)],
-                    ACCENT,
+                    accent(),
                     Stroke::NONE,
                 ));
                 if tab_resp.hovered() {
@@ -2889,7 +2998,7 @@ impl eframe::App for SecondLookApp {
                         .show(ui, |ui| {
                             for header in [tr(lang, "grid_metric"), "A", "B", "B−A"] {
                                 ui.label(
-                                    egui::RichText::new(header).size(11.5).color(ACCENT).strong(),
+                                    egui::RichText::new(header).size(11.5).color(accent()).strong(),
                                 );
                             }
                             ui.end_row();
@@ -2967,7 +3076,7 @@ impl eframe::App for SecondLookApp {
                         ui.label(
                             egui::RichText::new(tr(lang, "diff_how_title"))
                                 .size(12.5)
-                                .color(ACCENT)
+                                .color(accent())
                                 .strong(),
                         );
                         ui.label(
@@ -3044,7 +3153,7 @@ impl eframe::App for SecondLookApp {
                         ui.label(
                             egui::RichText::new(tr(lang, "space_hint"))
                                 .size(12.0)
-                                .color(ACCENT),
+                                .color(accent()),
                         );
                         ui.small(tr(lang, "space_note"));
                     }
@@ -3157,7 +3266,7 @@ impl eframe::App for SecondLookApp {
                             10.0,
                             Stroke::new(
                                 1.0,
-                                ACCENT.gamma_multiply(if tab_resp.hovered() { 0.85 } else { 0.4 }),
+                                accent().gamma_multiply(if tab_resp.hovered() { 0.85 } else { 0.4 }),
                             ),
                             egui::StrokeKind::Inside,
                         );
@@ -3176,7 +3285,7 @@ impl eframe::App for SecondLookApp {
                         } else {
                             vec![pos2(ax, ay + 4.0), pos2(ax - 5.0, ay - 3.0), pos2(ax + 5.0, ay - 3.0)]
                         };
-                        painter.add(egui::Shape::convex_polygon(pts, ACCENT, Stroke::NONE));
+                        painter.add(egui::Shape::convex_polygon(pts, accent(), Stroke::NONE));
                     },
                 );
                 if tab_clicked {
@@ -3406,7 +3515,7 @@ impl eframe::App for SecondLookApp {
                             ui.painter().rect_stroke(
                                 handle_rect,
                                 17.0,
-                                Stroke::new(1.5, ACCENT),
+                                Stroke::new(1.5, accent()),
                                 egui::StrokeKind::Middle,
                             );
                         }
@@ -3509,7 +3618,7 @@ impl eframe::App for SecondLookApp {
                                 "chip_diff_fmt",
                                 &[("g", &format!("{}", self.diff_gain as u32))],
                             ),
-                            Some(ACCENT),
+                            Some(accent()),
                             1.0,
                             scene_opt,
                             "chip_diff_fmt",
@@ -3628,7 +3737,7 @@ impl eframe::App for SecondLookApp {
                     p.rect_stroke(
                         screen.shrink(10.0),
                         12.0,
-                        Stroke::new(2.5, ACCENT),
+                        Stroke::new(2.5, accent()),
                         egui::StrokeKind::Inside,
                     );
                     p.text(
