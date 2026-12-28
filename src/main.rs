@@ -654,6 +654,10 @@ struct SecondLookApp {
     clip_sh_overlay: bool,
     bottom_panel_collapsed: bool,
     right_panel_collapsed: bool,
+    review_tab_t: f32,
+    review_tab_vel: f32,
+    review_tab_home_rect: Option<Rect>,
+    review_tab_dock_rect: Option<Rect>,
     ctx_menu_registered: bool,
     settings: AppSettings,
     settings_open: bool,
@@ -1075,6 +1079,10 @@ impl SecondLookApp {
             clip_sh_overlay: false,
             bottom_panel_collapsed: false,
             right_panel_collapsed: false,
+            review_tab_t: 0.0,
+            review_tab_vel: 0.0,
+            review_tab_home_rect: None,
+            review_tab_dock_rect: None,
             ctx_menu_registered: ctx_menu_is_registered(),
             splash_done: !settings.beautiful_animations,
             settings,
@@ -1480,6 +1488,173 @@ impl SecondLookApp {
             }
         }
     }
+
+    fn paint_review_tab(&mut self, root_ui: &mut egui::Ui, ctx: &egui::Context, lang: Language) {
+        let Some(home_rect) = self.review_tab_home_rect else {
+            return;
+        };
+        let screen = ctx.content_rect();
+        let dock_rect = self.review_tab_dock_rect.unwrap_or_else(|| {
+            let fallback_center = pos2(
+                screen.right() - 18.0,
+                home_rect.center().y - 12.0 + 62.0 + 50.0,
+            );
+            Rect::from_center_size(fallback_center, Vec2::new(24.0, 100.0))
+        });
+
+        let target = if self.right_panel_collapsed { 1.0 } else { 0.0 };
+        let dt = ctx.input(|i| i.stable_dt).min(0.05);
+        if dt > 0.0 {
+            let k = 165.0;
+            let c = 21.0;
+            let steps = ((dt * 240.0).ceil() as usize).clamp(1, 16);
+            let h = dt / steps as f32;
+            for _ in 0..steps {
+                let accel = -k * (self.review_tab_t - target) - c * self.review_tab_vel;
+                self.review_tab_vel += accel * h;
+                self.review_tab_t += self.review_tab_vel * h;
+            }
+        }
+        if (self.review_tab_t - target).abs() > 0.001 || self.review_tab_vel.abs() > 0.01 {
+            ctx.request_repaint();
+        }
+
+        let s = self.review_tab_t.clamp(-0.10, 1.10);
+        let sc = s.clamp(0.0, 1.0);
+        let u = 1.0 - s;
+        let p0 = home_rect.center();
+        let p2 = dock_rect.center();
+        let ctrl = pos2(p0.x + (p2.x - p0.x) * 0.16, p2.y);
+        let cx = u * u * p0.x + 2.0 * u * s * ctrl.x + s * s * p2.x;
+        let cy = u * u * p0.y + 2.0 * u * s * ctrl.y + s * s * p2.y;
+        let ease_io = |x: f32| {
+            let x = x.clamp(0.0, 1.0);
+            x * x * (3.0 - 2.0 * x)
+        };
+        let width_t = ease_io(s / 0.72);
+        let height_t = ease_io((s - 0.60) / 0.40);
+        let w = (home_rect.width() * (1.0 - width_t) + 24.0 * width_t).max(12.0);
+        let h = (home_rect.height() * (1.0 - height_t) + 100.0 * height_t).max(12.0);
+        let pill_rect = Rect::from_center_size(pos2(cx, cy), Vec2::new(w, h));
+        let rad = (w.min(h) * 0.5).min(10.0 * (1.0 - height_t) + 12.0 * height_t).max(2.0);
+
+        let tab_label = tr(lang, "panel_title");
+        let layer_id = egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("review_tab_overlay_layer"),
+        );
+        let max_rect = pill_rect.expand(20.0);
+
+        let out = root_ui.scope_builder(
+            egui::UiBuilder::new().layer_id(layer_id).max_rect(max_rect),
+            |ui| {
+                ui.set_clip_rect(max_rect);
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                let resp = ui.interact(
+                    pill_rect,
+                    egui::Id::unique("review_tab_floating_btn"),
+                    Sense::click(),
+                );
+                let hovered = resp.hovered();
+                let painter = ui.painter();
+
+                if glass::is_enabled() {
+                    let over = glass::ShapeOverrides {
+                        radius: Some(rad),
+                        ..glass::ShapeOverrides::default()
+                    };
+                    painter.add(glass::make_shape_over(
+                        pill_rect,
+                        None,
+                        egui::Id::unique("review_tab_glass"),
+                        1.0,
+                        over,
+                    ));
+                } else {
+                    let bg = if hovered {
+                        Color32::from_rgb(44, 46, 54)
+                    } else {
+                        Color32::from_rgb(33, 35, 41)
+                    };
+                    painter.rect_filled(pill_rect, rad, bg);
+                    painter.rect_stroke(
+                        pill_rect,
+                        rad,
+                        Stroke::new(
+                            1.0,
+                            accent().gamma_multiply(if hovered { 0.85 } else { 0.4 }),
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+
+                let arrow_center_t = ease_io(s / 0.34);
+                let ax = (pill_rect.right() - 15.0) * (1.0 - arrow_center_t) + pill_rect.center().x * arrow_center_t;
+                let text_alpha = (1.0 - sc / 0.42).clamp(0.0, 1.0);
+                if text_alpha > 0.01 {
+                    let clip_right = (ax - 7.0).max(pill_rect.left() + 2.0).min(pill_rect.right() - 2.0);
+                    let text_clip = Rect::from_min_max(
+                        pos2(pill_rect.left() + 2.0, pill_rect.top()),
+                        pos2(clip_right, pill_rect.bottom()),
+                    );
+                    painter.with_clip_rect(text_clip).text(
+                        pos2(pill_rect.left() + 14.0, pill_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        tab_label,
+                        FontId::proportional(11.5),
+                        INK.gamma_multiply(text_alpha),
+                    );
+                }
+                let ay = pill_rect.center().y * (1.0 - height_t) + (pill_rect.top() + 18.0) * height_t;
+                let ang = (sc * 1.6).clamp(0.0, 1.0) * std::f32::consts::PI;
+                let (sin_a, cos_a) = ang.sin_cos();
+                let base_pts = [(3.0f32, 0.0f32), (-3.5, -4.5), (-3.5, 4.5)];
+                let pts: Vec<Pos2> = base_pts
+                    .iter()
+                    .map(|(px, py)| {
+                        pos2(
+                            ax + px * cos_a - py * sin_a,
+                            ay + px * sin_a + py * cos_a,
+                        )
+                    })
+                    .collect();
+                painter.add(egui::Shape::convex_polygon(pts, accent(), Stroke::NONE));
+
+                let strip_alpha = ((height_t - 0.45) / 0.55).clamp(0.0, 1.0);
+                if strip_alpha > 0.01 {
+                    let scx = pill_rect.center().x;
+                    let sp = painter.with_clip_rect(pill_rect.shrink(1.0));
+                    for idx in 0..3 {
+                        let ly = (pill_rect.top() + 42.0 + idx as f32 * 9.0).round();
+                        let col = if idx == 0 {
+                            accent().gamma_multiply(strip_alpha)
+                        } else {
+                            INK.gamma_multiply(strip_alpha * 0.8)
+                        };
+                        sp.line_segment([pos2(scx - 5.5, ly), pos2(scx + 5.5, ly)], Stroke::new(1.8, col));
+                    }
+                }
+
+                let tip = if sc < 0.5 {
+                    tr(lang, "right_collapse_tip")
+                } else {
+                    tr(lang, "right_expand_tip")
+                };
+                let resp = if hovered {
+                    resp.on_hover_text(tip)
+                } else {
+                    resp
+                };
+                resp.clicked()
+            },
+        );
+
+        if out.inner {
+            self.right_panel_collapsed = !self.right_panel_collapsed;
+            ctx.request_repaint();
+        }
+    }
+
 
     fn paint_settings(&mut self, ctx: &egui::Context, scene: Option<&glass::GlassScene>) {
         let screen = ctx.content_rect();
@@ -2815,7 +2990,6 @@ impl eframe::App for SecondLookApp {
         });
 
         let mut right_expanded = !self.right_panel_collapsed;
-        let mut right_tab_clicked = false;
         let right_collapsed_panel = egui::Panel::right("right_panel_collapsed")
             .resizable(false)
             .exact_size(32.0);
@@ -2831,56 +3005,12 @@ impl eframe::App for SecondLookApp {
             |ui, show_cards| {
                 if !show_cards {
                     let inner = ui.available_rect_before_wrap();
-                    let handle_rect = Rect::from_center_size(
-                        pos2(inner.center().x.round(), inner.top() + 62.0),
-                        Vec2::new(24.0, 100.0),
-                    );
-                    let resp = ui.interact(
-                        handle_rect,
-                        ui.scope_id().with("right_collapsed_handle"),
-                        Sense::click(),
-                    );
-                    if resp.clicked() {
-                        right_tab_clicked = true;
-                    }
-                    if resp.hovered() {
-                        ctx.set_cursor_icon(CursorIcon::PointingHand);
-                    }
-                    let painter = ui.painter();
-                    painter.rect_filled(
-                        handle_rect,
-                        9.0,
-                        if resp.hovered() {
-                            Color32::from_rgb(44, 46, 54)
-                        } else {
-                            Color32::from_rgb(33, 35, 41)
-                        },
-                    );
-                    painter.rect_stroke(
-                        handle_rect,
-                        9.0,
-                        Stroke::new(
-                            1.0,
-                            accent().gamma_multiply(if resp.hovered() { 0.85 } else { 0.4 }),
-                        ),
-                        egui::StrokeKind::Inside,
-                    );
-                    let cx = handle_rect.center().x;
-                    let ty = handle_rect.top() + 18.0;
-                    painter.add(egui::Shape::convex_polygon(
-                        vec![pos2(cx - 3.5, ty), pos2(cx + 3.0, ty - 4.5), pos2(cx + 3.0, ty + 4.5)],
-                        accent(),
-                        Stroke::NONE,
-                    ));
-                    for idx in 0..3 {
-                        let ly = (handle_rect.top() + 42.0 + idx as f32 * 9.0).round();
-                        painter.line_segment(
-                            [pos2(cx - 5.5, ly), pos2(cx + 5.5, ly)],
-                            Stroke::new(1.8, if idx == 0 { accent() } else { INK.gamma_multiply(0.8) }),
+                    if inner.width() <= 34.0 {
+                        let dock_rect = Rect::from_center_size(
+                            pos2(inner.center().x.round(), inner.top() + 62.0 + 50.0),
+                            Vec2::new(24.0, 100.0),
                         );
-                    }
-                    if resp.hovered() {
-                        resp.on_hover_text(tr(lang, "right_expand_tip"));
+                        self.review_tab_dock_rect = Some(dock_rect);
                     }
                     return;
                 }
@@ -2892,52 +3022,8 @@ impl eframe::App for SecondLookApp {
                     pos2(inner.center().x, inner.top() + 12.0),
                     Vec2::new(tab_w, 20.0),
                 );
-                let tab_resp = ui.interact(
-                    tab_rect,
-                    ui.scope_id().with("right_drawer_tab"),
-                    Sense::click(),
-                );
-                if tab_resp.clicked() {
-                    right_tab_clicked = true;
-                }
-                if tab_resp.hovered() {
-                    ctx.set_cursor_icon(CursorIcon::PointingHand);
-                }
-                let painter = ui.painter();
-                painter.rect_filled(
-                    tab_rect,
-                    10.0,
-                    if tab_resp.hovered() {
-                        Color32::from_rgb(44, 46, 54)
-                    } else {
-                        Color32::from_rgb(33, 35, 41)
-                    },
-                );
-                painter.rect_stroke(
-                    tab_rect,
-                    10.0,
-                    Stroke::new(
-                        1.0,
-                        accent().gamma_multiply(if tab_resp.hovered() { 0.85 } else { 0.4 }),
-                    ),
-                    egui::StrokeKind::Inside,
-                );
-                painter.text(
-                    pos2(tab_rect.left() + 14.0, tab_rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    tab_label,
-                    FontId::proportional(11.5),
-                    INK,
-                );
-                let ax = tab_rect.right() - 15.0;
-                let ay = tab_rect.center().y;
-                painter.add(egui::Shape::convex_polygon(
-                    vec![pos2(ax + 3.0, ay), pos2(ax - 3.5, ay - 4.5), pos2(ax - 3.5, ay + 4.5)],
-                    accent(),
-                    Stroke::NONE,
-                ));
-                if tab_resp.hovered() {
-                    tab_resp.on_hover_text(tr(lang, "right_collapse_tip"));
+                if !self.right_panel_collapsed {
+                    self.review_tab_home_rect = Some(tab_rect);
                 }
 
                 let content_top = (tab_rect.bottom() + 8.0).round();
@@ -3164,9 +3250,6 @@ impl eframe::App for SecondLookApp {
                 });
             },
         );
-        if right_tab_clicked {
-            right_expanded = !right_expanded;
-        }
         self.right_panel_collapsed = !right_expanded;
 
         if self.compare_mode {
@@ -3762,6 +3845,7 @@ impl eframe::App for SecondLookApp {
                 self.loading_fx.dismiss();
             }
         }
+        self.paint_review_tab(root_ui, &ctx, self.settings.language);
         if self.settings_open {
             self.paint_settings(&ctx, center_scene.as_ref());
         }
