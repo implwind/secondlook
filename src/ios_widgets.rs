@@ -9,6 +9,7 @@ pub struct SliderOpts {
     pub plus: bool,
     pub suffix: &'static str,
     pub clip_limit: Option<Rect>,
+    pub text_scale: f32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -101,7 +102,7 @@ fn paint_lens_thumb(
     alpha: f32,
     clip_limit: Option<Rect>,
 ) {
-    let alpha = alpha * edge_fade(rect.center(), clip_limit, 16.0);
+    let alpha = alpha * edge_fade(rect.center(), clip_limit, 16.0) * ui.painter().opacity();
     if rect.width() < 2.0 || rect.height() < 2.0 || alpha <= 0.01 || !glass::is_enabled() {
         return;
     }
@@ -539,11 +540,12 @@ pub fn ios_slider_at(
     } else {
         format!("{:.*}{}", decimals, *val, opts.suffix)
     };
-    let vw = painter.layout_no_wrap(text.clone(), FontId::proportional(11.0), INK).size().x;
+    let base_fs = (11.0 * opts.text_scale).clamp(5.0, 16.0);
+    let vw = painter.layout_no_wrap(text.clone(), FontId::proportional(base_fs), INK).size().x;
     let vfs = if vw > val_rect.width() - 6.0 {
-        (11.0 * (val_rect.width() - 6.0) / vw).max(8.0)
+        (base_fs * (val_rect.width() - 6.0) / vw).max(5.0)
     } else {
-        11.0
+        base_fs
     };
     painter.text(
         val_rect.center(),

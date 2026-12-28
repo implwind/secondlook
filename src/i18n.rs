@@ -509,6 +509,19 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
         "set_mode" => pick(lang, "Режим работы", "Mode"),
         "mode_beautiful" => pick(lang, "Плавные анимации", "Enhanced animations"),
         "mode_perf" => pick(lang, "Нет анимаций", "No animations"),
+        "pop_grp_flight" => pick(lang, "Вылет окошек", "Popover flight"),
+        "pop_overshoot_lbl" => pick(lang, "Овершут окошек", "Popover overshoot"),
+        "pop_overshoot_tip" => pick(
+            lang,
+            "Перелёт и упругий добор окошек и их содержимого при вылете из верхнего островка. Выключи, чтобы панельки открывались и закрывались плавно вообще без овершута.",
+            "Overshoot and spring settle of popover cards and their content when flying out of the top dock. Turn off so popovers open and close smoothly with no overshoot at all.",
+        ),
+        "pop_ts_spring_lbl" => pick(lang, "Пружина скейла текста", "Text scale spring"),
+        "pop_ts_spring_tip" => pick(
+            lang,
+            "Упругий перелёт размера шрифта при вылете окошка. Выключи, чтобы размер текста менялся плавно и монотонно, игнорируя пружинистость, даже если остальной овершут включён.",
+            "Spring overshoot of font size during popover flight. Turn off so text scale changes smoothly and monotonically, ignoring spring bounce even when the rest of the overshoot stays on.",
+        ),
         "mode_beautiful_desc" => pick(
             lang,
             "Заставка при запуске, кольцо-прогрессбар и плавное проявление кадра из размытия.",
@@ -610,6 +623,7 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
         ),
 
         "pixel_zoom_cb" => pick(lang, "Без сглаживания при зуме", "Pixelated zoom (no smoothing)"),
+        "loupe_pixel_cb" => pick(lang, "Без сглаживания", "No smoothing"),
         "pixel_zoom_tip" => pick(
             lang,
             "При приближении колесом (зум больше 100%) показывает фотографию без сглаживания пикселей: видны чёткие квадратики пикселей вместо размытия. При обычном масштабе кадр остаётся сглаженным. Работает и в режиме «Разница».",

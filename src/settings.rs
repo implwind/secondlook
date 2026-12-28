@@ -66,6 +66,8 @@ pub struct GlassParams {
     pub picker_alpha: f32,
     pub picker_lens: f32,
     pub buttons_draggable: bool,
+    pub pop_overshoot: bool,
+    pub pop_text_scale_spring: bool,
     pub seg_pop: f32,
     pub phys_resist: f32,
     pub phys_stretch: f32,
@@ -115,6 +117,8 @@ impl Default for GlassParams {
             picker_alpha: 0.85,
             picker_lens: 1.0,
             buttons_draggable: true,
+            pop_overshoot: true,
+            pop_text_scale_spring: true,
             seg_pop: 1.45,
             phys_resist: 7.62,
             phys_stretch: 0.79,
@@ -224,6 +228,16 @@ impl GlassParams {
                     self.buttons_draggable = b;
                 }
             }
+            "pop_overshoot" => {
+                if let Some(b) = parse_bool(v) {
+                    self.pop_overshoot = b;
+                }
+            }
+            "pop_text_scale_spring" => {
+                if let Some(b) = parse_bool(v) {
+                    self.pop_text_scale_spring = b;
+                }
+            }
             "seg_pop" => fset!(seg_pop, 1.0, 1.9),
             "phys_resist" => fset!(phys_resist, 0.0, 10.0),
             "phys_stretch" => fset!(phys_stretch, 0.0, 2.5),
@@ -276,6 +290,8 @@ impl GlassParams {
         let _ = writeln!(s, "glass_picker_alpha = {}", self.picker_alpha);
         let _ = writeln!(s, "glass_picker_lens = {}", self.picker_lens);
         let _ = writeln!(s, "glass_buttons_draggable = {}", self.buttons_draggable);
+        let _ = writeln!(s, "glass_pop_overshoot = {}", self.pop_overshoot);
+        let _ = writeln!(s, "glass_pop_text_scale_spring = {}", self.pop_text_scale_spring);
         let _ = writeln!(s, "glass_seg_pop = {}", self.seg_pop);
         let _ = writeln!(s, "glass_phys_resist = {}", self.phys_resist);
         let _ = writeln!(s, "glass_phys_stretch = {}", self.phys_stretch);
@@ -292,6 +308,7 @@ pub struct AppSettings {
     pub color_probe: bool,
     pub sync_zoom: bool,
     pub pixel_zoom: bool,
+    pub loupe_pixel: bool,
     pub accent_color: [u8; 3],
     pub glass: GlassParams,
 }
@@ -304,6 +321,7 @@ impl Default for AppSettings {
             color_probe: true,
             sync_zoom: true,
             pixel_zoom: true,
+            loupe_pixel: false,
             accent_color: [0xcd, 0xbd, 0xf0],
             glass: GlassParams::default(),
         }
@@ -376,6 +394,11 @@ impl AppSettings {
                         out.pixel_zoom = b;
                     }
                 }
+                "loupe_pixel" => {
+                    if let Some(b) = parse_bool(v) {
+                        out.loupe_pixel = b;
+                    }
+                }
                 "accent_color" => {
                     if let Some(rgb) = parse_hex_color(v) {
                         out.accent_color = rgb;
@@ -395,12 +418,13 @@ impl AppSettings {
     pub fn save(&self) -> io::Result<()> {
         fs::create_dir_all(config_dir())?;
         let mut text = format!(
-            "# secondlook settings\nlanguage = \"{}\"\nbeautiful_animations = {}\ncolor_probe = {}\nsync_zoom = {}\npixel_zoom = {}\naccent_color = \"#{:02x}{:02x}{:02x}\"\n",
+            "# secondlook settings\nlanguage = \"{}\"\nbeautiful_animations = {}\ncolor_probe = {}\nsync_zoom = {}\npixel_zoom = {}\nloupe_pixel = {}\naccent_color = \"#{:02x}{:02x}{:02x}\"\n",
             self.language.code(),
             self.beautiful_animations,
             self.color_probe,
             self.sync_zoom,
             self.pixel_zoom,
+            self.loupe_pixel,
             self.accent_color[0],
             self.accent_color[1],
             self.accent_color[2]

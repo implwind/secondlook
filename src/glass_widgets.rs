@@ -226,7 +226,7 @@ pub fn glass_button_clipped(
             },
             ..ShapeOverrides::default()
         };
-        let vis_a = crate::ios_widgets::edge_fade(draw_rect.center(), clip_limit, 20.0);
+        let vis_a = crate::ios_widgets::edge_fade(draw_rect.center(), clip_limit, 20.0) * painter.opacity();
         painter.add(glass::make_shape_over_clipped(
             draw_rect,
             scene,

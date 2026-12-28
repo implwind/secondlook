@@ -769,6 +769,9 @@ struct SecondLookApp {
     loupe_mag_vel: f32,
     loupe_panel_t: f32,
     loupe_panel_vel: f32,
+    loupe_in_t: f32,
+    loupe_in_vel: f32,
+    loupe_pop_font_s: f32,
     loupe_last_rgb: [u8; 3],
     loupe_size_target: f32,
     loupe_size_cur: f32,
@@ -783,8 +786,12 @@ struct SecondLookApp {
     dock_popup: Option<usize>,
     adj_pop_t: [f32; 5],
     adj_pop_vel: [f32; 5],
+    adj_in_t: [f32; 5],
+    adj_in_vel: [f32; 5],
+    adj_pop_font_s: [f32; 5],
     preview_vals: [f32; 5],
     ev_preview_tex: Option<(egui::TextureId, [i32; 5], TextureHandle)>,
+    ev_preview_tex_near: Option<(egui::TextureId, [i32; 5], TextureHandle)>,
     ev_in_flight: bool,
     ev_tx: Sender<(egui::TextureId, [i32; 5], RgbaImage)>,
     ev_rx: Receiver<(egui::TextureId, [i32; 5], RgbaImage)>,
@@ -1671,6 +1678,9 @@ impl SecondLookApp {
             loupe_mag_vel: 0.0,
             loupe_panel_t: 0.0,
             loupe_panel_vel: 0.0,
+            loupe_in_t: 0.0,
+            loupe_in_vel: 0.0,
+            loupe_pop_font_s: 0.0,
             loupe_last_rgb: [128, 128, 128],
             loupe_size_target: 184.0,
             loupe_size_cur: 184.0,
@@ -1685,8 +1695,12 @@ impl SecondLookApp {
             dock_popup: None,
             adj_pop_t: [0.0; 5],
             adj_pop_vel: [0.0; 5],
+            adj_in_t: [0.0; 5],
+            adj_in_vel: [0.0; 5],
+            adj_pop_font_s: [0.0; 5],
             preview_vals: [0.0, 0.0, 100.0, 100.0, 100.0],
             ev_preview_tex: None,
+            ev_preview_tex_near: None,
             ev_in_flight: false,
             ev_tx,
             ev_rx,
@@ -2239,19 +2253,27 @@ impl SecondLookApp {
 
 
     fn morph_arc(a: Rect, b: Rect, t: f32, arc: f32) -> Rect {
-        let ease = |x: f32| x.clamp(-0.06, 1.08) * x.clamp(-0.06, 1.08) * (3.0 - 2.0 * x.clamp(0.0, 1.0));
-        let s = t.clamp(-0.10, 1.12);
+        let s = t.clamp(-0.14, 1.24);
         let u = 1.0 - s;
         let p0 = a.center();
         let p2 = b.center();
-        let ctrl = pos2((p0.x + p2.x) * 0.5 + arc, (p0.y + p2.y) * 0.5 - 26.0);
+        let ctrl = pos2((p0.x + p2.x) * 0.5 + arc, (p0.y + p2.y) * 0.5 - 22.0);
         let cx = u * u * p0.x + 2.0 * u * s * ctrl.x + s * s * p2.x;
         let cy = u * u * p0.y + 2.0 * u * s * ctrl.y + s * s * p2.y;
-        let wt = ease(t / 0.82);
-        let ht = ease((t - 0.10) / 0.90);
-        let w = (a.width() * (1.0 - wt) + b.width() * wt).max(10.0);
-        let h = (a.height() * (1.0 - ht) + b.height() * ht).max(8.0);
+        let w = (a.width() + (b.width() - a.width()) * s).max(10.0);
+        let h = (a.height() + (b.height() - a.height()) * s).max(8.0);
         Rect::from_center_size(pos2(cx, cy), vec2(w, h))
+    }
+
+    fn map_pop_rect(r_full: Rect, full_target: Rect, cur: Rect, spread: f32, w_scale: f32, h_scale: f32) -> Rect {
+        let c = pos2(
+            cur.center().x + (r_full.center().x - full_target.center().x) * spread,
+            cur.center().y + (r_full.center().y - full_target.center().y) * spread,
+        );
+        Rect::from_center_size(
+            c,
+            vec2((r_full.width() * w_scale).max(14.0), (r_full.height() * h_scale).max(6.0)),
+        )
     }
 
     fn toggle_loupe_tool(&mut self) {
@@ -2280,8 +2302,10 @@ impl SecondLookApp {
                 [rgba.width() as usize, rgba.height() as usize],
                 rgba.as_raw(),
             );
-            let handle = ctx.load_texture("secondlook_b_preview", img, TextureOptions::LINEAR);
+            let handle = ctx.load_texture("secondlook_b_preview", img.clone(), TextureOptions::LINEAR);
+            let handle_near = ctx.load_texture("secondlook_b_preview / nearest", img, TextureOptions::NEAREST);
             self.ev_preview_tex = Some((tex_id, key, handle));
+            self.ev_preview_tex_near = Some((tex_id, key, handle_near));
         }
     }
 
@@ -2325,6 +2349,19 @@ impl SecondLookApp {
             return None;
         }
         if let Some((tid, _, h)) = &self.ev_preview_tex {
+            if *tid == shot.texture.id() {
+                return Some(h.clone());
+            }
+        }
+        None
+    }
+
+    fn ev_texture_nearest_for(&self, shot: &Shot) -> Option<TextureHandle> {
+        let p = preview_from_vals(&self.preview_vals);
+        if !preview_params_active(&p) {
+            return None;
+        }
+        if let Some((tid, _, h)) = &self.ev_preview_tex_near {
             if *tid == shot.texture.id() {
                 return Some(h.clone());
             }
@@ -2466,8 +2503,15 @@ impl SecondLookApp {
             let shot_opt = if slot == 0 { self.shot_a.as_ref() } else { self.shot_b.as_ref() };
             if let Some(shot) = shot_opt {
                 self.loupe_last_slot = slot;
+                let nearest = self.settings.loupe_pixel;
                 let tex = if slot == 1 {
-                    self.ev_texture_for(shot).unwrap_or_else(|| shot.texture.clone())
+                    if nearest {
+                        self.ev_texture_nearest_for(shot).unwrap_or_else(|| shot.texture_nearest.clone())
+                    } else {
+                        self.ev_texture_for(shot).unwrap_or_else(|| shot.texture.clone())
+                    }
+                } else if nearest {
+                    shot.texture_nearest.clone()
                 } else {
                     shot.texture.clone()
                 };
@@ -2806,7 +2850,9 @@ impl SecondLookApp {
                         txt_col,
                     );
 
-                    let resp = if hov { resp.sl_tip(tips[i]) } else { resp };
+                    let pop_idx = if i == 0 { 5 } else { i - 1 };
+                    let show_dock_tip = hov && self.dock_popup != Some(pop_idx);
+                    let resp = if show_dock_tip { resp.sl_tip(tips[i]) } else { resp };
                     if resp.clicked() {
                         clicked_idx = Some(i);
                     }
@@ -2897,41 +2943,108 @@ impl SecondLookApp {
         let dt = ctx.input(|i| i.stable_dt).min(0.05);
         let open_now = self.dock_popup == Some(5) && self.loupe_on;
         let target = if open_now { 1.0 } else { 0.0 };
+        let pop_ov = self.settings.glass.pop_overshoot;
+        let ts_spring = self.settings.glass.pop_text_scale_spring;
         if perf {
             self.loupe_panel_t = target;
             self.loupe_panel_vel = 0.0;
+            self.loupe_in_t = target;
+            self.loupe_in_vel = 0.0;
+            self.loupe_pop_font_s = target;
         } else {
-            step_dd_spring(&mut self.loupe_panel_t, &mut self.loupe_panel_vel, target, 310.0, 21.0, dt);
+            if pop_ov {
+                step_dd_spring(&mut self.loupe_panel_t, &mut self.loupe_panel_vel, target, 310.0, 21.0, dt);
+                step_dd_spring(&mut self.loupe_in_t, &mut self.loupe_in_vel, target, 205.0, 9.2, dt);
+            } else {
+                let ck_c = 2.0 * 300.0f32.sqrt() * 1.04;
+                let ck_i = 2.0 * 240.0f32.sqrt() * 1.04;
+                step_dd_spring(&mut self.loupe_panel_t, &mut self.loupe_panel_vel, target, 300.0, ck_c, dt);
+                step_dd_spring(&mut self.loupe_in_t, &mut self.loupe_in_vel, target, 240.0, ck_i, dt);
+            }
+            self.loupe_pop_font_s += (target - self.loupe_pop_font_s) * (1.0 - (-dt * 15.0).exp());
         }
 
-        let t_cl = self.loupe_panel_t.clamp(0.0, 1.05);
+        let tm = self.loupe_panel_t;
+        let tin = self.loupe_in_t;
+        let t_cl = tm.clamp(0.0, 1.05);
         if t_cl < 0.01 && target < 0.5 {
             self.loupe_panel_t = 0.0;
             self.loupe_panel_vel = 0.0;
+            self.loupe_in_t = 0.0;
+            self.loupe_in_vel = 0.0;
+            self.loupe_pop_font_s = 0.0;
             return None;
         }
 
         let screen = ctx.content_rect();
         let anchor = self.dock_btn_rects[0];
         let pw = 348.0f32;
-        let ph = 164.0f32;
+        let ph = 168.0f32;
         let px0 = (anchor.center().x - pw * 0.5)
             .clamp(screen.left() + 12.0, (screen.right() - pw - 12.0).max(screen.left() + 12.0));
         let py0 = (anchor.bottom() + 14.0).min((screen.bottom() - ph - 12.0).max(screen.top() + 12.0));
         let full_target = Rect::from_min_size(pos2(px0, py0), Vec2::new(pw, ph));
 
-        let tm = self.loupe_panel_t;
         let cur = if perf {
             if open_now { full_target } else { anchor }
         } else {
-            Self::morph_arc(anchor, full_target, tm, 36.0)
+            Self::morph_arc(anchor, full_target, if pop_ov { tm } else { tm.clamp(0.0, 1.0) }, 36.0)
         };
         let rad = (anchor.height() * 0.5 * (1.0 - t_cl) + 16.0 * t_cl).min(cur.height() * 0.5).min(cur.width() * 0.5).max(4.0);
-        let alpha = (t_cl * 1.6).clamp(0.0, 1.0);
+        let alpha = (t_cl * 1.8).clamp(0.0, 1.0);
+
+        let spread = if pop_ov {
+            (0.38 + 0.62 * tin).clamp(0.30, 1.30)
+        } else {
+            (0.38 + 0.62 * tin.clamp(0.0, 1.0)).clamp(0.30, 1.0)
+        };
+        let w_scale = ((cur.width() / full_target.width()) * (0.90 + 0.10 * tin.clamp(-0.1, 1.2))).clamp(0.2, 1.18);
+        let h_scale = (0.55 + 0.45 * tin.clamp(-0.1, 1.2)).clamp(0.5, 1.12);
+        let font_scale = if !pop_ov {
+            spread
+        } else if ts_spring {
+            (0.38 + 0.62 * tin).clamp(0.32, 1.32)
+        } else {
+            (0.38 + 0.62 * self.loupe_pop_font_s.clamp(0.0, 1.0)).clamp(0.32, 1.0)
+        };
+        let sm_t = ((tin - 0.22) / 0.50).clamp(0.0, 1.0);
+        let content_a = (sm_t * sm_t * (3.0 - 2.0 * sm_t)) * (tm * 2.0).clamp(0.0, 1.0);
+
+        let inner_w = full_target.width() - 28.0;
+        let hr_full = Rect::from_min_size(pos2(full_target.left() + 14.0, full_target.top() + 10.0), Vec2::new(inner_w, 20.0));
+        let r1_full = Rect::from_min_max(
+            pos2(hr_full.left(), hr_full.bottom() + 4.0),
+            pos2(hr_full.right(), hr_full.bottom() + 4.0 + 26.0),
+        );
+        let r2_full = Rect::from_min_max(
+            pos2(r1_full.left(), r1_full.bottom() + 4.0),
+            pos2(r1_full.right(), r1_full.bottom() + 4.0 + 26.0),
+        );
+        let rpx_full = Rect::from_min_max(
+            pos2(r2_full.left(), r2_full.bottom() + 4.0),
+            pos2(r2_full.right(), r2_full.bottom() + 4.0 + 26.0),
+        );
+        let rr_full = Rect::from_min_max(
+            pos2(rpx_full.left(), rpx_full.bottom() + 6.0),
+            pos2(rpx_full.right(), rpx_full.bottom() + 6.0 + 22.0),
+        );
+        let close_full = Rect::from_center_size(
+            pos2(full_target.right() - 20.0, full_target.top() + 20.0),
+            Vec2::splat(22.0),
+        );
+
+        let hr = Self::map_pop_rect(hr_full, full_target, cur, spread, w_scale, h_scale);
+        let r1 = Self::map_pop_rect(r1_full, full_target, cur, spread, w_scale, h_scale);
+        let r2 = Self::map_pop_rect(r2_full, full_target, cur, spread, w_scale, h_scale);
+        let rpx = Self::map_pop_rect(rpx_full, full_target, cur, spread, w_scale, h_scale);
+        let rr = Self::map_pop_rect(rr_full, full_target, cur, spread, w_scale, h_scale);
+        let close_r = Self::map_pop_rect(close_full, full_target, cur, spread, w_scale, h_scale);
+
         let rgb = self.loupe_last_rgb;
         let sw_rad = (glass::radius() * 0.25).clamp(0.0, 8.0);
 
         let mut close_clicked = false;
+        let mut pixel_toggled = false;
         root_ui.scope_builder(
             egui::UiBuilder::new().layer_id(layer_id).max_rect(screen),
             |ui| {
@@ -2964,89 +3077,79 @@ impl SecondLookApp {
                     );
                 }
 
-                if t_cl > 0.40 {
-                    let content_a = ((t_cl - 0.40) / 0.60).clamp(0.0, 1.0);
-                    let inner_w = full_target.width() - 28.0;
-                    ui.scope_builder(
-                        egui::UiBuilder::new()
-                            .max_rect(Rect::from_min_size(
-                                full_target.min + Vec2::new(14.0, 10.0),
-                                Vec2::new(inner_w, ph - 18.0),
-                            ))
-                            .layout(egui::Layout::top_down(egui::Align::Center)),
-                        |ui| {
-                            ui.set_clip_rect(cur.intersect(screen));
-                            ui.spacing_mut().item_spacing.y = 0.0;
+                if content_a > 0.005 {
+                    ui.set_opacity(content_a);
+                    ui.painter().text(
+                        pos2(hr.center().x, hr.center().y),
+                        egui::Align2::CENTER_CENTER,
+                        tr(lang, "mag_title"),
+                        FontId::proportional(12.5 * font_scale),
+                        Color32::WHITE,
+                    );
 
-                            let hr = snap_center_rect(ui, inner_w, 20.0);
-                            ui.painter().text(
-                                pos2(full_target.center().x, hr.center().y),
-                                egui::Align2::CENTER_CENTER,
-                                tr(lang, "mag_title"),
-                                FontId::proportional(12.5),
-                                color_alpha_mul(Color32::WHITE, content_a),
-                            );
-                            if content_a > 0.15 {
-                                let close_r = Rect::from_center_size(
-                                    pos2(full_target.right() - 20.0, full_target.top() + 20.0),
-                                    Vec2::splat(22.0),
-                                );
-                                let cr = ui.interact(
-                                    close_r,
-                                    egui::Id::unique("loupe_pop_close"),
-                                    if allow_interact { Sense::click() } else { Sense::hover() },
-                                );
-                                let xc = close_r.center();
-                                let col = if cr.hovered() { INK } else { MUTED };
-                                let st = Stroke::new(1.4, color_alpha_mul(col, content_a));
-                                ui.painter().line_segment([pos2(xc.x - 4.0, xc.y - 4.0), pos2(xc.x + 4.0, xc.y + 4.0)], st);
-                                ui.painter().line_segment([pos2(xc.x - 4.0, xc.y + 4.0), pos2(xc.x + 4.0, xc.y - 4.0)], st);
-                                if cr.clicked() {
-                                    close_clicked = true;
-                                }
-                            }
+                    let cr = ui.interact(
+                        close_r,
+                        egui::Id::unique("loupe_pop_close"),
+                        if allow_interact && content_a > 0.25 { Sense::click() } else { Sense::hover() },
+                    );
+                    let xc = close_r.center();
+                    let xr = (3.5 * font_scale).max(2.0);
+                    let col = if cr.hovered() { INK } else { MUTED };
+                    let st = Stroke::new(1.4, col);
+                    ui.painter().line_segment([pos2(xc.x - xr, xc.y - xr), pos2(xc.x + xr, xc.y + xr)], st);
+                    ui.painter().line_segment([pos2(xc.x - xr, xc.y + xr), pos2(xc.x + xr, xc.y - xr)], st);
+                    if cr.clicked() {
+                        close_clicked = true;
+                    }
 
-                            ui.add_space(4.0);
-                            let r1 = snap_center_rect(ui, inner_w, 26.0);
-                            labeled_slider_in_rect(ui, r1, lang, tr(lang, "mag_mag_label"), "", egui::Id::unique("loupe_mag_slider"), &mut self.loupe_mag_target, 2.0, 12.0, 1, 3.0, "", false, Some(screen));
+                    labeled_slider_in_rect(ui, r1, lang, tr(lang, "mag_mag_label"), "", egui::Id::unique("loupe_mag_slider"), &mut self.loupe_mag_target, 2.0, 12.0, 1, 3.0, "", false, Some(screen), font_scale, 1.0);
+                    labeled_slider_in_rect(ui, r2, lang, tr(lang, "mag_size_label"), "", egui::Id::unique("loupe_size_slider"), &mut self.loupe_size_target, 90.0, 360.0, 0, 184.0, "", false, Some(screen), font_scale, 1.0);
 
-                            ui.add_space(4.0);
-                            let r2 = snap_center_rect(ui, inner_w, 26.0);
-                            labeled_slider_in_rect(ui, r2, lang, tr(lang, "mag_size_label"), "", egui::Id::unique("loupe_size_slider"), &mut self.loupe_size_target, 90.0, 360.0, 0, 184.0, "", false, Some(screen));
+                    {
+                        let mut cui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(rpx)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
+                        cui.set_clip_rect(screen);
+                        cui.spacing_mut().item_spacing.y = 0.0;
+                        if ios_widgets::ios_toggle_row_opts(
+                            &mut cui,
+                            egui::Id::unique("loupe_pixel_toggle"),
+                            tr(lang, "loupe_pixel_cb"),
+                            "",
+                            &mut self.settings.loupe_pixel,
+                            Some(screen),
+                        ) {
+                            pixel_toggled = true;
+                        }
+                    }
 
-                            ui.add_space(6.0);
-                            let rr = snap_center_rect(ui, inner_w, 22.0);
-                            let sw = Rect::from_center_size(
-                                pos2(rr.left() + 11.0, rr.center().y),
-                                Vec2::splat(20.0),
-                            );
-                            ui.painter().rect_filled(
-                                sw,
-                                sw_rad,
-                                Color32::from_rgba_unmultiplied(
-                                    rgb[0],
-                                    rgb[1],
-                                    rgb[2],
-                                    (255.0 * content_a) as u8,
-                                ),
-                            );
-                            ui.painter().rect_stroke(
-                                sw,
-                                sw_rad,
-                                Stroke::new(1.0, color_alpha_mul(Color32::WHITE, 0.30 * content_a)),
-                                egui::StrokeKind::Inside,
-                            );
-                            ui.painter().text(
-                                pos2(sw.right() + 10.0, rr.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                format!(
-                                    "#{:02X}{:02X}{:02X}  ·  {} {} {}",
-                                    rgb[0], rgb[1], rgb[2], rgb[0], rgb[1], rgb[2]
-                                ),
-                                FontId::monospace(11.0),
-                                color_alpha_mul(INK, content_a),
-                            );
-                        },
+                    let sw_sz = (20.0 * h_scale).clamp(8.0, 22.0);
+                    let sw = Rect::from_center_size(
+                        pos2(rr.left() + sw_sz * 0.5 + 1.0, rr.center().y),
+                        Vec2::splat(sw_sz),
+                    );
+                    ui.painter().rect_filled(
+                        sw,
+                        sw_rad,
+                        Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+                    );
+                    ui.painter().rect_stroke(
+                        sw,
+                        sw_rad,
+                        Stroke::new(1.0, Color32::from_white_alpha(77)),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        pos2(sw.right() + 10.0, rr.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        format!(
+                            "#{:02X}{:02X}{:02X}  ·  {} {} {}",
+                            rgb[0], rgb[1], rgb[2], rgb[0], rgb[1], rgb[2]
+                        ),
+                        FontId::monospace(11.0 * font_scale),
+                        INK,
                     );
                 }
             },
@@ -3056,7 +3159,16 @@ impl SecondLookApp {
             self.loupe_on = false;
             self.dock_popup = None;
         }
-        if !perf && ((self.loupe_panel_t - target).abs() > 0.001 || self.loupe_panel_vel.abs() > 0.01) {
+        if pixel_toggled {
+            self.save_settings();
+        }
+        if !perf
+            && ((self.loupe_panel_t - target).abs() > 0.001
+                || self.loupe_panel_vel.abs() > 0.01
+                || (self.loupe_in_t - target).abs() > 0.001
+                || self.loupe_in_vel.abs() > 0.01
+                || (!ts_spring && (self.loupe_pop_font_s - target).abs() > 0.002))
+        {
             ctx.request_repaint();
         }
 
@@ -3078,17 +3190,36 @@ impl SecondLookApp {
         let dt = ctx.input(|i| i.stable_dt).min(0.05);
         let open_now = self.dock_popup == Some(k_idx) && self.shot_b.is_some();
         let target = if open_now { 1.0 } else { 0.0 };
+        let pop_ov = self.settings.glass.pop_overshoot;
+        let ts_spring = self.settings.glass.pop_text_scale_spring;
         if perf {
             self.adj_pop_t[k_idx] = target;
             self.adj_pop_vel[k_idx] = 0.0;
+            self.adj_in_t[k_idx] = target;
+            self.adj_in_vel[k_idx] = 0.0;
+            self.adj_pop_font_s[k_idx] = target;
         } else {
-            step_dd_spring(&mut self.adj_pop_t[k_idx], &mut self.adj_pop_vel[k_idx], target, 310.0, 21.0, dt);
+            if pop_ov {
+                step_dd_spring(&mut self.adj_pop_t[k_idx], &mut self.adj_pop_vel[k_idx], target, 310.0, 21.0, dt);
+                step_dd_spring(&mut self.adj_in_t[k_idx], &mut self.adj_in_vel[k_idx], target, 205.0, 9.2, dt);
+            } else {
+                let ck_c = 2.0 * 300.0f32.sqrt() * 1.04;
+                let ck_i = 2.0 * 240.0f32.sqrt() * 1.04;
+                step_dd_spring(&mut self.adj_pop_t[k_idx], &mut self.adj_pop_vel[k_idx], target, 300.0, ck_c, dt);
+                step_dd_spring(&mut self.adj_in_t[k_idx], &mut self.adj_in_vel[k_idx], target, 240.0, ck_i, dt);
+            }
+            self.adj_pop_font_s[k_idx] += (target - self.adj_pop_font_s[k_idx]) * (1.0 - (-dt * 15.0).exp());
         }
 
-        let t_cl = self.adj_pop_t[k_idx].clamp(0.0, 1.05);
+        let tm = self.adj_pop_t[k_idx];
+        let tin = self.adj_in_t[k_idx];
+        let t_cl = tm.clamp(0.0, 1.05);
         if t_cl < 0.01 && target < 0.5 {
             self.adj_pop_t[k_idx] = 0.0;
             self.adj_pop_vel[k_idx] = 0.0;
+            self.adj_in_t[k_idx] = 0.0;
+            self.adj_in_vel[k_idx] = 0.0;
+            self.adj_pop_font_s[k_idx] = 0.0;
             return None;
         }
 
@@ -3113,14 +3244,57 @@ impl SecondLookApp {
         let py0 = (anchor.bottom() + 14.0).min((screen.bottom() - ph - 12.0).max(screen.top() + 12.0));
         let full_target = Rect::from_min_size(pos2(px0, py0), Vec2::new(pw, ph));
 
-        let tm = self.adj_pop_t[k_idx];
         let cur = if perf {
             if open_now { full_target } else { anchor }
         } else {
-            Self::morph_arc(anchor, full_target, tm, if k_idx % 2 == 0 { 28.0 } else { -28.0 })
+            Self::morph_arc(anchor, full_target, if pop_ov { tm } else { tm.clamp(0.0, 1.0) }, if k_idx % 2 == 0 { 28.0 } else { -28.0 })
         };
         let rad = (anchor.height() * 0.5 * (1.0 - t_cl) + 16.0 * t_cl).min(cur.height() * 0.5).min(cur.width() * 0.5).max(4.0);
-        let alpha = (t_cl * 1.6).clamp(0.0, 1.0);
+        let alpha = (t_cl * 1.8).clamp(0.0, 1.0);
+
+        let spread = if pop_ov {
+            (0.38 + 0.62 * tin).clamp(0.30, 1.30)
+        } else {
+            (0.38 + 0.62 * tin.clamp(0.0, 1.0)).clamp(0.30, 1.0)
+        };
+        let w_scale = ((cur.width() / full_target.width()) * (0.90 + 0.10 * tin.clamp(-0.1, 1.2))).clamp(0.2, 1.18);
+        let h_scale = (0.55 + 0.45 * tin.clamp(-0.1, 1.2)).clamp(0.5, 1.12);
+        let font_scale = if !pop_ov {
+            spread
+        } else if ts_spring {
+            (0.38 + 0.62 * tin).clamp(0.32, 1.32)
+        } else {
+            (0.38 + 0.62 * self.adj_pop_font_s[k_idx].clamp(0.0, 1.0)).clamp(0.32, 1.0)
+        };
+        let sm_t = ((tin - 0.22) / 0.50).clamp(0.0, 1.0);
+        let content_a = (sm_t * sm_t * (3.0 - 2.0 * sm_t)) * (tm * 2.0).clamp(0.0, 1.0);
+
+        let hr_full = Rect::from_min_size(pos2(full_target.left() + 14.0, full_target.top() + 10.0), Vec2::new(inner_w, 20.0));
+        let sr_full = Rect::from_min_max(
+            pos2(hr_full.left(), hr_full.bottom() + 4.0),
+            pos2(hr_full.right(), hr_full.bottom() + 4.0 + 26.0),
+        );
+        let hr2_full = Rect::from_min_size(
+            pos2(sr_full.left(), sr_full.bottom() + 8.0),
+            Vec2::new(inner_w, hint_h),
+        );
+        let row_full = Rect::from_min_size(
+            pos2(hr2_full.left(), hr2_full.bottom() + 10.0),
+            Vec2::new(inner_w, 30.0),
+        );
+        let r1_full = Rect::from_min_max(row_full.min, pos2(row_full.center().x - 5.0, row_full.bottom()));
+        let r2_full = Rect::from_min_max(pos2(row_full.center().x + 5.0, row_full.top()), row_full.max);
+        let close_full = Rect::from_center_size(
+            pos2(full_target.right() - 20.0, full_target.top() + 20.0),
+            Vec2::splat(22.0),
+        );
+
+        let hr = Self::map_pop_rect(hr_full, full_target, cur, spread, w_scale, h_scale);
+        let sr = Self::map_pop_rect(sr_full, full_target, cur, spread, w_scale, h_scale);
+        let hr2 = Self::map_pop_rect(hr2_full, full_target, cur, spread, w_scale, h_scale);
+        let r1 = Self::map_pop_rect(r1_full, full_target, cur, spread, w_scale, h_scale);
+        let r2 = Self::map_pop_rect(r2_full, full_target, cur, spread, w_scale, h_scale);
+        let close_r = Self::map_pop_rect(close_full, full_target, cur, spread, w_scale, h_scale);
 
         let mut close_clicked = false;
         let mut match_clicked = false;
@@ -3164,106 +3338,79 @@ impl SecondLookApp {
                     );
                 }
 
-                if t_cl > 0.40 {
-                    let content_a = ((t_cl - 0.40) / 0.60).clamp(0.0, 1.0);
-                    ui.scope_builder(
-                        egui::UiBuilder::new()
-                            .max_rect(Rect::from_min_size(
-                                full_target.min + Vec2::new(14.0, 10.0),
-                                Vec2::new(inner_w, ph - 18.0),
-                            ))
-                            .layout(egui::Layout::top_down(egui::Align::Center)),
-                        |ui| {
-                            ui.set_clip_rect(cur.intersect(screen));
-                            ui.spacing_mut().item_spacing.y = 0.0;
-
-                            let hr = snap_center_rect(ui, inner_w, 20.0);
-                            ui.painter().text(
-                                pos2(full_target.center().x, hr.center().y),
-                                egui::Align2::CENTER_CENTER,
-                                tr(lang, title_key),
-                                FontId::proportional(12.5),
-                                color_alpha_mul(Color32::WHITE, content_a),
-                            );
-                            if content_a > 0.15 {
-                                let close_r = Rect::from_center_size(
-                                    pos2(full_target.right() - 20.0, full_target.top() + 20.0),
-                                    Vec2::splat(22.0),
-                                );
-                                let cr = ui.interact(
-                                    close_r,
-                                    egui::Id::unique("adj_pop_close").with(k_idx),
-                                    if allow_interact { Sense::click() } else { Sense::hover() },
-                                );
-                                let xc = close_r.center();
-                                let col = if cr.hovered() { INK } else { MUTED };
-                                let st = Stroke::new(1.4, color_alpha_mul(col, content_a));
-                                ui.painter().line_segment([pos2(xc.x - 4.0, xc.y - 4.0), pos2(xc.x + 4.0, xc.y + 4.0)], st);
-                                ui.painter().line_segment([pos2(xc.x - 4.0, xc.y + 4.0), pos2(xc.x + 4.0, xc.y - 4.0)], st);
-                                if cr.clicked() {
-                                    close_clicked = true;
-                                }
-                            }
-
-                            ui.add_space(4.0);
-                            let sr = snap_center_rect(ui, inner_w, 26.0);
-                            labeled_slider_in_rect(ui, sr, lang, tr(lang, lbl_key), "", egui::Id::unique("adj_b_slider").with(k_idx), &mut self.preview_vals[k_idx], min_v, max_v, dec_v, def_v, suf_v, plus_v, Some(screen));
-
-                            ui.add_space(8.0);
-                            let hr2 = Rect::from_min_size(ui.available_rect_before_wrap().min, Vec2::new(inner_w, hint_h));
-                            ui.allocate_rect(hr2, Sense::hover());
-                            ui.painter().text(
-                                pos2(hr2.left(), hr2.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                hint_text.clone(),
-                                FontId::proportional(10.5),
-                                color_alpha_mul(MUTED, content_a),
-                            );
-
-                            ui.add_space(10.0);
-                            let row_r = Rect::from_min_size(
-                                ui.available_rect_before_wrap().min,
-                                Vec2::new(inner_w, 30.0),
-                            );
-                            ui.allocate_rect(row_r, Sense::hover());
-                            let r1 = Rect::from_min_max(row_r.min, pos2(row_r.center().x - 5.0, row_r.bottom()));
-                            let r2 = Rect::from_min_max(pos2(row_r.center().x + 5.0, row_r.top()), row_r.max);
-
-                            let o1 = ui.scope_builder(egui::UiBuilder::new().max_rect(r1), |ui| {
-                                glass_widgets::glass_button_clipped(
-                                    ui,
-                                    r1.width(),
-                                    30.0,
-                                    egui::Id::unique("adj_match_a_btn").with(k_idx),
-                                    tr(lang, "ev_match_a"),
-                                    scene,
-                                    true,
-                                    false,
-                                    Some(screen),
-                                )
-                            });
-                            let o2 = ui.scope_builder(egui::UiBuilder::new().max_rect(r2), |ui| {
-                                glass_widgets::glass_button_clipped(
-                                    ui,
-                                    r2.width(),
-                                    30.0,
-                                    egui::Id::unique("adj_reset_btn").with(k_idx),
-                                    tr(lang, "ev_reset"),
-                                    scene,
-                                    false,
-                                    false,
-                                    Some(screen),
-                                )
-                            });
-
-                            if o1.inner.clicked() {
-                                match_clicked = true;
-                            }
-                            if o2.inner.clicked() {
-                                reset_clicked = true;
-                            }
-                        },
+                if content_a > 0.005 {
+                    ui.set_opacity(content_a);
+                    ui.painter().text(
+                        pos2(hr.center().x, hr.center().y),
+                        egui::Align2::CENTER_CENTER,
+                        tr(lang, title_key),
+                        FontId::proportional(12.5 * font_scale),
+                        Color32::WHITE,
                     );
+
+                    let cr = ui.interact(
+                        close_r,
+                        egui::Id::unique("adj_pop_close").with(k_idx),
+                        if allow_interact && content_a > 0.25 { Sense::click() } else { Sense::hover() },
+                    );
+                    let xc = close_r.center();
+                    let xr = (3.5 * font_scale).max(2.0);
+                    let col = if cr.hovered() { INK } else { MUTED };
+                    let st = Stroke::new(1.4, col);
+                    ui.painter().line_segment([pos2(xc.x - xr, xc.y - xr), pos2(xc.x + xr, xc.y + xr)], st);
+                    ui.painter().line_segment([pos2(xc.x - xr, xc.y + xr), pos2(xc.x + xr, xc.y - xr)], st);
+                    if cr.clicked() {
+                        close_clicked = true;
+                    }
+
+                    labeled_slider_in_rect(ui, sr, lang, tr(lang, lbl_key), "", egui::Id::unique("adj_b_slider").with(k_idx), &mut self.preview_vals[k_idx], min_v, max_v, dec_v, def_v, suf_v, plus_v, Some(screen), font_scale, 1.0);
+
+                    let hfs = (10.5 * font_scale).max(5.0);
+                    ui.painter().text(
+                        pos2(hr2.left(), hr2.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        hint_text.clone(),
+                        FontId::proportional(hfs),
+                        MUTED,
+                    );
+
+                    let o1 = {
+                        let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(r1).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                        cui.set_clip_rect(screen);
+                        glass_widgets::glass_button_clipped(
+                            &mut cui,
+                            r1.width(),
+                            r1.height(),
+                            egui::Id::unique("adj_match_a_btn").with(k_idx),
+                            tr(lang, "ev_match_a"),
+                            scene,
+                            true,
+                            false,
+                            Some(screen),
+                        )
+                    };
+                    let o2 = {
+                        let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(r2).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                        cui.set_clip_rect(screen);
+                        glass_widgets::glass_button_clipped(
+                            &mut cui,
+                            r2.width(),
+                            r2.height(),
+                            egui::Id::unique("adj_reset_btn").with(k_idx),
+                            tr(lang, "ev_reset"),
+                            scene,
+                            false,
+                            false,
+                            Some(screen),
+                        )
+                    };
+
+                    if o1.clicked() {
+                        match_clicked = true;
+                    }
+                    if o2.clicked() {
+                        reset_clicked = true;
+                    }
                 }
             },
         );
@@ -3277,14 +3424,18 @@ impl SecondLookApp {
         if reset_clicked {
             self.preview_vals[k_idx] = adjust_default(kind);
         }
-        if !perf && ((self.adj_pop_t[k_idx] - target).abs() > 0.001 || self.adj_pop_vel[k_idx].abs() > 0.01) {
+        if !perf
+            && ((self.adj_pop_t[k_idx] - target).abs() > 0.001
+                || self.adj_pop_vel[k_idx].abs() > 0.01
+                || (self.adj_in_t[k_idx] - target).abs() > 0.001
+                || self.adj_in_vel[k_idx].abs() > 0.01
+                || (!ts_spring && (self.adj_pop_font_s[k_idx] - target).abs() > 0.002))
+        {
             ctx.request_repaint();
         }
 
         Some(cur)
     }
-
-
     fn paint_bottom_tab(
         &mut self,
         root_ui: &mut egui::Ui,
@@ -5012,11 +5163,27 @@ fn labeled_slider_in_rect(
     suffix: &'static str,
     plus: bool,
     clip_limit: Option<Rect>,
+    text_scale: f32,
+    text_alpha: f32,
 ) -> bool {
-    let label_w = (ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(11.5), INK).size().x + 6.0)
+    let base_lw = (ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(11.5), INK).size().x + 6.0)
         .clamp(0.0, (r.width() * 0.44).max(50.0));
-    let label_rect = Rect::from_min_max(r.min, pos2((r.left() + label_w).min(r.right()), r.bottom()));
-    draw_label_left(ui, label_rect, label, INK, label_w);
+    let label_rect = Rect::from_min_max(r.min, pos2((r.left() + base_lw).min(r.right()), r.bottom()));
+    let base_fs = (11.5 * text_scale).clamp(5.0, 16.0);
+    let tw0 = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(base_fs), INK).size().x;
+    let avail_lw = (label_w_inner(base_lw, r.width())).max(18.0);
+    let fs = if tw0 > avail_lw {
+        (base_fs * avail_lw / tw0.max(1.0)).max(5.0)
+    } else {
+        base_fs
+    };
+    ui.painter().text(
+        pos2(label_rect.left(), label_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(fs),
+        color_alpha_mul(INK, text_alpha),
+    );
     if !tip.is_empty() {
         ui.interact(label_rect, id.with("label_tip"), Sense::hover())
             .sl_tip(tip);
@@ -5035,8 +5202,13 @@ fn labeled_slider_in_rect(
             plus,
             suffix,
             clip_limit,
+            text_scale,
         },
     )
+}
+
+fn label_w_inner(label_w: f32, _w: f32) -> f32 {
+    (label_w - 6.0).max(16.0)
 }
 
 fn measure_label_w(ui: &egui::Ui, lang: Language, keys: &[&str], w: f32) -> f32 {
@@ -5088,6 +5260,7 @@ fn col_slider_f32(
             plus: false,
             suffix,
             clip_limit,
+            text_scale: 1.0,
         },
     )
 }
@@ -5177,6 +5350,8 @@ fn glass_col_widgets(
         "",
         false,
         clip_limit,
+        1.0,
+        1.0,
     );
 
     glass_group_header(ui, tr(lang, "widgets_pk_sec"), w);
@@ -5367,6 +5542,36 @@ fn glass_col_physics(
         }
     });
 
+    ui.add_space(4.0);
+    glass_group_header(ui, tr(lang, "pop_grp_flight"), w);
+    let r_pov = glass_row(ui, w, 26.0);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(r_pov), |ui| {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        if ios_widgets::ios_toggle_row_opts(
+            ui,
+            egui::Id::unique("pop_overshoot_toggle"),
+            tr(lang, "pop_overshoot_lbl"),
+            tr(lang, "pop_overshoot_tip"),
+            &mut gp.pop_overshoot,
+            clip_limit,
+        ) {
+            changed = true;
+        }
+    });
+    let r_pts = glass_row(ui, w, 26.0);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(r_pts), |ui| {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        if ios_widgets::ios_toggle_row_opts(
+            ui,
+            egui::Id::unique("pop_text_scale_spring_toggle"),
+            tr(lang, "pop_ts_spring_lbl"),
+            tr(lang, "pop_ts_spring_tip"),
+            &mut gp.pop_text_scale_spring,
+            clip_limit,
+        ) {
+            changed = true;
+        }
+    });
     ui.add_space(4.0);
     let hint_text = tr(lang, "demo_btns_hint").to_string();
     let hint_g = ui.painter().layout(hint_text, FontId::proportional(10.5), MUTED, w - 8.0);
@@ -6810,6 +7015,9 @@ fn write_paths_to_primary(stream: &mut TcpStream, paths: &[PathBuf]) -> bool {
 }
 
 fn acquire_ipc_listener(paths: &[PathBuf]) -> IpcStartup {
+    if std::env::var_os("SECONDLOOK_NO_SINGLE_INSTANCE").is_some() {
+        return IpcStartup::Standalone;
+    }
     if let Ok(l) = TcpListener::bind(IPC_ADDR) {
         let _ = l.set_nonblocking(true);
         return IpcStartup::Primary(l);
