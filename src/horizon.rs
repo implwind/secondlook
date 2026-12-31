@@ -84,6 +84,9 @@ pub fn detect_horizon_tilt(src: &RgbaImage) -> Option<f32> {
 }
 
 fn inner_wh(nw: u32, nh: u32, rad: f32) -> (u32, u32) {
+    if rad.abs() < 1e-6 {
+        return (nw, nh);
+    }
     let (w, h) = (nw as f32, nh as f32);
     let c = rad.cos().abs();
     let s = rad.sin().abs();
@@ -94,18 +97,18 @@ fn inner_wh(nw: u32, nh: u32, rad: f32) -> (u32, u32) {
         (w / (c + s), h / (c + s))
     };
     if ow <= 4.0 || oh <= 4.0 {
-        ow = w * 0.7;
-        oh = h * 0.7;
+        ow = w / (c + s).max(1.0);
+        oh = h / (c + s).max(1.0);
     }
-    for _ in 0..50 {
-        if c * ow + s * oh <= w - 0.05 && s * ow + c * oh <= h - 0.05 {
+    for _ in 0..8 {
+        if c * ow + s * oh <= w && s * ow + c * oh <= h {
             break;
         }
-        ow *= 0.995;
-        oh *= 0.995;
+        ow *= 0.999;
+        oh *= 0.999;
     }
-    let wi = ((ow.floor() as u32).max(2) & !1).min(nw);
-    let hi = ((oh.floor() as u32).max(2) & !1).min(nh);
+    let wi = (((ow - 0.5).max(2.0)).floor() as u32 & !1).min(nw);
+    let hi = (((oh - 0.5).max(2.0)).floor() as u32 & !1).min(nh);
     (wi, hi)
 }
 
@@ -130,6 +133,9 @@ fn sample_u8(src: &RgbaImage, sx: f32, sy: f32) -> [u8; 4] {
 }
 
 pub fn rotate_rgba_crop(src: &RgbaImage, deg: f32) -> RgbaImage {
+    if deg.abs() < 1e-4 {
+        return src.clone();
+    }
     let (sw, sh) = (src.width(), src.height());
     let rad = deg.to_radians();
     let (ow, oh) = inner_wh(sw, sh, rad);
@@ -160,6 +166,9 @@ fn samp16(v: &[u16], w: u32, h: u32, ch: usize, chn: usize, sx: f32, sy: f32) ->
 }
 
 pub fn rotate_rgb16(src: &[u16], w: u32, h: u32, deg: f32) -> (Vec<u16>, u32, u32) {
+    if deg.abs() < 1e-4 {
+        return (src.to_vec(), w, h);
+    }
     let rad = deg.to_radians();
     let (ow, oh) = inner_wh(w, h, rad);
     let (c, s) = (rad.cos(), rad.sin());
@@ -200,6 +209,9 @@ pub fn rotate_hi(src: &crate::full_res::HiBuf, deg: f32) -> crate::full_res::HiB
 }
 
 pub fn straighten_dynamic(img: &DynamicImage, deg: f32) -> DynamicImage {
+    if deg.abs() < 1e-4 {
+        return img.clone();
+    }
     match img {
         DynamicImage::ImageRgb16(buf) => {
             let hi = crate::full_res::HiBuf { w: buf.width(), h: buf.height(), rgb: buf.as_raw().clone(), alpha: None };
@@ -258,5 +270,33 @@ mod tests {
             let (ly, ry) = (edge_y(60), edge_y(out.width() - 60));
             assert!(ly > 0.0 && (ly - ry).abs() < 4.0, "ly={} ry={}", ly, ry);
         }
+    }
+}
+
+#[cfg(test)]
+mod repeat_cycle_tests {
+    use super::*;
+
+    #[test]
+    fn ten_straighten_reset_cycles_never_crop_or_degrade_original() {
+        let clean = RgbaImage::from_fn(800, 500, |x, y| {
+            image::Rgba([(x % 251) as u8, (y % 251) as u8, ((x + y) % 251) as u8, 255])
+        });
+        let mut expected_rot_size = None;
+        for _cycle in 0..10 {
+            let rot = rotate_rgba_crop(&clean, 5.0);
+            let sz = (rot.width(), rot.height());
+            if let Some(prev) = expected_rot_size {
+                assert_eq!(sz, prev, "straighten output size must be constant from clean source");
+            }
+            expected_rot_size = Some(sz);
+            let reset = rotate_rgba_crop(&clean, 0.0);
+            assert_eq!((reset.width(), reset.height()), (800, 500));
+            assert_eq!(reset, clean, "reset pixels must equal original bit-for-bit");
+        }
+        let src16 = vec![12345u16; 800 * 500 * 3];
+        let (out16, w16, h16) = rotate_rgb16(&src16, 800, 500, 0.0);
+        assert_eq!((w16, h16), (800, 500));
+        assert_eq!(out16, src16);
     }
 }

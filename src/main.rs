@@ -71,6 +71,8 @@ struct Shot {
     full_tex: Option<Arc<NativeTex>>,
     horizon_tilt: Option<f32>,
     straighten_deg: f32,
+    clean_preview: RgbaImage,
+    clean_full_hi: Option<Arc<HiBuf>>,
 }
 
 struct PairFullPart {
@@ -4293,25 +4295,25 @@ impl SecondLookApp {
 
     fn request_straighten(&mut self, new_deg: f32) {
         let Some(shot) = self.adjust_target_shot() else { return; };
-        let delta = new_deg - shot.straighten_deg;
-        if delta.abs() < 0.01 {
+        let target = if new_deg.abs() < 0.05 { 0.0 } else { new_deg };
+        if (target - shot.straighten_deg).abs() < 0.005 {
             return;
         }
-        let rgba = shot.rgba.clone();
+        let clean_prev = shot.clean_preview.clone();
+        let clean_hi = if cfg!(feature = "pro") { shot.clean_full_hi.clone() } else { None };
         let source_path = shot.source_path.clone();
         let max_tex = self.max_tex_side;
-        let full_hi = if cfg!(feature = "pro") { shot.full_hi.clone() } else { None };
         let tx = self.level_tx.clone();
         thread::spawn(move || {
-            let rot = horizon::rotate_rgba_crop(&rgba, delta);
-            let full = full_hi.map(|hi| {
-                let rh = horizon::rotate_hi(&hi, delta);
+            let rot = horizon::rotate_rgba_crop(&clean_prev, target);
+            let full = clean_hi.map(|hi| {
+                let rh = horizon::rotate_hi(&hi, target);
                 let mips = CpuMipChain::from_rgb16(&rh.rgb, rh.w, rh.h, max_tex, true);
                 (rh, mips)
             });
-            let _ = tx.send(LevelDone { source_path, new_deg, rgba: rot, full });
+            let _ = tx.send(LevelDone { source_path, new_deg: target, rgba: rot, full });
         });
-        logging::log(&format!("straighten requested: target_deg={new_deg:.2} delta={delta:.2}"));
+        logging::log(&format!("straighten from clean source: target_deg={target:.2}"));
     }
 
     fn poll_level_results(&mut self, ctx: &egui::Context) {
@@ -6734,6 +6736,8 @@ impl SecondLookApp {
                         ));
                     }
                     let full_hi = decoded.full_hi.map(|h| Arc::new(h));
+                    let clean_preview = decoded.preview.clone();
+                    let clean_full_hi = full_hi.clone();
                     let shot = Shot {
                         name: decoded.name,
                         texture,
@@ -6751,6 +6755,8 @@ impl SecondLookApp {
                         full_tex,
                         horizon_tilt: decoded.horizon_tilt,
                         straighten_deg: 0.0,
+                        clean_preview,
+                        clean_full_hi,
                     };
                     self.status = AppStatus::Loaded {
                         name: shot.name.clone(),
