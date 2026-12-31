@@ -61,6 +61,16 @@ struct Shot {
     feedback: Feedback,
 }
 
+#[derive(Clone)]
+struct LoupeFrame {
+    tex: TextureHandle,
+    tex_near: TextureHandle,
+    draw_rect: Rect,
+    uv: Rect,
+    pane_rect: Rect,
+    slot: usize,
+}
+
 struct DecodedShot {
     name: String,
     original_size: (u32, u32),
@@ -131,20 +141,90 @@ fn load_oriented_rgba(path: &Path) -> Result<RgbaImage, String> {
     Ok(dyn_img.to_rgba8())
 }
 
-fn decode_shot(path: &Path, gate: &Arc<DecodeGate>) -> Result<DecodedShot, String> {
-    let _permit = acquire_gate(gate);
-    let (rgba, partial_raw) = if raw_support::is_raw_path(path) {
+fn decode_source_rgba(path: &Path) -> Result<(RgbaImage, bool), String> {
+    if raw_support::is_raw_path(path) {
         let decoded_raw = raw_support::decode_raw_rgba(path)?;
-        (decoded_raw.image, decoded_raw.partial)
+        Ok((decoded_raw.image, decoded_raw.partial))
+    } else if raw_support::is_heic_path(path) {
+        Ok((raw_support::decode_heic_rgba(path)?, false))
     } else {
         match load_oriented_rgba(path) {
-            Ok(img) => (img, false),
+            Ok(img) => Ok((img, false)),
             Err(err) => match raw_support::decode_raw_rgba(path) {
-                Ok(decoded_raw) => (decoded_raw.image, decoded_raw.partial),
-                Err(_) => return Err(err),
+                Ok(decoded_raw) => Ok((decoded_raw.image, decoded_raw.partial)),
+                Err(_) => Err(err),
             },
         }
+    }
+}
+
+fn unique_tiff_path(src: &Path) -> PathBuf {
+    let parent = src.parent().unwrap_or_else(|| Path::new(""));
+    let stem = src
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "image".to_string());
+    let first = parent.join(format!("{stem}.tif"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 1..10_000u32 {
+        let cand = parent.join(format!("{stem} ({n}).tif"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    parent.join(format!("{stem}_{}.tif", std::process::id()))
+}
+
+fn hi_to_tiff_image(hi: raw_support::HiImage, params: &PreviewParams) -> (DynamicImage, u16) {
+    let bits = hi.bit_depth();
+    let dyn_img = match hi {
+        raw_support::HiImage::Rgb8 { w, h, data } => {
+            let mut rgba = Vec::with_capacity((data.len() / 3) * 4);
+            for px in data.chunks_exact(3) {
+                rgba.extend_from_slice(px);
+                rgba.push(255);
+            }
+            let mut img = RgbaImage::from_raw(w, h, rgba).unwrap_or_else(|| RgbaImage::new(w, h));
+            if preview_params_active(params) {
+                img = apply_preview_rgba(&img, params);
+            }
+            let mut rgb8 = Vec::with_capacity((img.width() * img.height() * 3) as usize);
+            for px in img.pixels() {
+                rgb8.extend_from_slice(&px.0[..3]);
+            }
+            let buf = image::ImageBuffer::<image::Rgb<u8>, Vec<u8>>::from_raw(
+                img.width(),
+                img.height(),
+                rgb8,
+            )
+            .unwrap_or_else(|| image::ImageBuffer::new(img.width(), img.height()));
+            DynamicImage::ImageRgb8(buf)
+        }
+        raw_support::HiImage::Rgb16 { w, h, data } => {
+            let out = if preview_params_active(params) {
+                apply_preview_rgb16(&data, params)
+            } else {
+                data
+            };
+            let buf = image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::from_raw(w, h, out)
+                .unwrap_or_else(|| image::ImageBuffer::new(w, h));
+            DynamicImage::ImageRgb16(buf)
+        }
     };
+    (dyn_img, bits)
+}
+
+fn save_tiff(dyn_img: DynamicImage, path: &Path) -> Result<(), String> {
+    dyn_img
+        .save_with_format(path, image::ImageFormat::Tiff)
+        .map_err(|e| format!("TIFF: {e}"))
+}
+
+fn decode_shot(path: &Path, gate: &Arc<DecodeGate>) -> Result<DecodedShot, String> {
+    let _permit = acquire_gate(gate);
+    let (rgba, partial_raw) = decode_source_rgba(path)?;
     let original_size = rgba.dimensions();
     let feedback = Feedback::from_rgba(&rgba);
 
@@ -235,6 +315,18 @@ enum WorkerMsg {
         path: PathBuf,
         err: String,
         panicked: bool,
+    },
+    ExportDone {
+        saved: Option<PathBuf>,
+        bits: u16,
+        err: Option<String>,
+    },
+    TiffConvertStarted,
+    TiffConvertDone {
+        ok8: usize,
+        ok16: usize,
+        failed: usize,
+        first_err: Option<String>,
     },
 }
 
@@ -560,6 +652,19 @@ enum AppStatus {
         partial: bool,
     },
     ColorCopied(String),
+    Exporting,
+    ConvertingTiff,
+    Exported {
+        name: String,
+        bits: u16,
+    },
+    ExportFailed(String),
+    TiffConverted {
+        ok8: usize,
+        ok16: usize,
+        failed: usize,
+        first_err: Option<String>,
+    },
     DecodeFailed {
         name: String,
         err: String,
@@ -600,6 +705,44 @@ impl AppStatus {
                 )
             }
             Self::ColorCopied(hex) => trf(lang, "st_color_copied", &[("hex", hex)]),
+            Self::Exporting => tr(lang, "st_exporting").to_string(),
+            Self::ConvertingTiff => tr(lang, "st_converting_tiff").to_string(),
+            Self::Exported { name, bits } => trf(
+                lang,
+                "st_exported",
+                &[("name", name), ("bits", &bits.to_string())],
+            ),
+            Self::ExportFailed(err) => trf(lang, "st_export_err", &[("err", err)]),
+            Self::TiffConverted {
+                ok8,
+                ok16,
+                failed,
+                first_err,
+            } => {
+                if *failed == 0 && (*ok8 > 0 || *ok16 > 0) {
+                    trf(
+                        lang,
+                        "st_tiff_ok",
+                        &[("ok16", &ok16.to_string()), ("ok8", &ok8.to_string())],
+                    )
+                } else if *ok8 > 0 || *ok16 > 0 {
+                    trf(
+                        lang,
+                        "st_tiff_partial",
+                        &[
+                            ("ok16", &ok16.to_string()),
+                            ("ok8", &ok8.to_string()),
+                            ("failed", &failed.to_string()),
+                        ],
+                    )
+                } else {
+                    trf(
+                        lang,
+                        "st_tiff_failed",
+                        &[("err", first_err.as_deref().unwrap_or(""))],
+                    )
+                }
+            }
             Self::DecodeFailed { name, err } => trf(
                 lang,
                 "st_decode_failed",
@@ -760,7 +903,7 @@ struct SecondLookApp {
     dock_btn_rects: [Rect; 6],
     dock_ui_rects: Vec<Rect>,
     center_pane_rect: Option<Rect>,
-    loupe_frames: Vec<(usize, Rect, Rect, Rect)>,
+    loupe_frames: Vec<LoupeFrame>,
     loupe_on: bool,
     loupe_t: f32,
     loupe_vel: f32,
@@ -790,6 +933,10 @@ struct SecondLookApp {
     adj_in_vel: [f32; 5],
     adj_pop_font_s: [f32; 5],
     preview_vals: [f32; 5],
+    edit_preview_t: f32,
+    edit_preview_vel: f32,
+    export_busy: bool,
+    tiff_busy: bool,
     ev_preview_tex: Option<(egui::TextureId, [i32; 5], TextureHandle)>,
     ev_preview_tex_near: Option<(egui::TextureId, [i32; 5], TextureHandle)>,
     ev_in_flight: bool,
@@ -1291,6 +1438,73 @@ fn apply_preview_rgba(src: &RgbaImage, p: &PreviewParams) -> RgbaImage {
     out
 }
 
+fn apply_preview_rgb16(src: &[u16], p: &PreviewParams) -> Vec<u16> {
+    let ev_gain = 2.0f32.powf(p.ev);
+    let wb_t = (p.wb / 2500.0).clamp(-1.5, 1.5);
+    let gr = (0.23 * wb_t).exp() * ev_gain;
+    let gg = (0.035 * wb_t).exp() * ev_gain;
+    let gb = (-0.24 * wb_t).exp() * ev_gain;
+    let ck = (p.con / 100.0).max(0.02);
+    let do_contrast = (ck - 1.0).abs() > 1e-4;
+
+    let build_lut = |gain: f32| -> Vec<u16> {
+        let mut lut = vec![0u16; 65536];
+        for (i, out) in lut.iter_mut().enumerate() {
+            let s = i as f32 / 65535.0;
+            let lin = if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            };
+            let mut v = lin * gain;
+            if do_contrast {
+                v = 0.18 * (v.max(1e-5) / 0.18).powf(ck);
+            }
+            let v = v.clamp(0.0, 1.0);
+            let os = if v <= 0.0031308 {
+                v * 12.92
+            } else {
+                1.055 * v.powf(1.0 / 2.4) - 0.055
+            };
+            *out = (os * 65535.0).round().clamp(0.0, 65535.0) as u16;
+        }
+        lut
+    };
+    let sr = build_lut(gr);
+    let sg = build_lut(gg);
+    let sb = build_lut(gb);
+
+    let sat_f = (p.sat / 100.0).max(0.0);
+    let vib_f = (p.vibr / 100.0).max(0.0);
+    let do_sat = (sat_f - 1.0).abs() > 1e-4 || (vib_f - 1.0).abs() > 1e-4;
+
+    let mut out = Vec::with_capacity(src.len());
+    if !do_sat {
+        for px in src.chunks_exact(3) {
+            out.push(sr[px[0] as usize]);
+            out.push(sg[px[1] as usize]);
+            out.push(sb[px[2] as usize]);
+        }
+        return out;
+    }
+
+    for px in src.chunks_exact(3) {
+        let r0 = sr[px[0] as usize] as f32;
+        let g0 = sg[px[1] as usize] as f32;
+        let b0 = sb[px[2] as usize] as f32;
+        let mx = r0.max(g0).max(b0);
+        let mn = r0.min(g0).min(b0);
+        let s_frac = if mx > 0.0 { (mx - mn) / mx } else { 0.0 };
+        let luma = 0.299 * r0 + 0.587 * g0 + 0.114 * b0;
+        let vib_k = (1.0 + (vib_f - 1.0) * (1.0 - s_frac)).max(0.0);
+        let k = sat_f * vib_k;
+        out.push((luma + (r0 - luma) * k).round().clamp(0.0, 65535.0) as u16);
+        out.push((luma + (g0 - luma) * k).round().clamp(0.0, 65535.0) as u16);
+        out.push((luma + (b0 - luma) * k).round().clamp(0.0, 65535.0) as u16);
+    }
+    out
+}
+
 fn preview_metric(img: &RgbaImage, kind: AdjustKind) -> f32 {
     let n = (img.width() * img.height()).max(1) as f32;
     match kind {
@@ -1699,6 +1913,10 @@ impl SecondLookApp {
             adj_in_vel: [0.0; 5],
             adj_pop_font_s: [0.0; 5],
             preview_vals: [0.0, 0.0, 100.0, 100.0, 100.0],
+            edit_preview_t: 0.0,
+            edit_preview_vel: 0.0,
+            export_busy: false,
+            tiff_busy: false,
             ev_preview_tex: None,
             ev_preview_tex_near: None,
             ev_in_flight: false,
@@ -2320,12 +2538,210 @@ impl SecondLookApp {
         }
     }
 
+    fn adjusts_shot_b(&self) -> bool {
+        self.compare_mode && self.shot_b.is_some()
+    }
+
+    fn adjust_target_shot(&self) -> Option<&Shot> {
+        if self.adjusts_shot_b() {
+            self.shot_b.as_ref().or(self.shot_a.as_ref())
+        } else {
+            self.shot_a.as_ref().or(self.shot_b.as_ref())
+        }
+    }
+
+    fn single_edit_split_wanted(&self) -> bool {
+        self.shot_a.is_some()
+            && !self.adjusts_shot_b()
+            && preview_params_active(&preview_from_vals(&self.preview_vals))
+    }
+
+    fn loupe_pair(&self, shot: &Shot) -> (TextureHandle, TextureHandle) {
+        (
+            self.ev_texture_for(shot).unwrap_or_else(|| shot.texture.clone()),
+            self.ev_texture_nearest_for(shot)
+                .unwrap_or_else(|| shot.texture_nearest.clone()),
+        )
+    }
+
+    fn start_export(&mut self) {
+        if self.export_busy {
+            return;
+        }
+        let Some(shot) = self.adjust_target_shot() else {
+            return;
+        };
+        let src_path = shot.source_path.clone();
+        let params = preview_from_vals(&self.preview_vals);
+        let stem = src_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "image".to_string());
+        let file_name = format!("{stem}_edited.tif");
+        let dir = src_path.parent().map(|p| p.to_path_buf());
+        let tx = self.tx.clone();
+        self.export_busy = true;
+        self.status = AppStatus::Exporting;
+        let spawn_res = thread::Builder::new()
+            .name("export-tiff".to_string())
+            .spawn(move || {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut dlg = rfd::FileDialog::new()
+                        .add_filter("TIFF", &["tif", "tiff"])
+                        .set_file_name(&file_name);
+                    if let Some(d) = &dir {
+                        dlg = dlg.set_directory(d);
+                    }
+                    let Some(save_path) = dlg.save_file() else {
+                        return Ok((None, 0));
+                    };
+                    let hi = raw_support::decode_hi_rgba(&src_path)?;
+                    let (img, bits) = hi_to_tiff_image(hi, &params);
+                    save_tiff(img, &save_path)?;
+                    logging::log(&format!(
+                        "exported {bits}-bit TIFF {} <- {}",
+                        save_path.display(),
+                        src_path.display()
+                    ));
+                    Ok((Some(save_path), bits))
+                }));
+                match res {
+                    Ok(Ok((saved, bits))) => {
+                        let _ = tx.send(WorkerMsg::ExportDone {
+                            saved,
+                            bits,
+                            err: None,
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        let _ = tx.send(WorkerMsg::ExportDone {
+                            saved: None,
+                            bits: 0,
+                            err: Some(err),
+                        });
+                    }
+                    Err(payload) => {
+                        let _ = tx.send(WorkerMsg::ExportDone {
+                            saved: None,
+                            bits: 0,
+                            err: Some(format!(
+                                "panic: {}",
+                                logging::panic_message(&payload)
+                            )),
+                        });
+                    }
+                }
+            });
+        if let Err(err) = spawn_res {
+            self.export_busy = false;
+            self.status = AppStatus::ExportFailed(err.to_string());
+        }
+    }
+
+    fn start_tiff_convert(&mut self) {
+        if self.tiff_busy {
+            return;
+        }
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for shot in [self.shot_a.as_ref(), self.shot_b.as_ref()].into_iter().flatten() {
+            if (raw_support::is_heic_path(&shot.source_path)
+                || raw_support::is_raw_path(&shot.source_path))
+                && !paths.contains(&shot.source_path)
+            {
+                paths.push(shot.source_path.clone());
+            }
+        }
+        let direct = !paths.is_empty();
+        let tx = self.tx.clone();
+        self.tiff_busy = true;
+        let spawn_res = thread::Builder::new()
+            .name("to-tiff".to_string())
+            .spawn(move || {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if !direct {
+                        let exts = raw_support::all_dialog_exts();
+                        paths = rfd::FileDialog::new()
+                            .add_filter("RAW / HEIC / Images", &exts)
+                            .pick_files()
+                            .unwrap_or_default();
+                    }
+                    if paths.is_empty() {
+                        return (0, 0, 0, None);
+                    }
+                    let _ = tx.send(WorkerMsg::TiffConvertStarted);
+                    let default_params = PreviewParams::default();
+                    let mut ok8 = 0usize;
+                    let mut ok16 = 0usize;
+                    let mut failed = 0usize;
+                    let mut first_err: Option<String> = None;
+                    for p in paths {
+                        let out_res = raw_support::decode_hi_rgba(&p).and_then(|hi| {
+                            let out_path = unique_tiff_path(&p);
+                            let (img, bits) = hi_to_tiff_image(hi, &default_params);
+                            save_tiff(img, &out_path)?;
+                            Ok((out_path, bits))
+                        });
+                        match out_res {
+                            Ok((out_path, bits)) => {
+                                if bits == 16 {
+                                    ok16 += 1;
+                                } else {
+                                    ok8 += 1;
+                                }
+                                logging::log(&format!(
+                                    "converted {bits}-bit TIFF {} -> {}",
+                                    bits,
+                                    out_path.display()
+                                ));
+                            }
+                            Err(err) => {
+                                failed += 1;
+                                logging::log(&format!(
+                                    "TIFF convert failed {}: {err}",
+                                    p.display()
+                                ));
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                            }
+                        }
+                    }
+                    (ok8, ok16, failed, first_err)
+                }));
+                match res {
+                    Ok((ok8, ok16, failed, first_err)) => {
+                        let _ = tx.send(WorkerMsg::TiffConvertDone {
+                            ok8,
+                            ok16,
+                            failed,
+                            first_err,
+                        });
+                    }
+                    Err(payload) => {
+                        let _ = tx.send(WorkerMsg::TiffConvertDone {
+                            ok8: 0,
+                            ok16: 0,
+                            failed: 1,
+                            first_err: Some(format!(
+                                "panic: {}",
+                                logging::panic_message(&payload)
+                            )),
+                        });
+                    }
+                }
+            });
+        if let Err(err) = spawn_res {
+            self.tiff_busy = false;
+            self.status = AppStatus::ExportFailed(err.to_string());
+        }
+    }
+
     fn ensure_ev_preview(&mut self, ctx: &egui::Context) {
         let p = preview_from_vals(&self.preview_vals);
         if !preview_params_active(&p) {
             return;
         }
-        let shot = if self.shot_b.is_some() {
+        let shot = if self.compare_mode && self.shot_b.is_some() {
             self.shot_b.as_ref()
         } else {
             self.shot_a.as_ref()
@@ -2506,39 +2922,22 @@ impl SecondLookApp {
         let exact = self
             .loupe_frames
             .iter()
-            .find(|(_, dr, _, pr)| pr.contains(lc) && dr.contains(lc))
-            .copied()
+            .find(|f| f.pane_rect.contains(lc) && f.draw_rect.contains(lc))
             .or_else(|| {
                 self.loupe_frames
                     .iter()
-                    .find(|(_, _, _, pr)| pr.contains(lc))
-                    .copied()
+                    .find(|f| f.pane_rect.contains(lc))
             });
 
-        if let Some((slot, draw_rect, uv, _)) = exact {
-            if slot == 2 {
-                if let Some((_, _, _, tex, _, tex_near)) = self.diff_cache.as_ref() {
-                    self.loupe_last_slot = 2;
-                    let t = if self.settings.loupe_pixel { tex_near } else { tex };
-                    self.loupe_last_tex = Some(t.clone());
-                    self.loupe_last_draw = draw_rect;
-                    self.loupe_last_uv = uv;
-                }
+        if let Some(frame) = exact {
+            self.loupe_last_slot = frame.slot;
+            self.loupe_last_tex = Some(if self.settings.loupe_pixel {
+                frame.tex_near.clone()
             } else {
-                let shot_opt = if slot == 0 { self.shot_a.as_ref() } else { self.shot_b.as_ref() };
-                if let Some(shot) = shot_opt {
-                    self.loupe_last_slot = slot;
-                    let nearest = self.settings.loupe_pixel;
-                    let tex = if nearest {
-                        self.ev_texture_nearest_for(shot).unwrap_or_else(|| shot.texture_nearest.clone())
-                    } else {
-                        self.ev_texture_for(shot).unwrap_or_else(|| shot.texture.clone())
-                    };
-                    self.loupe_last_tex = Some(tex);
-                    self.loupe_last_draw = draw_rect;
-                    self.loupe_last_uv = uv;
-                }
-            }
+                frame.tex.clone()
+            });
+            self.loupe_last_draw = frame.draw_rect;
+            self.loupe_last_uv = frame.uv;
         }
 
         let (Some(tex_handle), dr, uv) = (
@@ -2747,7 +3146,7 @@ impl SecondLookApp {
             tr(lang, "dock_sat"),
             tr(lang, "dock_con"),
         ];
-        let tips = if self.shot_b.is_some() {
+        let tips = if self.adjusts_shot_b() {
             [
                 tr(lang, "dock_mag_tip"),
                 tr(lang, "dock_ev_b_tip"),
@@ -3257,6 +3656,7 @@ impl SecondLookApp {
         let perf = glass::perf_mode();
         let dt = ctx.input(|i| i.stable_dt).min(0.05);
         let open_now = self.dock_popup == Some(k_idx) && self.shot_a.is_some();
+        let pair_edit = self.adjusts_shot_b();
         let target = if open_now { 1.0 } else { 0.0 };
         let pop_ov = self.settings.glass.pop_overshoot;
         let ts_spring = self.settings.glass.pop_text_scale_spring;
@@ -3292,7 +3692,7 @@ impl SecondLookApp {
             return None;
         }
 
-        let (title_key, lbl_key, hint_key) = if self.shot_b.is_some() {
+        let (title_key, lbl_key, hint_key) = if pair_edit {
             match kind {
                 AdjustKind::Ev => ("ev_title", "ev_slider_lbl", "ev_hint"),
                 AdjustKind::Wb => ("wb_title", "wb_slider_lbl", "wb_hint"),
@@ -3459,7 +3859,7 @@ impl SecondLookApp {
                         MUTED,
                     );
 
-                    if self.shot_b.is_some() {
+                    if pair_edit {
                         let o1 = {
                             let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(r1).layout(egui::Layout::left_to_right(egui::Align::Center)));
                             cui.set_clip_rect(screen);
@@ -5020,9 +5420,44 @@ impl SecondLookApp {
                         AppStatus::DecodeFailed { name, err }
                     };
                 }
+                WorkerMsg::ExportDone {
+                    saved,
+                    bits,
+                    err,
+                } => {
+                    self.export_busy = false;
+                    if let Some(err) = err {
+                        self.status = AppStatus::ExportFailed(err);
+                    } else if let Some(path) = saved {
+                        let name = path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        self.status = AppStatus::Exported { name, bits };
+                    }
+                }
+                WorkerMsg::TiffConvertStarted => {
+                    self.status = AppStatus::ConvertingTiff;
+                }
+                WorkerMsg::TiffConvertDone {
+                    ok8,
+                    ok16,
+                    failed,
+                    first_err,
+                } => {
+                    self.tiff_busy = false;
+                    if ok8 > 0 || ok16 > 0 || failed > 0 {
+                        self.status = AppStatus::TiffConverted {
+                            ok8,
+                            ok16,
+                            failed,
+                            first_err,
+                        };
+                    }
+                }
             }
         }
-        if self.loading > 0 || self.picking {
+        if self.loading > 0 || self.picking || self.export_busy || self.tiff_busy {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
@@ -6141,6 +6576,23 @@ impl eframe::App for SecondLookApp {
                     {
                         self.start_open(true);
                     }
+                    if ui
+                        .add_enabled(
+                            !self.export_busy && self.shot_a.is_some(),
+                            egui::Button::new(tr(lang, "export_btn")),
+                        )
+                        .sl_tip(tr(lang, "export_tip"))
+                        .clicked()
+                    {
+                        self.start_export();
+                    }
+                    if ui
+                        .add_enabled(!self.tiff_busy, egui::Button::new(tr(lang, "tiff_btn")))
+                        .sl_tip(tr(lang, "tiff_tip"))
+                        .clicked()
+                    {
+                        self.start_tiff_convert();
+                    }
 
                     if self.shot_b.is_some() {
                         ui.separator();
@@ -6204,7 +6656,7 @@ impl eframe::App for SecondLookApp {
                     }
 
                     ui.separator();
-                    if self.loading > 0 {
+                    if self.loading > 0 || self.export_busy || self.tiff_busy {
                         ui.spinner();
                     }
                     ui.add(
@@ -6584,6 +7036,34 @@ impl eframe::App for SecondLookApp {
             let mut hovered_hex: Option<String> = None;
             self.center_pane_rect = Some(ui.available_rect_before_wrap());
             self.loupe_frames.clear();
+            let split_target = if self.single_edit_split_wanted() {
+                1.0
+            } else {
+                0.0
+            };
+            if glass::perf_mode() {
+                self.edit_preview_t = split_target;
+                self.edit_preview_vel = 0.0;
+            } else {
+                step_dd_spring(
+                    &mut self.edit_preview_t,
+                    &mut self.edit_preview_vel,
+                    split_target,
+                    260.0,
+                    25.0,
+                    dt,
+                );
+            }
+            if (self.edit_preview_t - split_target).abs() < 0.0005
+                && self.edit_preview_vel.abs() < 0.01
+            {
+                self.edit_preview_t = split_target;
+                self.edit_preview_vel = 0.0;
+            } else if (self.edit_preview_t - split_target).abs() > 0.0005
+                || self.edit_preview_vel.abs() > 0.01
+            {
+                ctx.request_repaint();
+            }
             let ev_tex_b = self.shot_b.as_ref().and_then(|b| self.ev_texture_for(b));
             let pane_sense = if input_blocked_central { Sense::hover() } else { Sense::click_and_drag() };
 
@@ -6622,8 +7102,24 @@ impl eframe::App for SecondLookApp {
                         let draw_b = view_draw_rect(r_b, base_b, &view_b);
                         paint_shot(ui, a, draw_a, full_uv(), r_a, loading_amount, clip_hi_on, clip_sh_on, self.settings.pixel_zoom && view_a.zoom > 1.02, None);
                         paint_shot(ui, b, draw_b, full_uv(), r_b, loading_amount, clip_hi_on, clip_sh_on, self.settings.pixel_zoom && view_b.zoom > 1.02, ev_tex_b.as_ref());
-                        self.loupe_frames.push((0, draw_a, full_uv(), r_a));
-                        self.loupe_frames.push((1, draw_b, full_uv(), r_b));
+                        let (al, an) = self.loupe_pair(a);
+                        let (bl, bn) = self.loupe_pair(b);
+                        self.loupe_frames.push(LoupeFrame {
+                            tex: al,
+                            tex_near: an,
+                            draw_rect: draw_a,
+                            uv: full_uv(),
+                            pane_rect: r_a,
+                            slot: 0,
+                        });
+                        self.loupe_frames.push(LoupeFrame {
+                            tex: bl,
+                            tex_near: bn,
+                            draw_rect: draw_b,
+                            uv: full_uv(),
+                            pane_rect: r_b,
+                            slot: 1,
+                        });
 
                         let scene = glass::GlassScene {
                             base_bg: panel_bg,
@@ -6870,14 +7366,36 @@ impl eframe::App for SecondLookApp {
                                 "chip_hint_wipe",
                             );
                         }
+                        let (bl, bn) = self.loupe_pair(b);
                         if u_max > 0.0005 {
                             let split_px = draw_full_a.left() + u_max * draw_full_a.width();
                             let pane_a_vis = Rect::from_min_max(pane.min, pos2(split_px.min(pane.right()), pane.bottom()));
-                            self.loupe_frames.push((0, draw_full_a, full_uv(), pane_a_vis));
+                            self.loupe_frames.push(LoupeFrame {
+                                tex: a.texture.clone(),
+                                tex_near: a.texture_nearest.clone(),
+                                draw_rect: draw_full_a,
+                                uv: full_uv(),
+                                pane_rect: pane_a_vis,
+                                slot: 0,
+                            });
                             let pane_b_vis = Rect::from_min_max(pos2(split_px.min(pane.right()), pane.top()), pane.max);
-                            self.loupe_frames.push((1, draw_full_b, full_uv(), pane_b_vis));
+                            self.loupe_frames.push(LoupeFrame {
+                                tex: bl,
+                                tex_near: bn,
+                                draw_rect: draw_full_b,
+                                uv: full_uv(),
+                                pane_rect: pane_b_vis,
+                                slot: 1,
+                            });
                         } else {
-                            self.loupe_frames.push((1, draw_full_b, full_uv(), pane));
+                            self.loupe_frames.push(LoupeFrame {
+                                tex: bl,
+                                tex_near: bn,
+                                draw_rect: draw_full_b,
+                                uv: full_uv(),
+                                pane_rect: pane,
+                                slot: 1,
+                            });
                         }
                         center_scene = Some(scene);
                     }
@@ -6913,7 +7431,19 @@ impl eframe::App for SecondLookApp {
                             full_uv(),
                             Color32::WHITE,
                         );
-                        self.loupe_frames.push((2, draw_rect, full_uv(), full));
+                        let (dtex, dtn) = self
+                            .diff_cache
+                            .as_ref()
+                            .map(|c| (c.3.clone(), c.5.clone()))
+                            .unwrap_or_else(|| (diff_tex.clone(), diff_tex.clone()));
+                        self.loupe_frames.push(LoupeFrame {
+                            tex: dtex,
+                            tex_near: dtn,
+                            draw_rect,
+                            uv: full_uv(),
+                            pane_rect: full,
+                            slot: 2,
+                        });
                         let scene = glass::GlassScene {
                             base_bg: panel_bg,
                             layer0: diff_glass.map(|tex| glass::GlassLayer {
@@ -6965,54 +7495,157 @@ impl eframe::App for SecondLookApp {
                 },
                 (Some(a), _, _) => {
                     let peek_b = space_held && self.shot_b.is_some();
-                    let shown = if peek_b {
+                    let t_split = self.edit_preview_t.clamp(0.0, 1.0);
+                    let split_vis = t_split > 0.01;
+                    let left_shot = if split_vis {
+                        a
+                    } else if peek_b {
                         self.shot_b.as_ref().unwrap()
                     } else {
                         a
                     };
                     let full = ui.available_rect_before_wrap();
                     ui.allocate_rect(full, Sense::hover());
-                    let (_, base) = fit_rect(full, tex_size(&shown.texture), 1.0);
-                    let resp = ui.interact(full, ui.scope_id().with("single_pane"), pane_sense);
-                    view_a.handle_input(ui, &resp, full, base, input_blocked_central);
-                    let draw_rect = view_draw_rect(full, base, &view_a);
-                    let shown_preview_tex = self.ev_texture_for(shown);
-                    paint_shot(ui, shown, draw_rect, full_uv(), full, loading_amount, clip_hi_on, clip_sh_on, self.settings.pixel_zoom && view_a.zoom > 1.02, shown_preview_tex.as_ref());
-                    self.loupe_frames.push((if peek_b { 1 } else { 0 }, draw_rect, full_uv(), full));
-                    let (badge_text, badge_color) = if peek_b {
+
+                    let e = smoothstep(t_split);
+                    let half_w = ((full.width() - 8.0) / 2.0).max(60.0);
+                    let left_w = (full.width() * (1.0 - e) + half_w * e)
+                        .min(full.width())
+                        .max(40.0);
+                    let r_l = Rect::from_min_max(
+                        full.min,
+                        pos2((full.left() + left_w).min(full.right()), full.bottom()),
+                    );
+                    let rx0 = (r_l.right() + 8.0 * e).min(full.right());
+                    let r_r = Rect::from_min_max(pos2(rx0, full.top()), full.max);
+
+                    let (_, base_l) = fit_rect(r_l, tex_size(&left_shot.texture), 1.0);
+                    let resp_l = ui.interact(r_l, ui.scope_id().with("single_pane"), pane_sense);
+                    if split_vis && r_r.width() > 8.0 {
+                        let (_, base_r) = fit_rect(r_r, tex_size(&a.texture), 1.0);
+                        let resp_r = ui.interact(
+                            r_r,
+                            ui.scope_id().with("single_edit_right"),
+                            pane_sense,
+                        );
+                        let mut shared = view_a;
+                        shared.handle_input(ui, &resp_l, r_l, base_l, input_blocked_central);
+                        shared.handle_input(ui, &resp_r, r_r, base_r, input_blocked_central);
+                        view_a = shared;
+                    } else {
+                        view_a.handle_input(ui, &resp_l, r_l, base_l, input_blocked_central);
+                    }
+
+                    let draw_l = view_draw_rect(r_l, base_l, &view_a);
+                    let left_preview = if split_vis {
+                        None
+                    } else {
+                        self.ev_texture_for(left_shot)
+                    };
+                    paint_shot(
+                        ui,
+                        left_shot,
+                        draw_l,
+                        full_uv(),
+                        r_l,
+                        loading_amount,
+                        clip_hi_on,
+                        clip_sh_on,
+                        self.settings.pixel_zoom && view_a.zoom > 1.02,
+                        left_preview.as_ref(),
+                    );
+                    self.loupe_frames.push(LoupeFrame {
+                        tex: left_shot.texture.clone(),
+                        tex_near: left_shot.texture_nearest.clone(),
+                        draw_rect: draw_l,
+                        uv: full_uv(),
+                        pane_rect: r_l,
+                        slot: if !split_vis && peek_b { 1 } else { 0 },
+                    });
+
+                    let mut layer1 = None;
+                    if split_vis && r_r.width() > 1.0 {
+                        let (_, base_r) = fit_rect(r_r, tex_size(&a.texture), 1.0);
+                        let draw_r = view_draw_rect(r_r, base_r, &view_a);
+                        let preview_r = self.ev_texture_for(a);
+                        paint_shot(
+                            ui,
+                            a,
+                            draw_r,
+                            full_uv(),
+                            r_r,
+                            loading_amount,
+                            clip_hi_on,
+                            clip_sh_on,
+                            self.settings.pixel_zoom && view_a.zoom > 1.02,
+                            preview_r.as_ref(),
+                        );
+                        layer1 = a.glass_blur.clone().map(|tex| glass::GlassLayer {
+                            tex,
+                            draw_rect: draw_r,
+                            uv: full_uv(),
+                            visible: draw_r.intersect(r_r),
+                        });
+                        let (rl, rn) = self.loupe_pair(a);
+                        self.loupe_frames.push(LoupeFrame {
+                            tex: rl,
+                            tex_near: rn,
+                            draw_rect: draw_r,
+                            uv: full_uv(),
+                            pane_rect: r_r,
+                            slot: 0,
+                        });
+                    }
+
+                    let scene = glass::GlassScene {
+                        base_bg: panel_bg,
+                        layer0: left_shot.glass_blur.clone().map(|tex| glass::GlassLayer {
+                            tex,
+                            draw_rect: draw_l,
+                            uv: full_uv(),
+                            visible: draw_l.intersect(r_l),
+                        }),
+                        layer1,
+                        chips: [None, None],
+                    };
+                    let scene_opt = if scene.layer0.is_some() || scene.layer1.is_some() {
+                        Some(&scene)
+                    } else {
+                        None
+                    };
+                    let (badge_text, badge_color) = if !split_vis && peek_b {
                         (
-                            trf(lang, "peek_b_fmt", &[("name", &shown.name)]),
+                            trf(lang, "peek_b_fmt", &[("name", &left_shot.name)]),
                             SLOT_B_COLOR,
                         )
                     } else {
-                        (format!("A · {}", shown.name), SLOT_A_COLOR)
+                        (format!("A · {}", a.name), SLOT_A_COLOR)
                     };
-                    let scene = glass::GlassScene {
-                        base_bg: panel_bg,
-                        layer0: shown.glass_blur.clone().map(|tex| glass::GlassLayer {
-                            tex,
-                            draw_rect,
-                            uv: full_uv(),
-                            visible: draw_rect.intersect(full),
-                        }),
-                        layer1: None,
-                        chips: [None, None],
-                    };
-                    let scene_opt = if scene.layer0.is_some() { Some(&scene) } else { None };
                     paint_chip_at(
                         ui.painter(),
-                        full.min + Vec2::new(10.0, 10.0),
+                        r_l.min + Vec2::new(10.0, 10.0),
                         &badge_text,
                         Some(badge_color),
                         1.0,
                         scene_opt,
                         "chip_single_badge",
                     );
-                    if peek_b || self.shot_b.is_none() {
+                    if split_vis && r_r.width() > 80.0 {
+                        paint_chip_at(
+                            ui.painter(),
+                            r_r.min + Vec2::new(10.0, 10.0),
+                            tr(lang, "chip_edit_preview"),
+                            Some(accent()),
+                            t_split,
+                            scene_opt,
+                            "chip_edit_preview",
+                        );
+                    }
+                    if split_vis && t_split > 0.5 && r_r.width() > 200.0 {
                         if let Some(pb) = self.preview_badge_text() {
                             paint_chip_right(
                                 ui.painter(),
-                                pos2(full.right() - 10.0, full.bottom() - 32.0),
+                                pos2(r_r.right() - 10.0, r_r.bottom() - 32.0),
                                 &pb,
                                 Some(accent()),
                                 scene_opt,
@@ -7023,7 +7656,7 @@ impl eframe::App for SecondLookApp {
                     if view_a.zoom > 1.02 {
                         paint_chip_at(
                             ui.painter(),
-                            pos2(full.left() + 10.0, full.bottom() - 32.0),
+                            pos2(r_l.left() + 10.0, r_l.bottom() - 32.0),
                             &format!("{:.0}%", view_a.zoom * 100.0),
                             None,
                             1.0,
@@ -7032,7 +7665,17 @@ impl eframe::App for SecondLookApp {
                         );
                     }
                     if self.settings.color_probe && !self.loupe_on && loading_amount < 0.01 {
-                        hovered_hex = paint_color_probe(ui, full, draw_rect, full_uv(), pointer_pos, shown, if peek_b { "B" } else { "A" }, None, scene_opt);
+                        hovered_hex = paint_color_probe(
+                            ui,
+                            r_l,
+                            draw_l,
+                            full_uv(),
+                            pointer_pos,
+                            left_shot,
+                            if !split_vis && peek_b { "B" } else { "A" },
+                            None,
+                            scene_opt,
+                        );
                     }
                     center_scene = Some(scene);
                 }
@@ -7186,3 +7829,6 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| Ok(Box::new(SecondLookApp::new(cc, initial_paths.clone(), listener)))),
     )
 }
+
+
+

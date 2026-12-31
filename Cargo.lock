@@ -1654,6 +1654,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "heif-oxide"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b4bd5f2f96e07f6e57be8775d10dd335c5edbd0691ab4f460c3d06c5294ef90e"
+dependencies = [
+ "rust_h265",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "hermit-abi"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3447,6 +3457,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rust_h265"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "136c8cbd70fc2e95b3d40a089a06f8af6a5d913aae29954ef26faf78369773f6"
+
+[[package]]
 name = "rustc-hash"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3530,6 +3546,7 @@ version = "0.3.0"
 dependencies = [
  "eframe",
  "fcs-raw",
+ "heif-oxide",
  "image",
  "rfd",
 ]
