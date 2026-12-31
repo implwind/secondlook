@@ -56,7 +56,10 @@
 
 ## Запуск готовой программы (Windows)
 
-Скачай файл `secondlook.exe` со вкладки [Releases](https://github.com/implwind/secondlook/releases) и просто запусти его — архив распаковывать не нужно. Устанавливать Python, .NET или Rust не требуется.
+Скачай нужный файл со вкладки [Releases](https://github.com/implwind/secondlook/releases) и просто запусти его — архив распаковывать не нужно, устанавливать Python, .NET или Rust не требуется:
+
+- `secondlook.exe` — **Full** (полный интерфейс Liquid Glass и плавные анимации).
+- `secondlook-pro.exe` — **Pro** (без стекла и анимаций, полное разрешение кадров, 16-битные правки, ICC→sRGB, расширенная поддержка форматов).
 
 ## Сборка из исходников
 
@@ -67,6 +70,11 @@ cargo run --release
 ```
 
 Готовый исполняемый файл после сборки лежит в `target/release/secondlook.exe`.
+
+Две сборочные конфигурации для релиза:
+
+- **Full** — `cargo build --release` → `target/release/secondlook.exe` (стекло и плавные анимации по умолчанию).
+- **Pro** — `cargo build --profile pro --features pro` → `target/pro/secondlook.exe` (без стекла и анимаций изначально; полное разрешение кадров с мипмаппингом, 16-битный тракт правок, ICC→sRGB через Windows ICM, расширенный список форматов и все бэкенды/кодеки; `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "unwind"` для защиты `catch_unwind`). Окно называется `secondlook pro`, контекстное меню использует отдельный пункт «Открыть с помощью secondlook pro» — рядом с пунктом обычного `secondlook`, они не перезаписывают друг друга и открывают свой экземпляр (порты IPC разные).
 
 ## Стек
 
@@ -130,7 +138,10 @@ Use it on two versions of the *same* frame (original vs edited) to locate edits 
 
 ### Running a prebuilt binary (Windows)
 
-Download `secondlook.exe` directly from [Releases](https://github.com/implwind/secondlook/releases) and run it — no archive extraction needed. No Python, .NET, or Rust runtime is required.
+Download the build you need directly from [Releases](https://github.com/implwind/secondlook/releases) and run it — no archive extraction or Python, .NET, or Rust runtime required:
+
+- `secondlook.exe` — **Full** (full Liquid Glass UI and smooth animations).
+- `secondlook-pro.exe` — **Pro** (no glass or animations, full-resolution frame display, 16-bit adjustments, ICC→sRGB, extended format support).
 
 ### Building from source
 
@@ -141,6 +152,11 @@ cargo run --release
 ```
 
 The resulting executable is written to `target/release/secondlook.exe`.
+
+Two release build configurations:
+
+- **Full** — `cargo build --release` → `target/release/secondlook.exe` (glass and smooth animations by default).
+- **Pro** — `cargo build --profile pro --features pro` → `target/pro/secondlook.exe` (no glass or animations out of the box; full-resolution mipmapped display, 16-bit adjustment pipeline, Windows ICM ICC-to-sRGB, extended format support with all GPU backends and codecs; built with `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`, and `panic = "unwind"` so worker `catch_unwind` guards stay active). Window title is `secondlook pro`, and its Explorer context-menu item is a separate «Open with secondlook pro» alongside regular secondlook — they never overwrite each other and launch/forward to their own instance (distinct IPC ports).
 
 ### Stack
 

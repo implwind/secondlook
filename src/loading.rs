@@ -344,11 +344,16 @@ impl LoadingAnimation {
                     INK.gamma_multiply(opacity),
                 );
 
-                let dots = ".".repeat(1 + ((self.elapsed * 2.6) as usize % 3));
+                let label = if cfg!(feature = "pro") {
+                    format!("{op_text} · {}%", (self.progress * 100.0).round() as u32)
+                } else {
+                    let dots = ".".repeat(1 + ((self.elapsed * 2.6) as usize % 3));
+                    format!("{op_text}{dots}")
+                };
                 painter.text(
                     pos2(card_center.x, card.top() + 70.0),
                     Align2::CENTER_CENTER,
-                    format!("{op_text}{dots}"),
+                    label,
                     FontId::proportional(14.5),
                     MUTED.gamma_multiply(opacity * 1.2),
                 );
@@ -366,15 +371,17 @@ impl LoadingAnimation {
                         accent().gamma_multiply(opacity * 0.95),
                     );
                 }
-                let sweep_t = (self.elapsed * 1.1).fract();
-                let sweep_w = bar.width() * 0.22;
-                let sweep_x = bar.left() - sweep_w + (bar.width() + sweep_w * 2.0) * sweep_t;
-                let sweep_rect = Rect::from_min_max(
-                    pos2(sweep_x.max(bar.left()), bar.top()),
-                    pos2((sweep_x + sweep_w).min(bar.right()), bar.bottom()),
-                );
-                if sweep_rect.width() > 0.5 {
-                    painter.rect_filled(sweep_rect, 2.0, accent().gamma_multiply(opacity * 0.55));
+                if !cfg!(feature = "pro") {
+                    let sweep_t = (self.elapsed * 1.1).fract();
+                    let sweep_w = bar.width() * 0.22;
+                    let sweep_x = bar.left() - sweep_w + (bar.width() + sweep_w * 2.0) * sweep_t;
+                    let sweep_rect = Rect::from_min_max(
+                        pos2(sweep_x.max(bar.left()), bar.top()),
+                        pos2((sweep_x + sweep_w).min(bar.right()), bar.bottom()),
+                    );
+                    if sweep_rect.width() > 0.5 {
+                        painter.rect_filled(sweep_rect, 2.0, accent().gamma_multiply(opacity * 0.55));
+                    }
                 }
 
                 let close_rect = Rect::from_center_size(

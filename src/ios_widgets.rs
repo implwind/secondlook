@@ -126,7 +126,7 @@ fn paint_lens_thumb(
     ));
 }
 
-fn toggle_at(
+pub fn toggle_at(
     ui: &mut egui::Ui,
     track_rect: Rect,
     id: egui::Id,
@@ -157,7 +157,26 @@ fn toggle_at(
 
     let mut changed = false;
 
-    if !enabled {
+    if cfg!(feature = "pro") {
+        if !enabled {
+            st.down = false;
+            st.dragging = false;
+        } else if btn_down {
+            if !st.down
+                && resp.is_pointer_button_down_on()
+                && press_origin.map(|po| hit_rect.contains(po)).unwrap_or(false)
+            {
+                st.down = true;
+                st.dragging = false;
+                *value = !*value;
+                changed = true;
+            }
+        } else if st.down {
+            st.down = false;
+            st.dragging = false;
+            st.press_x = 0.0;
+        }
+    } else if !enabled {
         st.down = false;
         st.dragging = false;
     } else if btn_down {
@@ -195,9 +214,22 @@ fn toggle_at(
     let dt = ui.input(|i| i.stable_dt).min(0.05);
     let gp = glass::params();
 
-    let base_h = (track_rect.height() - 3.0).max(8.0);
-    let knob_w = (base_h * gp.sw_thumb_w).clamp(base_h, (track_rect.width() - 5.0).max(base_h));
-    let inset = knob_w * 0.5 + 1.5;
+    let new_sw = cfg!(feature = "pro") && crate::settings::pro_style().sw_new_view;
+    let (base_h, knob_w, inset) = if new_sw {
+        let ps = crate::settings::pro_style();
+        let pad = ps.sw_pad.clamp(1.0, 4.0);
+        let bh = (track_rect.height() - pad * 2.0).max(6.0);
+        let kw = (bh * ps.sw_knob_ratio)
+            .clamp(bh, (track_rect.width() - pad * 2.0).max(bh));
+        (bh, kw, kw * 0.5 + pad)
+    } else if cfg!(feature = "pro") {
+        let bh = (track_rect.height() - 6.0).max(6.0);
+        (bh, bh, bh * 0.5 + 3.0)
+    } else {
+        let bh = (track_rect.height() - 3.0).max(8.0);
+        let kw = (bh * gp.sw_thumb_w).clamp(bh, (track_rect.width() - 5.0).max(bh));
+        (bh, kw, kw * 0.5 + 1.5)
+    };
     let min_cx = track_rect.left() + inset;
     let max_cx = (track_rect.right() - inset).max(min_cx);
 
@@ -243,7 +275,7 @@ fn toggle_at(
 
     let pos_anim = st.pos.clamp(-0.06, 1.06);
     let color_t = smooth01((st.pos.clamp(0.0, 1.0) - 0.1) / 0.8);
-    let off_col = Color32::from_rgb(60, 62, 70);
+    let off_col = if new_sw { Color32::from_rgb(44, 46, 54) } else { Color32::from_rgb(60, 62, 70) };
     let track_col = lerp_color(off_col, accent(), color_t);
     let painter = ui.painter();
     let ppp = ui.ctx().pixels_per_point().max(0.25);
@@ -257,7 +289,7 @@ fn toggle_at(
     painter.rect_stroke(
         track_draw,
         track_rad,
-        Stroke::new(1.0, Color32::from_white_alpha(if *value { 22 } else { 14 })),
+        Stroke::new(1.0, Color32::from_white_alpha(if new_sw { 30 } else if *value { 22 } else { 14 })),
         egui::StrokeKind::Inside,
     );
 
@@ -280,7 +312,18 @@ fn toggle_at(
     let solid_w = lerp_f(knob_w, knob_w * 1.14, press_c);
     let solid_h = lerp_f(base_h, base_h * 1.06, press_c);
     let solid_rect = Rect::from_center_size(pos2(cx, cy), Vec2::new(solid_w, solid_h));
-    paint_solid_thumb(painter, solid_rect, solid_alpha, 1.0);
+    if new_sw {
+        let rad = (solid_rect.height() * 0.5).min(solid_rect.width() * 0.5);
+        painter.rect_filled(solid_rect, rad, Color32::from_rgb(252, 252, 255));
+        painter.rect_stroke(
+            solid_rect,
+            rad,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 48)),
+            egui::StrokeKind::Inside,
+        );
+    } else {
+        paint_solid_thumb(painter, solid_rect, solid_alpha, 1.0);
+    }
 
     let glass_on = glass::is_enabled();
     let lens_alpha = smooth01((press_c - 0.06) / 0.34);
@@ -350,8 +393,16 @@ pub fn ios_toggle_row_opts_enabled(
     let avail_w = ui.available_width();
     let row_h = 26.0;
     let (row_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, row_h), Sense::hover());
-    let tw = 48.0;
-    let th = 20.0;
+    let (tw, th) = if cfg!(feature = "pro") {
+        let ps = crate::settings::pro_style();
+        if ps.sw_new_view {
+            (ps.sw_track_w.clamp(28.0, 68.0), ps.sw_track_h.clamp(16.0, 24.0))
+        } else {
+            (32.0, 20.0)
+        }
+    } else {
+        (48.0, 20.0)
+    };
     let ppp = ui.ctx().pixels_per_point().max(0.25);
     let cy = ((row_rect.center().y * ppp).round()) / ppp;
     let track_rect = Rect::from_center_size(
@@ -386,17 +437,31 @@ pub fn ios_slider_at(
         return false;
     }
     let gp = glass::params();
+    let ps = crate::settings::pro_style();
+    let new_sl = cfg!(feature = "pro") && ps.sl_new_view;
     let val_col_w = 56.0f32;
     let gap_val = 8.0f32;
     let track_left = area.left() + 2.0;
     let track_right = (area.right() - val_col_w - gap_val).max(track_left + 20.0);
-    let base_kw = gp.sl_knob_w.clamp(14.0, 40.0);
+    let base_kw = if new_sl {
+        ps.sl_knob_w.clamp(12.0, 40.0)
+    } else if cfg!(feature = "pro") {
+        16.0
+    } else {
+        gp.sl_knob_w.clamp(14.0, 40.0)
+    };
     let min_cx = track_left + base_kw * 0.5;
     let max_cx = (track_right - base_kw * 0.5).max(min_cx);
 
     let ppp = ui.ctx().pixels_per_point().max(0.25);
     let snap = |v: f32| (v * ppp).round() / ppp;
-    let track_h = gp.slider_track_h.clamp(2.5, 8.0);
+    let track_h = if new_sl {
+        ps.sl_track_h.clamp(3.0, 12.0)
+    } else if cfg!(feature = "pro") {
+        4.0
+    } else {
+        gp.slider_track_h.clamp(2.5, 8.0)
+    };
     let track_cy = snap(area.center().y);
     let track_y0 = snap(track_cy - track_h * 0.5);
     let track_y1 = (track_y0 + (track_h * ppp).round() / ppp).max(track_y0 + 1.0);
@@ -502,7 +567,7 @@ pub fn ios_slider_at(
     let draw_cx = lerp_f(min_cx, max_cx, disp_t);
 
     let painter = ui.painter();
-    let rail_bg = Color32::from_rgb(80, 82, 92);
+    let rail_bg = if new_sl { Color32::from_rgb(58, 60, 68) } else { Color32::from_rgb(80, 82, 92) };
     painter.rect_filled(track_rect, track_rad, rail_bg);
 
     let fill_right = draw_cx.max(track_left);
@@ -515,14 +580,33 @@ pub fn ios_slider_at(
 
     let press_c = st.press.clamp(0.0, 1.2);
     let scale = 1.0 + (gp.sl_knob_scale.clamp(1.0, 2.2) - 1.0) * press_c;
-    let bh = gp.sl_knob_h.clamp(8.0, 24.0) * scale;
-    let bw = (gp.sl_knob_w.clamp(14.0, 40.0) * scale).max(bh * 1.5);
+    let (bh, bw) = if new_sl {
+        (ps.sl_knob_h.clamp(10.0, 24.0), ps.sl_knob_w.clamp(12.0, 40.0))
+    } else if cfg!(feature = "pro") {
+        (16.0, 16.0)
+    } else {
+        let bh0 = gp.sl_knob_h.clamp(8.0, 24.0) * scale;
+        (bh0, (gp.sl_knob_w.clamp(14.0, 40.0) * scale).max(bh0 * 1.5))
+    };
 
     let thumb_rect = Rect::from_center_size(pos2(draw_cx, track_rect.center().y), Vec2::new(bw, bh));
 
     let glass_on = glass::is_enabled();
     let solid_alpha = 1.0 - smooth01(press_c / 0.55);
-    paint_solid_thumb(painter, thumb_rect, solid_alpha, 0.84);
+    if new_sl {
+        let rad = ps.sl_knob_rad.clamp(0.0, 12.0).min(bw * 0.5).min(bh * 0.5);
+        painter.rect_filled(thumb_rect, rad, Color32::from_rgb(252, 252, 255));
+        painter.rect_stroke(
+            thumb_rect,
+            rad,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 55)),
+            egui::StrokeKind::Inside,
+        );
+        painter.rect_stroke(track_rect, track_rad, Stroke::new(1.0, Color32::from_white_alpha(24)), egui::StrokeKind::Inside);
+    } else {
+        let sq = if cfg!(feature = "pro") { 1.0 } else { 0.84 };
+        paint_solid_thumb(painter, thumb_rect, solid_alpha, sq);
+    }
 
     let lens_alpha = smooth01((press_c - 0.06) / 0.34);
     if glass_on && lens_alpha > 0.01 {

@@ -113,7 +113,11 @@ pub fn end_frame(ctx: &egui::Context) {
                 }
 
                 if st.visible && let Some(pos) = st.shown_pos {
-                    let fade = ((elapsed - TIP_DELAY_SECS) / 0.16).clamp(0.0, 1.0) as f32;
+                    let fade = if cfg!(feature = "pro") {
+                        1.0
+                    } else {
+                        ((elapsed - TIP_DELAY_SECS) / 0.16).clamp(0.0, 1.0) as f32
+                    };
                     to_show = Some((st.active_text.clone(), pos, fade));
                     if fade < 1.0 {
                         needs_repaint = true;
@@ -149,7 +153,7 @@ pub fn end_frame(ctx: &egui::Context) {
         painter.rect_filled(
             rect,
             8.0,
-            Color32::from_rgba_unmultiplied(28, 29, 36, (242.0 * a) as u8),
+            Color32::from_rgba_unmultiplied(28, 29, 36, crate::settings::ui_bg_alpha((242.0 * a) as u8)),
         );
         painter.rect_stroke(
             rect,

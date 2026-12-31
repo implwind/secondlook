@@ -3544,10 +3544,13 @@ dependencies = [
 name = "secondlook"
 version = "0.3.0"
 dependencies = [
+ "bytemuck",
  "eframe",
  "fcs-raw",
+ "half",
  "heif-oxide",
  "image",
+ "rayon",
  "rfd",
 ]
 

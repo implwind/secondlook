@@ -319,6 +319,137 @@ impl GlassParams {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProControlStyle {
+    pub sw_new_view: bool,
+    pub sl_new_view: bool,
+    pub sw_track_w: f32,
+    pub sw_track_h: f32,
+    pub sw_knob_ratio: f32,
+    pub sw_pad: f32,
+    pub sl_track_h: f32,
+    pub sl_knob_w: f32,
+    pub sl_knob_h: f32,
+    pub sl_knob_rad: f32,
+}
+
+impl Default for ProControlStyle {
+    fn default() -> Self {
+        Self {
+            sw_new_view: false,
+            sl_new_view: false,
+            sw_track_w: 38.0,
+            sw_track_h: 20.0,
+            sw_knob_ratio: 1.45,
+            sw_pad: 2.0,
+            sl_track_h: 5.0,
+            sl_knob_w: 18.0,
+            sl_knob_h: 16.0,
+            sl_knob_rad: 8.0,
+        }
+    }
+}
+
+impl ProControlStyle {
+    pub fn sanitize(&mut self) {
+        self.sw_track_w = self.sw_track_w.clamp(28.0, 68.0);
+        self.sw_track_h = self.sw_track_h.clamp(16.0, 24.0);
+        self.sw_knob_ratio = self.sw_knob_ratio.clamp(1.0, 2.4);
+        self.sw_pad = self.sw_pad.clamp(1.0, 4.0);
+        self.sl_track_h = self.sl_track_h.clamp(3.0, 12.0);
+        self.sl_knob_w = self.sl_knob_w.clamp(12.0, 40.0);
+        self.sl_knob_h = self.sl_knob_h.clamp(10.0, 24.0);
+        self.sl_knob_rad = self.sl_knob_rad.clamp(0.0, 12.0);
+    }
+
+    pub fn append_toml(&self, s: &mut String) {
+        let _ = writeln!(s, "pro_sw_new_view = {}", self.sw_new_view);
+        let _ = writeln!(s, "pro_sl_new_view = {}", self.sl_new_view);
+        let _ = writeln!(s, "pro_sw_track_w = {}", self.sw_track_w.round());
+        let _ = writeln!(s, "pro_sw_track_h = {}", self.sw_track_h.round());
+        let _ = writeln!(s, "pro_sw_knob_ratio = {}", self.sw_knob_ratio);
+        let _ = writeln!(s, "pro_sw_pad = {}", self.sw_pad.round());
+        let _ = writeln!(s, "pro_sl_track_h = {}", self.sl_track_h.round());
+        let _ = writeln!(s, "pro_sl_knob_w = {}", self.sl_knob_w.round());
+        let _ = writeln!(s, "pro_sl_knob_h = {}", self.sl_knob_h.round());
+        let _ = writeln!(s, "pro_sl_knob_rad = {}", self.sl_knob_rad.round());
+    }
+
+    fn set_kv(&mut self, key: &str, v: &str) {
+        match key {
+            "pro_sw_new_view" => {
+                if let Some(b) = parse_bool(v) {
+                    self.sw_new_view = b;
+                }
+            }
+            "pro_sl_new_view" => {
+                if let Some(b) = parse_bool(v) {
+                    self.sl_new_view = b;
+                }
+            }
+            "pro_sw_track_w" => {
+                if let Some(x) = parse_f32_clamped(v, 28.0, 68.0) {
+                    self.sw_track_w = x;
+                }
+            }
+            "pro_sw_track_h" => {
+                if let Some(x) = parse_f32_clamped(v, 16.0, 24.0) {
+                    self.sw_track_h = x;
+                }
+            }
+            "pro_sw_knob_ratio" => {
+                if let Some(x) = parse_f32_clamped(v, 1.0, 2.4) {
+                    self.sw_knob_ratio = x;
+                }
+            }
+            "pro_sw_pad" => {
+                if let Some(x) = parse_f32_clamped(v, 1.0, 4.0) {
+                    self.sw_pad = x;
+                }
+            }
+            "pro_sl_track_h" => {
+                if let Some(x) = parse_f32_clamped(v, 3.0, 12.0) {
+                    self.sl_track_h = x;
+                }
+            }
+            "pro_sl_knob_w" => {
+                if let Some(x) = parse_f32_clamped(v, 12.0, 40.0) {
+                    self.sl_knob_w = x;
+                }
+            }
+            "pro_sl_knob_h" => {
+                if let Some(x) = parse_f32_clamped(v, 10.0, 24.0) {
+                    self.sl_knob_h = x;
+                }
+            }
+            "pro_sl_knob_rad" => {
+                if let Some(x) = parse_f32_clamped(v, 0.0, 12.0) {
+                    self.sl_knob_rad = x;
+                }
+            }
+            _ => {}
+        }
+        self.sanitize();
+    }
+}
+
+static PRO_STYLE: std::sync::OnceLock<std::sync::RwLock<ProControlStyle>> =
+    std::sync::OnceLock::new();
+
+fn pro_style_lock() -> &'static std::sync::RwLock<ProControlStyle> {
+    PRO_STYLE.get_or_init(|| std::sync::RwLock::new(ProControlStyle::default()))
+}
+
+pub fn set_pro_style(mut style: ProControlStyle) {
+    style.sanitize();
+    let mut g = pro_style_lock().write().unwrap_or_else(|e| e.into_inner());
+    *g = style;
+}
+
+pub fn pro_style() -> ProControlStyle {
+    *pro_style_lock().read().unwrap_or_else(|e| e.into_inner())
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppSettings {
     pub language: Language,
@@ -328,6 +459,8 @@ pub struct AppSettings {
     pub pixel_zoom: bool,
     pub loupe_pixel: bool,
     pub preview_as_pair: bool,
+    pub no_ui_transparency: bool,
+    pub pro_style: ProControlStyle,
     pub accent_color: [u8; 3],
     pub glass: GlassParams,
 }
@@ -342,10 +475,31 @@ impl Default for AppSettings {
             pixel_zoom: true,
             loupe_pixel: false,
             preview_as_pair: true,
+            no_ui_transparency: cfg!(feature = "pro"),
+            pro_style: ProControlStyle::default(),
             accent_color: [0xcd, 0xbd, 0xf0],
             glass: GlassParams::default(),
         }
     }
+}
+
+static NO_UI_TRANSPARENCY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(cfg!(feature = "pro"));
+
+pub fn set_no_ui_transparency(on: bool) {
+    NO_UI_TRANSPARENCY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn no_ui_transparency() -> bool {
+    cfg!(feature = "pro") && NO_UI_TRANSPARENCY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn ui_bg_alpha(a: u8) -> u8 {
+    if no_ui_transparency() { 255 } else { a }
+}
+
+pub fn ui_bg_op(op: f32) -> f32 {
+    if no_ui_transparency() { 1.0 } else { op }
 }
 
 pub fn config_dir() -> PathBuf {
@@ -424,6 +578,13 @@ impl AppSettings {
                         out.preview_as_pair = b;
                     }
                 }
+                "no_ui_transparency" => {
+                    if cfg!(feature = "pro")
+                        && let Some(b) = parse_bool(v)
+                    {
+                        out.no_ui_transparency = b;
+                    }
+                }
                 "accent_color" => {
                     if let Some(rgb) = parse_hex_color(v) {
                         out.accent_color = rgb;
@@ -432,30 +593,94 @@ impl AppSettings {
                 _ => {
                     if let Some(short) = k.strip_prefix("glass_") {
                         out.glass.set_kv(short, v);
+                    } else if k.starts_with("pro_") && cfg!(feature = "pro") {
+                        out.pro_style.set_kv(k, v);
                     }
                 }
             }
         }
+        if cfg!(feature = "pro") {
+            out.beautiful_animations = false;
+        }
         out.glass.sanitize();
+        out.pro_style.sanitize();
         out
     }
 
     pub fn save(&self) -> io::Result<()> {
         fs::create_dir_all(config_dir())?;
+        let beautiful_for_disk = if cfg!(feature = "pro") {
+            fs::read_to_string(config_file())
+                .ok()
+                .and_then(|text| {
+                    text.lines().find_map(|line| {
+                        let (k, v) = line.trim().split_once('=')?;
+                        if k.trim() == "beautiful_animations" {
+                            parse_bool(v.trim())
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .unwrap_or(true)
+        } else {
+            self.beautiful_animations
+        };
+        let no_trans_for_disk = if cfg!(feature = "pro") {
+            self.no_ui_transparency
+        } else {
+            fs::read_to_string(config_file())
+                .ok()
+                .and_then(|text| {
+                    text.lines().find_map(|line| {
+                        let (k, v) = line.trim().split_once('=')?;
+                        if k.trim() == "no_ui_transparency" {
+                            parse_bool(v.trim())
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .unwrap_or(true)
+        };
         let mut text = format!(
-            "# secondlook settings\nlanguage = \"{}\"\nbeautiful_animations = {}\ncolor_probe = {}\nsync_zoom = {}\npixel_zoom = {}\nloupe_pixel = {}\npreview_as_pair = {}\naccent_color = \"#{:02x}{:02x}{:02x}\"\n",
+            "# secondlook settings\nlanguage = \"{}\"\nbeautiful_animations = {}\ncolor_probe = {}\nsync_zoom = {}\npixel_zoom = {}\nloupe_pixel = {}\npreview_as_pair = {}\nno_ui_transparency = {}\naccent_color = \"#{:02x}{:02x}{:02x}\"\n",
             self.language.code(),
-            self.beautiful_animations,
+            beautiful_for_disk,
             self.color_probe,
             self.sync_zoom,
             self.pixel_zoom,
             self.loupe_pixel,
             self.preview_as_pair,
+            no_trans_for_disk,
             self.accent_color[0],
             self.accent_color[1],
             self.accent_color[2]
         );
-        self.glass.append_toml(&mut text);
+        let mut glass_for_disk = self.glass;
+        if cfg!(feature = "pro")
+            && let Ok(on_disk) = fs::read_to_string(config_file())
+        {
+            for line in on_disk.lines() {
+                if let Some((k, v)) = line.trim().split_once('=')
+                    && k.trim() == "glass_enabled"
+                    && let Some(b) = parse_bool(v.trim())
+                {
+                    glass_for_disk.enabled = b;
+                }
+            }
+        }
+        glass_for_disk.append_toml(&mut text);
+        if cfg!(feature = "pro") {
+            self.pro_style.append_toml(&mut text);
+        } else if let Ok(on_disk) = fs::read_to_string(config_file()) {
+            for line in on_disk.lines() {
+                let t = line.trim();
+                if t.starts_with("pro_") {
+                    let _ = writeln!(text, "{}", t);
+                }
+            }
+        }
         fs::write(config_file(), text)
     }
 

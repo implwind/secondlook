@@ -3,9 +3,27 @@ name = "secondlook"
 version = "0.3.0"
 edition = "2024"
 
+[features]
+default = []
+pro = []
+
 [dependencies]
 eframe = "0.38.1"
 image = "0.25.10"
 rfd = "0.18.0"
 fcs-raw = "0.1.0"
 heif-oxide = "0.4.0"
+half = "2.7"
+rayon = "1.12"
+bytemuck = "1.25"
+
+[profile.pro]
+inherits = "release"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+incremental = false
+debug = 0
+strip = "symbols"
+overflow-checks = false

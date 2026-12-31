@@ -476,7 +476,7 @@ pub fn glass_seg_2_opts(
     let pill_rad = pill_rect.height() * 0.5;
 
     let painter = ui.painter();
-    let track_bg = Color32::from_rgba_unmultiplied(14, 15, 20, 235);
+    let track_bg = Color32::from_rgba_unmultiplied(14, 15, 20, crate::settings::ui_bg_alpha(235));
     painter.rect_filled(r, track_rad, track_bg);
     painter.rect_stroke(
         r,

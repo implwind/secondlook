@@ -444,7 +444,7 @@ pub fn show_color_picker(
                 painter.rect_filled(
                     outer_box,
                     p_rad,
-                    Color32::from_rgba_unmultiplied(22, 23, 30, (236.0 * t_cl).round() as u8),
+                    Color32::from_rgba_unmultiplied(22, 23, 30, crate::settings::ui_bg_alpha((236.0 * t_cl).round() as u8)),
                 );
                 painter.rect_stroke(
                     outer_box,
@@ -588,7 +588,7 @@ pub fn show_color_picker(
             let btn_rect = Rect::from_min_max(pos2(hex_rect.right() - 48.0, hex_rect.min.y + 1.0), hex_rect.max);
 
             if edit_rect.height() > 2.0 && edit_rect.width() > 20.0 {
-                cui.painter().rect_filled(edit_rect, 5.0, Color32::from_rgba_unmultiplied(15, 16, 22, 200));
+                cui.painter().rect_filled(edit_rect, 5.0, Color32::from_rgba_unmultiplied(15, 16, 22, crate::settings::ui_bg_alpha(200)));
                 let r = cui.put(
                     Rect::from_min_size(pos2(edit_rect.left() + 8.0, edit_rect.top() + 3.0), vec2((edit_rect.width() - 12.0).max(20.0), 20.0)),
                     egui::TextEdit::singleline(&mut st.hex_buf)

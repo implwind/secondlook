@@ -146,16 +146,24 @@ fn paint_path(painter: &Painter, points: &[Pos2], progress: f32, width: f32, col
 
 pub fn paint_mark(painter: &Painter, rect: Rect, opacity: f32, assembly: f32) {
     let scale = rect.width().min(rect.height()) / 112.0;
+    let is_pro = cfg!(feature = "pro");
+    let tl = (0.2126 * TILE_BG.r() as f32 + 0.7152 * TILE_BG.g() as f32 + 0.0722 * TILE_BG.b() as f32)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let tile_c = if is_pro { Color32::from_rgb(tl, tl, tl) } else { TILE_BG };
+    let border_c = if is_pro { Color32::from_rgb(210, 210, 210) } else { ACCENT };
+    let glyph_c = if is_pro { Color32::WHITE } else { ACCENT };
+    let glyph_w = if is_pro { 12.8 } else { GLYPH_STROKE_WIDTH };
     let tile_in = smoothstep(assembly / 0.35);
     painter.rect_filled(
         rect,
         22.0 * scale,
-        TILE_BG.gamma_multiply(opacity * tile_in),
+        tile_c.gamma_multiply(opacity * tile_in),
     );
     painter.rect_stroke(
         rect.shrink(3.0 * scale),
         19.0 * scale,
-        Stroke::new(1.5 * scale, ACCENT.gamma_multiply(opacity * 0.85 * tile_in)),
+        Stroke::new(1.5 * scale, border_c.gamma_multiply(opacity * 0.85 * tile_in)),
         egui::StrokeKind::Inside,
     );
     let [s, l] = glyph_paths(rect, scale);
@@ -163,15 +171,15 @@ pub fn paint_mark(painter: &Painter, rect: Rect, opacity: f32, assembly: f32) {
         painter,
         &s,
         smoothstep(assembly / 0.68),
-        GLYPH_STROKE_WIDTH * scale,
-        ACCENT.gamma_multiply(opacity),
+        glyph_w * scale,
+        glyph_c.gamma_multiply(opacity),
     );
     paint_path(
         painter,
         &l,
         smoothstep((assembly - 0.35) / 0.65),
-        GLYPH_STROKE_WIDTH * scale,
-        ACCENT.gamma_multiply(opacity),
+        glyph_w * scale,
+        glyph_c.gamma_multiply(opacity),
     );
 }
 
@@ -452,6 +460,19 @@ pub fn app_icon() -> IconData {
     let icon_rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(112.0));
     let [s, l] = glyph_paths(icon_rect, 1.0);
 
+    let is_pro = cfg!(feature = "pro");
+    let tl = (0.2126 * TILE_BG.r() as f32 + 0.7152 * TILE_BG.g() as f32 + 0.0722 * TILE_BG.b() as f32)
+        .round()
+        .clamp(0.0, 255.0);
+    let tile_col = if is_pro {
+        [tl, tl, tl]
+    } else {
+        [TILE_BG.r() as f32, TILE_BG.g() as f32, TILE_BG.b() as f32]
+    };
+    let border_col = if is_pro { Color32::from_rgb(210, 210, 210) } else { ACCENT };
+    let glyph_col = if is_pro { Color32::WHITE } else { ACCENT };
+    let glyph_w = if is_pro { 12.8 } else { GLYPH_STROKE_WIDTH };
+
     for y in 0..size {
         for x in 0..size {
             let p = pos2(
@@ -460,11 +481,7 @@ pub fn app_icon() -> IconData {
             );
             let outer = rounded_rect_distance(p.x, p.y, pos2(56.0, 56.0), Vec2::splat(54.0), 22.0);
             let alpha = fill_coverage(outer);
-            let mut rgb = [
-                TILE_BG.r() as f32,
-                TILE_BG.g() as f32,
-                TILE_BG.b() as f32,
-            ];
+            let mut rgb = tile_col;
             let border_d = rounded_rect_distance(
                 p.x,
                 p.y,
@@ -472,9 +489,9 @@ pub fn app_icon() -> IconData {
                 Vec2::splat(50.5),
                 18.5,
             );
-            blend(&mut rgb, ACCENT, stroke_coverage(border_d, 0.75) * 0.85);
-            blend(&mut rgb, ACCENT, stroke_coverage(path_distance(p, &s), GLYPH_STROKE_WIDTH * 0.5));
-            blend(&mut rgb, ACCENT, stroke_coverage(path_distance(p, &l), GLYPH_STROKE_WIDTH * 0.5));
+            blend(&mut rgb, border_col, stroke_coverage(border_d, 0.75) * 0.85);
+            blend(&mut rgb, glyph_col, stroke_coverage(path_distance(p, &s), glyph_w * 0.5));
+            blend(&mut rgb, glyph_col, stroke_coverage(path_distance(p, &l), glyph_w * 0.5));
 
             let index = ((y * size + x) * 4) as usize;
             rgba[index] = rgb[0].round() as u8;

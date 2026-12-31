@@ -32,18 +32,18 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
 
         "tip_exposure" => pick(
             lang,
-            "Отклонение средней яркости от эталонного серого (18%). EV — ступень яркости: +1 EV = вдвое светлее, −1 EV = вдвое темнее.",
-            "Deviation of mean brightness from reference middle gray (18%). EV is a brightness stop: +1 EV = twice as bright, −1 EV = half as bright.",
+            "Средняя яркость кадра относительно эталонного серого (18%) в ступенях экспозиции (EV): +1 EV — вдвое светлее, −1 EV — вдвое темнее.",
+            "Mean brightness relative to reference middle gray (18%) in exposure stops (EV): +1 EV is twice as bright, −1 EV is half as bright.",
         ),
         "tip_shadows" => pick(
             lang,
-            "Доля пикселей, где все каналы почти в чистом чёрном (≤5 из 255) — детали теней потеряны. На кадре подсвечиваются синим (чекбокс справа или клавиша J).",
-            "Share of pixels where all channels are near pure black (≤5 of 255) — shadow detail is lost. Highlighted blue on the image (right checkbox or J).",
+            "Доля пикселей, где все три канала почти в чистом чёрном (≤5 из 255) — детали теней потеряны. Подсвечиваются синим: зажатие L показывает маску, J переключает обе маски, галочка справа держит её постоянно.",
+            "Share of pixels where all three channels are near pure black (≤5 of 255) — shadow detail is lost. Shown in blue: hold L to view, J toggles both masks, or keep enabled with the checkbox on the right.",
         ),
         "tip_highlights" => pick(
             lang,
-            "Доля пикселей, где все три канала выжжены почти в чистый белый (≥250 из 255) — детали светов потеряны. На кадре подсвечиваются красным (клавиша J).",
-            "Share of pixels where all three channels are blown to near pure white (≥250 of 255) — highlight detail is lost. Highlighted red on the image (J).",
+            "Доля пикселей, где все три канала выжжены почти в чистый белый (≥250 из 255) — детали светов потеряны. Подсвечиваются красным: зажатие K показывает маску, J переключает обе маски, галочка справа держит её постоянно.",
+            "Share of pixels where all three channels are blown to near pure white (≥250 of 255) — highlight detail is lost. Shown in red: hold K to view, J toggles both masks, or keep enabled with the checkbox on the right.",
         ),
         "tip_wb_fmt" => pick(
             lang,
@@ -207,8 +207,8 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
         "dock_mag" => pick(lang, "Лупа", "Magnifier"),
         "dock_mag_tip" => pick(
             lang,
-            "Стеклянная лупа под курсором (клавиша M). Колесо над кадром меняет увеличение. В панели можно задать размер стекла.",
-            "Glass magnifier under the cursor (M key). Mouse wheel over the frame changes zoom. Its panel has lens size and magnification sliders.",
+            "Лупа под курсором (клавиша M). Колесо мыши над кадром меняет увеличение, в окошке лупы задаются увеличение и размер.",
+            "Magnifier under the cursor (M key). Mouse wheel over the frame changes zoom; the magnifier window sets zoom and size.",
         ),
         "dock_ev_b" => pick(lang, "EV", "EV"),
         "dock_wb" => pick(lang, "ББ", "WB"),
@@ -267,29 +267,32 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
         ),
         "mag_title" => pick(lang, "Лупа", "Magnifier"),
         "mag_mag_label" => pick(lang, "Увеличение", "Zoom"),
-        "mag_size_label" => pick(lang, "Размер стекла", "Glass size"),
-        "ev_title" => pick(lang, "Экспозиция B (превью)", "Frame B EV preview"),
-        "wb_title" => pick(lang, "Баланс белого B (превью)", "Frame B white balance"),
-        "vibr_title" => pick(lang, "Сочность B (превью)", "Frame B vibrance"),
-        "sat_title" => pick(lang, "Насыщенность B (превью)", "Frame B saturation"),
-        "con_title" => pick(lang, "Контраст B (превью)", "Frame B contrast"),
-        "ev_title_one" => pick(lang, "Экспозиция (превью)", "Exposure preview"),
-        "wb_title_one" => pick(lang, "Баланс белого (превью)", "White balance preview"),
-        "vibr_title_one" => pick(lang, "Сочность (превью)", "Vibrance preview"),
-        "sat_title_one" => pick(lang, "Насыщенность (превью)", "Saturation preview"),
-        "con_title_one" => pick(lang, "Контраст (превью)", "Contrast preview"),
+        "mag_size_label" => pick(lang, "Размер лупы", "Lens size"),
+        "ev_title" => pick(lang, "Экспозиция B (предпросмотр)", "Frame B EV preview"),
+        "wb_title" => pick(lang, "Баланс белого B (предпросмотр)", "Frame B white balance"),
+        "vibr_title" => pick(lang, "Сочность B (предпросмотр)", "Frame B vibrance"),
+        "sat_title" => pick(lang, "Насыщенность B (предпросмотр)", "Frame B saturation"),
+        "con_title" => pick(lang, "Контраст B (предпросмотр)", "Frame B contrast"),
+        "ev_title_one" => pick(lang, "Экспозиция (предпросмотр)", "Exposure preview"),
+        "wb_title_one" => pick(lang, "Баланс белого (предпросмотр)", "White balance preview"),
+        "vibr_title_one" => pick(lang, "Сочность (предпросмотр)", "Vibrance preview"),
+        "sat_title_one" => pick(lang, "Насыщенность (предпросмотр)", "Saturation preview"),
+        "con_title_one" => pick(lang, "Контраст (предпросмотр)", "Contrast preview"),
         "ev_slider_lbl" => pick(lang, "Экспозиция (EV)", "Exposure (EV)"),
         "wb_slider_lbl" => pick(lang, "Температура (K)", "Temp shift (K)"),
         "vibr_slider_lbl" => pick(lang, "Сочность (%)", "Vibrance (%)"),
         "sat_slider_lbl" => pick(lang, "Насыщенность (%)", "Saturation (%)"),
         "con_slider_lbl" => pick(lang, "Контраст (%)", "Contrast (%)"),
-        "ev_hint" => pick(lang, "Свет и стопы: двойной клик по слайдеру — сброс к 0.", "Exposure in stops; double-click slider to reset to 0."),
+        "ev_hint" => pick(lang, "Экспозиция в ступенях (EV): +1 EV — вдвое светлее, −1 EV — вдвое темнее. Двойной клик по ползунку сбрасывает значение.", "Exposure in stops (EV): +1 EV is twice as bright, −1 EV is half as bright. Double-click the slider to reset."),
         "wb_hint" => pick(lang, "В плюс — теплее (желтее), в минус — холоднее (синее).", "Positive is warmer (yellow), negative is cooler (blue)."),
         "vibr_hint" => pick(lang, "Бледные цвета усиливает сильно, яркие и тона кожи бережёт.", "Boosts pale colors strongly, protects vivid ones and skin tones."),
         "sat_hint" => pick(lang, "Меняет силу всех цветов сразу и одинаково — бледных и ярких.", "Scales all colors equally, both pale and already vivid ones."),
         "con_hint" => pick(lang, "Разница между тенями и светами: плотность и глубина кадра.", "Separation between shadows and highlights: tonal depth."),
         "ev_match_a" => pick(lang, "Подогнать под A", "Match A"),
         "ev_reset" => pick(lang, "Сброс", "Reset"),
+        "badge_vib" => pick(lang, "Соч.", "Vib"),
+        "badge_sat" => pick(lang, "Нас.", "Sat"),
+        "badge_con" => pick(lang, "Конт.", "Con"),
         "open_btn" => pick(lang, "Открыть (Ctrl+O)", "Open (Ctrl+O)"),
         "open_tip" => pick(
             lang,
@@ -305,14 +308,14 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
         "export_btn" => pick(lang, "Экспорт", "Export"),
         "export_tip" => pick(
             lang,
-            "Сохранить кадр в исходном разрешении с текущими правками в TIFF без потерь, с сохранением битности (16 бит для 16-бит RAW/TIFF/PNG и 10-бит HEIC). При включённом сравнении — кадр B, иначе кадр A.",
-            "Save the frame at full resolution with current adjustments as a lossless TIFF, preserving bit depth (16-bit for 16-bit RAW/TIFF/PNG and 10-bit HEIC). In comparison mode saves frame B; otherwise frame A.",
+            "Сохранить кадр в полном разрешении с текущими правками в TIFF без потерь, с сохранением битности (16-битный TIFF для RAW, 16-битных TIFF/PNG и 10/12-битных HEIC; 8-битные источники остаются 8-битными) и встроенным профилем sRGB. При включённом сравнении сохраняется кадр B, иначе кадр A.",
+            "Save the frame at full resolution with current adjustments as a lossless TIFF, preserving bit depth (16-bit TIFF for RAW, 16-bit TIFF/PNG and 10/12-bit HEIC; 8-bit sources stay 8-bit) with an embedded sRGB profile. In comparison mode saves frame B; otherwise frame A.",
         ),
         "tiff_btn" => pick(lang, "В TIFF", "To TIFF"),
         "tiff_tip" => pick(
             lang,
-            "Конвертировать в TIFF без потерь с сохранением битности: 16-бит RAW, 16-бит TIFF/PNG и 10-бит HEIC становятся 16-бит TIFF, 8-бит — 8-бит TIFF. Клик сохраняет открытые RAW/HEIC рядом с оригиналом без перезаписи; если их нет — даёт выбрать файлы.",
-            "Convert to lossless TIFF preserving bit depth: 16-bit RAW, 16-bit TIFF/PNG and 10-bit HEIC become 16-bit TIFF, 8-bit sources become 8-bit TIFF. Click converts open RAW/HEIC next to the originals (no overwrite); if none is open, pick files.",
+            "Конвертировать в TIFF без потерь с сохранением битности: RAW, 16-битные TIFF/PNG и 10/12-битные HEIC становятся 16-битными TIFF, 8-битные источники — 8-битными TIFF. Если открыты RAW или HEIC — сохраняет их рядом с оригиналами без перезаписи, иначе предлагает выбрать файлы.",
+            "Convert to lossless TIFF preserving bit depth: RAW, 16-bit TIFF/PNG and 10/12-bit HEIC become 16-bit TIFF, 8-bit sources become 8-bit TIFF. If RAW or HEIC files are open, saves them next to the originals without overwriting; otherwise lets you pick files.",
         ),
         "compare" => pick(lang, "Сравнение", "Compare"),
         "view_side" => pick(lang, "Рядом", "Side by side"),
@@ -384,16 +387,26 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
             "Column B−A is the change from A to B. White balance is the red-to-blue channel ratio on neutral areas (1.00 = neutral).",
         ),
         "diff_how_title" => pick(lang, "Как работает «Разница»", "How Difference view works"),
-        "diff_how_body" => pick(
-            lang,
-            "Показывает, какие именно пиксели поменялись между кадром A и кадром B. Берётся разница по каждому каналу |B − A|: где кадры совпадают — чистый чёрный, где изменилась яркость или цвет — светлое или цветное пятно (чем сильнее правка, тем оно ярче). Перед сравнением оба кадра уменьшаются до ~1024 пикселей. Колесом мыши можно приблизить карту и рассмотреть мелкие участки (двойной клик возвращает 100%).",
-            "Shows exactly which pixels changed between images A and B. We take the per-channel difference |B − A|: matching pixels turn pure black, and any tone or color change turns into a bright or colored spot (stronger change = brighter). Both images are scaled to ~1024 px first. Use the mouse wheel to zoom in on fine details and double-click to reset to 100%.",
-        ),
+        "diff_how_body" => {
+            if cfg!(feature = "pro") {
+                pick(
+                    lang,
+                    "Показывает, какие именно пиксели поменялись между кадром A и кадром B. Берётся разница |B − A| по каждому каналу в полном разрешении кадров: где кадры совпадают — чистый чёрный, где изменилась яркость или цвет — светлое или цветное пятно (чем сильнее правка, тем ярче). Колесом мыши приближай карту до отдельных пикселей, двойной клик вписывает карту в окно.",
+                    "Shows exactly which pixels changed between A and B. Per-channel |B − A| difference is computed at full frame resolution: matching pixels are pure black, tone or color changes appear as bright or colored spots (stronger change = brighter). Use the mouse wheel to zoom in to individual pixels; double-click fits the map to the window.",
+                )
+            } else {
+                pick(
+                    lang,
+                    "Показывает, какие именно пиксели поменялись между кадром A и кадром B. Берётся разница по каждому каналу |B − A|: где кадры совпадают — чистый чёрный, где изменилась яркость или цвет — светлое или цветное пятно (чем сильнее правка, тем оно ярче). Перед сравнением оба кадра уменьшаются до ~1024 пикселей. Колесом мыши можно приблизить карту и рассмотреть мелкие участки (двойной клик вписывает карту в окно).",
+                    "Shows exactly which pixels changed between images A and B. We take the per-channel difference |B − A|: matching pixels turn pure black, and any tone or color change turns into a bright or colored spot (stronger change = brighter). Both images are scaled to ~1024 px first. Use the mouse wheel to zoom in on fine details and double-click to fit the map to the window.",
+                )
+            }
+        }
         "diff_gain_label" => pick(lang, "Усиление яркости разницы", "Difference gain"),
         "diff_gain_tip" => pick(
             lang,
-            "Multiply the brightness of difference spots so subtle grading or retouching becomes easy to see",
-            "Amplify difference spots for inspection — reveals subtle color or tone tweaks",
+            "Усиливает яркость пятен разницы, чтобы мелкие правки тона, цвета и ретушь были лучше видны.",
+            "Amplify the brightness of difference spots so subtle tone, color and retouching changes are easier to see.",
         ),
         "diff_note" => pick(
             lang,
@@ -402,8 +415,8 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
         ),
         "help_compare" => pick(
             lang,
-            "F — поменять A и B местами.\nКолесо мыши — зум, перетаскивание — сдвиг кадра.\nДвойной клик — вернуть масштаб 100%.\nПеретаскивание 2 файлов в окно — сразу в A и B.\n1 файл с зажатым Shift — сразу в слот B.\n← / → — листать кадры в папке (с Shift — в B).\nF11 — полный экран, Esc — выйти из него.",
-            "F — swap A and B.\nMouse wheel — zoom, drag — pan.\nDouble-click — reset to 100%.\nDrop 2 files into the window to load A and B.\nDrop 1 file with Shift held to load slot B.\n← / → — browse folder (with Shift into B).\nF11 — fullscreen, Esc — exit fullscreen.",
+            "F — поменять A и B местами, M — лупа.\nКолесо мыши — масштаб, перетаскивание — сдвиг кадра.\nДвойной клик — вписать кадр в окно.\nПеретаскивание 2 файлов в окно — сразу в A и B.\n1 файл с зажатым Shift — сразу в слот B.\n← / → — листать кадры в папке (с Shift — в B).\nF11 — полный экран, Esc — выйти из него.",
+            "F — swap A and B, M — magnifier.\nMouse wheel — zoom, drag — pan.\nDouble-click — fit frame to window.\nDrop 2 files into the window to load A and B.\nDrop 1 file with Shift held to load slot B.\n← / → — browse folder (with Shift into B).\nF11 — fullscreen, Esc — exit fullscreen.",
         ),
         "hist_caption" => pick(
             lang,
@@ -440,13 +453,13 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
         "right_expand_tip" => pick(lang, "Развернуть панель разбора", "Expand the review panel"),
         "chip_side_hint" => pick(
             lang,
-            "F — A/B местами · колесо — зум · двойной клик — сброс",
-            "F — swap A/B · wheel — zoom · double-click — reset",
+            "F — A/B местами · колесо — масштаб · двойной клик — вписать в окно",
+            "F — swap A/B · wheel — zoom · double-click — fit to window",
         ),
         "chip_wipe_hint" => pick(
             lang,
-            "Тяни разделитель, чтобы сравнить кадры · зум колесом отключён",
-            "Drag the divider to compare · wheel zoom disabled",
+            "Тяни разделитель, чтобы сравнить кадры · масштаб колесом в этом режиме не меняется",
+            "Drag the divider to compare · wheel zoom is disabled in this mode",
         ),
         "chip_diff_fmt" => pick(
             lang,
@@ -455,8 +468,8 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
         ),
         "chip_diff_bottom" => pick(
             lang,
-            "Светлые пятна — отличия · колесо — зум · двойной клик — 100% · усиление справа",
-            "Bright spots — differences · wheel zoom · double-click 100% · gain on the right",
+            "Светлые пятна — отличия · колесо — масштаб · двойной клик — вписать в окно · усиление справа",
+            "Bright spots — differences · wheel zoom · double-click to fit · gain on the right",
         ),
         "peek_b_fmt" => pick(
             lang,
@@ -465,8 +478,8 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
         ),
         "empty_center" => pick(
             lang,
-            "Нажми «Открыть», дважды кликни в пустом окне или перетащи 1–2 файла\nJPG · PNG · WEBP · TIFF · BMP · HEIC · RAW (CR2 · CR3 · NEF · ARW · DNG и др.)",
-            "Click Open, double-click anywhere here, or drop 1–2 images into the window\nJPG · PNG · WEBP · TIFF · BMP · HEIC · RAW (CR2 · CR3 · NEF · ARW · DNG and more)",
+            "Нажми «Открыть», дважды кликни в пустом окне или перетащи 1–2 файла\nJPG · PNG · WEBP · TIFF · BMP · GIF · HEIC · HDR · EXR · RAW (CR2 · CR3 · NEF · ARW · DNG и др.)",
+            "Click Open, double-click anywhere here, or drop 1–2 images into the window\nJPG · PNG · WEBP · TIFF · BMP · GIF · HEIC · HDR · EXR · RAW (CR2 · CR3 · NEF · ARW · DNG and more)",
         ),
         "empty_tip_label" => pick(lang, "СОВЕТ", "TIP"),
         "empty_tip_next" => pick(
@@ -494,8 +507,8 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
         ),
         "st_bad_drop" => pick(
             lang,
-            "Перетащи JPG, PNG, WEBP, TIFF, BMP, HEIC или RAW (CR2, CR3, NEF, ARW, DNG и др.)",
-            "Drop JPG, PNG, WEBP, TIFF, BMP, HEIC or RAW (CR2, CR3, NEF, ARW, DNG, etc.)",
+            "Перетащи изображение (JPG, PNG, WEBP, TIFF, BMP, GIF, HEIC, HDR, EXR и др.) или RAW (CR2, CR3, NEF, ARW, DNG и др.)",
+            "Drop an image (JPG, PNG, WEBP, TIFF, BMP, GIF, HEIC, HDR, EXR, etc.) or RAW (CR2, CR3, NEF, ARW, DNG, etc.)",
         ),
         "st_loaded" => pick(lang, "Загружен {name} ({w}×{h})", "Loaded {name} ({w}×{h})"),
         "st_loaded_partial" => pick(
@@ -523,19 +536,19 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
         "st_tiff_ok" => pick(
             lang,
             "TIFF сохранено: 16-бит — {ok16}, 8-бит — {ok8}",
-            "TIFF saved: 16-bit: {ok16}, 8-bit: {ok8}",
+            "TIFF saved — 16-bit: {ok16}, 8-bit: {ok8}",
         ),
         "st_tiff_partial" => pick(
             lang,
             "TIFF: 16-бит — {ok16}, 8-бит — {ok8}, ошибок — {failed}",
-            "TIFF: 16-bit: {ok16}, 8-bit: {ok8}, failed: {failed}",
+            "TIFF — 16-bit: {ok16}, 8-bit: {ok8}, failed: {failed}",
         ),
         "st_tiff_failed" => pick(
             lang,
             "Не удалось конвертировать в TIFF: {err}",
             "Could not convert to TIFF: {err}",
         ),
-        "chip_edit_preview" => pick(lang, "A · с правками", "A · edited"),
+        "chip_edit_preview" => pick(lang, "Копия с правками", "Edited copy"),
         "st_decode_failed" => pick(
             lang,
             "Не удалось открыть {name}: {err}",
@@ -551,7 +564,13 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
             "Не удалось запустить поток загрузки: {err}",
             "Could not start loader thread: {err}",
         ),
-        "st_ctx_menu_label" => pick(lang, "Открыть с помощью secondlook", "Open with secondlook"),
+        "st_ctx_menu_label" => {
+            if cfg!(feature = "pro") {
+                pick(lang, "Открыть с помощью secondlook pro", "Open with secondlook pro")
+            } else {
+                pick(lang, "Открыть с помощью secondlook", "Open with secondlook")
+            }
+        }
 
         "load_word" => pick(lang, "декодирую", "decoding"),
         "splash_tagline" => pick(lang, "секундочку, открываю", "just a moment, opening"),
@@ -580,27 +599,27 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
         "mode_beautiful" => pick(lang, "Плавные анимации", "Enhanced animations"),
         "mode_perf" => pick(lang, "Нет анимаций", "No animations"),
         "pop_grp_flight" => pick(lang, "Вылет окошек", "Popover flight"),
-        "pop_overshoot_lbl" => pick(lang, "Овершут окошек", "Popover overshoot"),
+        "pop_overshoot_lbl" => pick(lang, "Упругий перелёт окошек", "Popover overshoot"),
         "pop_overshoot_tip" => pick(
             lang,
-            "Перелёт и упругий добор окошек и их содержимого при вылете из верхнего островка. Выключи, чтобы панельки открывались и закрывались плавно вообще без овершута.",
+            "Упругий перелёт и добор окошек и их содержимого при появлении из верхней панели. Выключи, чтобы панельки открывались и закрывались плавно, без перелёта.",
             "Overshoot and spring settle of popover cards and their content when flying out of the top dock. Turn off so popovers open and close smoothly with no overshoot at all.",
         ),
-        "pop_ts_spring_lbl" => pick(lang, "Пружина скейла текста", "Text scale spring"),
+        "pop_ts_spring_lbl" => pick(lang, "Пружина размера текста", "Text scale spring"),
         "pop_ts_spring_tip" => pick(
             lang,
-            "Упругий перелёт размера шрифта при вылете окошка. Выключи, чтобы размер текста менялся плавно и монотонно, игнорируя пружинистость, даже если остальной овершут включён.",
+            "Упругий перелёт размера шрифта при появлении окошка. Выключи, чтобы размер текста менялся плавно и без колебаний, даже если перелёт остальных элементов включён.",
             "Spring overshoot of font size during popover flight. Turn off so text scale changes smoothly and monotonically, ignoring spring bounce even when the rest of the overshoot stays on.",
         ),
         "mode_beautiful_desc" => pick(
             lang,
-            "Заставка при запуске, кольцо-прогрессбар и плавное проявление кадра из размытия.",
+            "Заставка при запуске, кольцевая шкала прогресса и плавное проявление кадра из размытия.",
             "Startup splash, progress-ring card, and a smooth blur-to-sharp reveal of the frame.",
         ),
         "mode_perf_desc" => pick(
             lang,
-            "Без заставки и блюр-переходов. Простая модалка secondlook с названием операции и полоской прогресса — пропадает сразу по готовности, а Esc или крестик скрывают её мгновенно.",
-            "No splash or blur transitions. A simple secondlook card with the current operation and a thin progress bar — disappears immediately when done, and Esc or the close button hides it instantly.",
+            "Без заставки и переходов через размытие. Простое окошко загрузки с названием операции и полоской прогресса — исчезает сразу по готовности, а Esc или крестик скрывают его мгновенно.",
+            "No splash or blur transitions. A simple loading card with the current operation and a thin progress bar — disappears immediately when done, and Esc or the close button hides it instantly.",
         ),
         "set_ctx_title" => pick(
             lang,
@@ -617,28 +636,38 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
             "Убрать из контекстного меню",
             "Remove from context menu",
         ),
-        "ctx_tip" => pick(
-            lang,
-            "Добавляет пункт «Открыть с помощью secondlook» для JPG, PNG, WEBP, TIFF, BMP, HEIC и RAW-файлов (CR2, CR3, NEF, ARW, DNG и др.) с иконкой secondlook.\nТолько для твоего пользователя (HKCU), права администратора не нужны.\nЕсли выделить 2 кадра — откроются в A и B.\nНа Windows 11 пункт находится в «Показать дополнительные параметры» (или Shift+F10).\nЕсли перенесёшь secondlook.exe в другое место — нажми ещё раз, чтобы обновить путь.",
-            "Adds an \"Open with secondlook\" item (with icon) for JPG, PNG, WEBP, TIFF, BMP, HEIC and RAW files (CR2, CR3, NEF, ARW, DNG, etc.).\nPer-user registry only (HKCU), no admin rights required.\nSelecting 2 files opens them into A and B.\nOn Windows 11 find it under \"Show more options\" (or Shift+F10).\nIf you move secondlook.exe, click once more to update the path.",
-        ),
+        "ctx_tip" => {
+            if cfg!(feature = "pro") {
+                pick(
+                    lang,
+                    "Добавляет отдельный пункт «Открыть с помощью secondlook pro» для всех поддерживаемых форматов (JPG, PNG, WEBP, TIFF, BMP, GIF, HEIC и др.), а также RAW-файлов (CR2, CR3, NEF, ARW, DNG и др.), с иконкой Pro. Пункт обычного secondlook не перезаписывается — в меню можно выбрать любой из двух.\nТолько для текущего пользователя (HKCU), права администратора не нужны.\nВ Windows 11 пункты находятся в «Показать дополнительные параметры» (или Shift+F10).\nЕсли переместить exe-файл — нажми ещё раз, чтобы обновить путь.",
+                    "Adds a separate \"Open with secondlook pro\" item for all supported image formats (JPG, PNG, WEBP, TIFF, BMP, GIF, HEIC, etc.) and RAW files (CR2, CR3, NEF, ARW, DNG, etc.), with the Pro icon. The regular secondlook item is not overwritten — you can choose either one in the menu.\nPer-user registry only (HKCU), no admin rights required.\nOn Windows 11 items are under \"Show more options\" (or Shift+F10).\nIf you move the exe file, click once more to update the path.",
+                )
+            } else {
+                pick(
+                    lang,
+                    "Добавляет пункт «Открыть с помощью secondlook» для всех поддерживаемых форматов (JPG, PNG, WEBP, TIFF, BMP, GIF, HEIC и др.), а также RAW-файлов (CR2, CR3, NEF, ARW, DNG и др.), с иконкой secondlook.\nТолько для текущего пользователя (HKCU), права администратора не нужны.\nЕсли выделить 2 файла — откроются в A и B.\nВ Windows 11 пункт находится в «Показать дополнительные параметры» (или Shift+F10).\nЕсли переместить secondlook.exe — нажми ещё раз, чтобы обновить путь.",
+                    "Adds an \"Open with secondlook\" item (with icon) for all supported image formats (JPG, PNG, WEBP, TIFF, BMP, GIF, HEIC, etc.) and RAW files (CR2, CR3, NEF, ARW, DNG, etc.).\nPer-user registry only (HKCU), no admin rights required.\nSelecting 2 files opens them into A and B.\nOn Windows 11 find it under \"Show more options\" (or Shift+F10).\nIf you move secondlook.exe, click once more to update the path.",
+                )
+            }
+        }
         "ctx_state_on" => pick(
             lang,
-            "Сейчас: пункт добавлен для картинок и RAW.",
+            "Включено: изображения и RAW.",
             "Currently enabled for images and RAW.",
         ),
         "ctx_state_off" => pick(
             lang,
-            "Сейчас: пункт в контекстное меню не добавлен.",
+            "В меню не добавлено.",
             "Currently not added to the context menu.",
         ),
         "ctx_note_added" => pick(
             lang,
-            "Добавлено в контекстное меню картинок и RAW.",
+            "Пункт добавлен в контекстное меню изображений и RAW.",
             "Added to context menu for images and RAW.",
         ),
-        "ctx_note_removed" => pick(lang, "Убрано из контекстного меню.", "Removed from context menu."),
-        "ctx_note_err" => pick(lang, "Не вышло: {err}", "Failed: {err}"),
+        "ctx_note_removed" => pick(lang, "Пункт убран из контекстного меню.", "Removed from context menu."),
+        "ctx_note_err" => pick(lang, "Ошибка: {err}", "Failed: {err}"),
         "set_tools" => pick(
             lang,
             "Обслуживание и конфигурация",
@@ -651,11 +680,21 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
             "Logs are stored in {path}\nsecondlook.log is written continuously and rotated to secondlook.prev.log above ~3 MB. If the app crashes or closes unexpectedly, share secondlook.log.",
         ),
         "reset_btn" => pick(lang, "Сбросить настройки", "Reset settings"),
-        "reset_tip" => pick(
-            lang,
-            "Возвращает настройки к стандартным (русский язык, плавные анимации, пипетка и синхронный зум включены) и записывает их в файл конфигурации. Пункт контекстного меню остаётся в текущем состоянии.",
-            "Restores default settings (Russian language, enhanced animations, color picker and sync zoom on) and saves them to the config file. The context menu item stays as currently configured.",
-        ),
+        "reset_tip" => {
+            if cfg!(feature = "pro") {
+                pick(
+                    lang,
+                    "Возвращает параметры к стандартным с сохранением текущего языка интерфейса (акцент, пипетка и синхронный зум включены, правки как кадр B включены, стекло и анимации отсутствуют). Записывает настройки в файл конфигурации. Пункт контекстного меню остаётся в текущем состоянии.",
+                    "Restores default parameters while keeping the current interface language (accent, color probe and sync zoom on, edits-as-frame-B on, no glass or animations). Saves settings to the config file. The context menu item stays as currently configured.",
+                )
+            } else {
+                pick(
+                    lang,
+                    "Возвращает параметры к стандартным с сохранением текущего языка интерфейса (плавные анимации, пипетка и синхронный зум включены) и записывает их в файл конфигурации. Пункт контекстного меню остаётся в текущем состоянии.",
+                    "Restores default settings while keeping the current interface language (enhanced animations, color picker and sync zoom on) and saves them to the config file. The context menu item stays as currently configured.",
+                )
+            }
+        }
         "reset_done" => pick(
             lang,
             "Настройки сброшены к стандартным.",
@@ -699,16 +738,16 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
         "loupe_pixel_cb" => pick(lang, "Без сглаживания", "No smoothing"),
         "pixel_zoom_tip" => pick(
             lang,
-            "При приближении колесом (зум больше 100%) показывает фотографию без сглаживания пикселей: видны чёткие квадратики пикселей вместо размытия. При обычном масштабе кадр остаётся сглаженным. Работает и в режиме «Разница».",
-            "When zooming in with the mouse wheel (above 100%), shows the image without pixel smoothing: crisp square pixels instead of bilinear blur. At normal fit scale the image stays smoothed. Also works in Difference view.",
+            "При приближении колесом мыши сверх масштаба «вписать в окно» отключает сглаживание: видны чёткие квадратики пикселей вместо размытия. В масштабе вписывания кадр остаётся сглаженным. Работает и в режиме «Разница».",
+            "When zooming in with the mouse wheel beyond fit-to-window scale, turns off smoothing so individual pixels stay crisp instead of blurry. At fit scale the image stays smoothed. Also works in Difference view.",
         ),
 
         "glass_section" => pick(lang, "Стекло (Liquid Glass)", "Liquid Glass"),
         "glass_enable_cb" => pick(lang, "Стекло и подсветка краёв", "Glass and rim lighting"),
         "glass_cb_tip" => pick(
             lang,
-            "Включает эффект Liquid Glass (преломление фона, дисперсия и подсветка кромок) на чипах, ручке шторки, пробнике и модальных окнах. По умолчанию выключено — используется классический вид.",
-            "Enables the Liquid Glass effect (backdrop refraction, dispersion and rim lighting) on chips, the wipe handle, color probe and modal dialogs. Off by default — the classic look is used.",
+            "Включает эффект Liquid Glass (преломление фона, дисперсия и подсветка кромок) на панелях, кнопках, переключателях, ползунках и подписных карточках. Выключенный режим оставляет классический плоский вид.",
+            "Enables the Liquid Glass effect (backdrop refraction, dispersion and rim lighting) on panels, buttons, toggles, sliders and info chips. Turning it off uses the classic flat look.",
         ),
         "glass_reset_btn" => pick(lang, "Сбросить параметры стекла", "Reset glass parameters"),
         "glass_reset_tip" => pick(
@@ -722,17 +761,17 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
         "glass_grp_tint" => pick(lang, "Цвет под стеклом", "Color under glass"),
         "glass_grp_light" => pick(lang, "Подсветка кромок и блики", "Rim lighting and highlights"),
         "glass_grp_shadow" => pick(lang, "Тень под стеклом", "Drop shadow"),
-        "glass_grp_seg" => pick(lang, "Селектор и морфинг", "Selector motion"),
-        "g_seg_spring" => pick(lang, "Упругость селектора", "Selector spring stiffness"),
+        "glass_grp_seg" => pick(lang, "Движение капсулы", "Selector motion"),
+        "g_seg_spring" => pick(lang, "Упругость капсулы", "Selector spring stiffness"),
         "g_seg_spring_tip" => pick(
             lang,
-            "Насколько быстро и резко капсула селектора летит к выбранному сегменту.",
+            "Насколько быстро и резко капсула переключателя переходит к выбранному сегменту.",
             "How fast and snappy the selector capsule travels to the chosen segment.",
         ),
         "g_seg_damping" => pick(lang, "Затухание колебаний", "Spring damping"),
         "g_seg_damping_tip" => pick(
             lang,
-            "Меньше значение — больше перелёта и колебаний капсулы при прилипании. Больше — движение без перелёта.",
+            "Меньше значение — больше перелёта и колебаний капсулы при остановке. Больше — движение без перелёта.",
             "Lower values add overshoot and jiggle when the capsule lands. Higher values settle without overshooting.",
         ),
         "g_seg_stretch" => pick(lang, "Вытягивание капли", "Capsule stretch"),
@@ -760,8 +799,20 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
             "Restore the default lavender accent.",
         ),
         "dd_language" => pick(lang, "Язык", "Language"),
-        "dd_mode" => pick(lang, "Режим", "Mode"),
-        "dd_glass" => pick(lang, "Стекло и акцент", "Glass & accent"),
+        "dd_mode" => {
+            if cfg!(feature = "pro") {
+                pick(lang, "Внешность", "Appearance")
+            } else {
+                pick(lang, "Режим", "Mode")
+            }
+        }
+        "dd_glass" => {
+            if cfg!(feature = "pro") {
+                pick(lang, "Акцент", "Accent")
+            } else {
+                pick(lang, "Стекло и акцент", "Glass & accent")
+            }
+        }
         "dd_explorer" => pick(lang, "Проводник", "Explorer menu"),
         "dd_tools" => pick(lang, "Обслуживание", "Maintenance"),
         "dd_close_tip" => pick(lang, "Закрыть настройки", "Close settings"),
@@ -810,13 +861,13 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
         "g_blur_radius" => pick(lang, "Радиус размытия фона", "Blur radius"),
         "g_blur_radius_tip" => pick(
             lang,
-            "Радиус сэмплирования точек размытия вокруг преломлённой точки (в пикселях экрана). Больше — мягче и мутнее фон за стеклом.",
+            "Радиус опроса точек фона вокруг преломлённой точки (в пикселях экрана). Больше — мягче и мутнее фон за стеклом.",
             "Screen-space sampling radius around the refracted point, in pixels. Larger makes the backdrop softer and more frosted.",
         ),
-        "g_blur_samples" => pick(lang, "Итерации блюра (число сэмплов)", "Blur iterations (samples)"),
+        "g_blur_samples" => pick(lang, "Число точек размытия", "Blur sample count"),
         "g_blur_samples_tip" => pick(
             lang,
-            "Сколько точек опрашивается в цикле размытия на каждый пиксель стекла. Больше — глаже и без зерна, но больше нагрузка на видеокарту.",
+            "Сколько точек фона опрашивается при размытии для каждого пикселя стекла. Больше — глаже и без зерна, но выше нагрузка на видеокарту.",
             "Number of samples taken per glass pixel in the blur loop. Higher is smoother with less grain, at a higher GPU cost.",
         ),
         "glass_tint_color" => pick(lang, "Цвет тонировки стекла", "Glass tint color"),
@@ -925,29 +976,29 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
         "sec_widgets" => pick(lang, "Элементы", "Elements"),
         "sec_common" => pick(lang, "Общее стекло", "General glass"),
         "sec_physics" => pick(lang, "Физика", "Physics"),
-        "widgets_sw_sec" => pick(lang, "Свитчи", "Switches"),
-        "widgets_sl_sec" => pick(lang, "Слайдеры", "Sliders"),
-        "widgets_pk_sec" => pick(lang, "Окно колорпикера", "Color picker window"),
-        "w_sw_w" => pick(lang, "Ширина кноба", "Thumb width ratio"),
-        "w_sw_w_tip" => pick(lang, "Во сколько раз кноб свитча шире своей высоты в покое.", "How many times wider than tall the switch thumb is at rest."),
-        "w_sw_lens" => pick(lang, "Размах линзы", "Switch lens size"),
-        "w_sw_lens_tip" => pick(lang, "Насколько стеклянная линза свитча раздувается и выступает за дорожку при нажатии.", "How strongly the glass lens of a switch expands past its track when pressed."),
+        "widgets_sw_sec" => pick(lang, "Переключатели", "Switches"),
+        "widgets_sl_sec" => pick(lang, "Ползунки", "Sliders"),
+        "widgets_pk_sec" => pick(lang, "Окно палитры", "Color picker window"),
+        "w_sw_w" => pick(lang, "Ширина бегунка", "Thumb width ratio"),
+        "w_sw_w_tip" => pick(lang, "Во сколько раз бегунок переключателя шире своей высоты в покое.", "How many times wider than tall the switch thumb is at rest."),
+        "w_sw_lens" => pick(lang, "Размер линзы", "Switch lens size"),
+        "w_sw_lens_tip" => pick(lang, "Насколько стеклянная линза бегунка переключателя расширяется и выступает за дорожку при нажатии.", "How strongly the glass lens of a switch expands past its track when pressed."),
         "w_sl_w" => pick(lang, "Ширина бегунка", "Slider thumb width"),
-        "w_sl_w_tip" => pick(lang, "Ширина бегунка слайдера в покое, в пикселях.", "Width of a slider thumb at rest, in pixels."),
+        "w_sl_w_tip" => pick(lang, "Ширина бегунка ползунка в покое, в пикселях.", "Width of a slider thumb at rest, in pixels."),
         "w_sl_h" => pick(lang, "Высота бегунка", "Slider thumb height"),
-        "w_sl_h_tip" => pick(lang, "Высота бегунка слайдера в покое, в пикселях.", "Height of a slider thumb at rest, in pixels."),
+        "w_sl_h_tip" => pick(lang, "Высота бегунка ползунка в покое, в пикселях.", "Height of a slider thumb at rest, in pixels."),
         "w_sl_scale" => pick(lang, "Рост при нажатии", "Slider thumb grow"),
-        "w_sl_scale_tip" => pick(lang, "Во сколько раз стеклянный бегунок слайдера увеличивается при нажатии и перетаскивании.", "How many times a slider thumb scales up when pressed and dragged."),
-        "w_sl_track" => pick(lang, "Толщина трека", "Track thickness"),
-        "w_sl_track_tip" => pick(lang, "Толщина дорожки слайдера в пикселях.", "Thickness of the slider track in pixels."),
+        "w_sl_scale_tip" => pick(lang, "Во сколько раз стеклянный бегунок ползунка увеличивается при нажатии и перетаскивании.", "How many times a slider thumb scales up when pressed and dragged."),
+        "w_sl_track" => pick(lang, "Толщина дорожки", "Track thickness"),
+        "w_sl_track_tip" => pick(lang, "Толщина дорожки ползунка в пикселях.", "Thickness of the slider track in pixels."),
         "w_pk_glass" => pick(lang, "Стекло окна палитры", "Picker glass window"),
-        "w_pk_glass_tip" => pick(lang, "Рисовать ли раскрытое окно колорпикера стеклянной панелью.", "Draw the expanded color picker window as a glass panel."),
-        "w_pk_alpha" => pick(lang, "Свет стекла окна", "Window glass brightness"),
-        "w_pk_alpha_tip" => pick(lang, "Яркость/прозрачность стеклянного фона окна колорпикера: меньше — темнее и контрастнее, больше — светлее.", "Brightness of the glass background in the color picker window: lower is darker and more legible, higher is lighter."),
+        "w_pk_glass_tip" => pick(lang, "Рисовать ли раскрытое окно палитры стеклянной панелью.", "Draw the expanded color picker window as a glass panel."),
+        "w_pk_alpha" => pick(lang, "Яркость фона палитры", "Window glass brightness"),
+        "w_pk_alpha_tip" => pick(lang, "Яркость стеклянного фона окна палитры: меньше — темнее и контрастнее, больше — светлее.", "Brightness of the glass background in the color picker window: lower is darker and more legible, higher is lighter."),
         "w_pk_lens" => pick(lang, "Капля на палитре", "Picker cursor size"),
-        "w_pk_lens_tip" => pick(lang, "Размер указателя-капли на квадрате цвета в колорпикере.", "Size of the cursor pip on the saturation/value square."),
-        "w_seg_pop" => pick(lang, "Раздутие селектора", "Selector pop size"),
-        "w_seg_pop_tip" => pick(lang, "Насколько пилюля селектора раздувается за пределы дорожки при нажатии.", "How much the selector pill inflates beyond its track when pressed."),
+        "w_pk_lens_tip" => pick(lang, "Размер указателя-капли на квадрате цвета в палитре.", "Size of the cursor pip on the saturation/value square."),
+        "w_seg_pop" => pick(lang, "Увеличение капсулы", "Selector pop size"),
+        "w_seg_pop_tip" => pick(lang, "Насколько капсула переключателя увеличивается относительно своего размера при нажатии (1.0 — без увеличения).", "How much the selector pill inflates beyond its track when pressed."),
         "w_btn_drag" => pick(lang, "Тянуть стеклянные кнопки", "Draggable glass buttons"),
         "w_btn_drag_tip" => pick(
             lang,
@@ -960,17 +1011,35 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
         "p_stretch_tip" => pick(lang, "Насколько сильно кнопка вытягивается вдоль перетаскивания и сжимается поперёк.", "How strongly a button stretches along the drag direction and narrows across it."),
         "p_spring" => pick(lang, "Жёсткость возврата", "Return stiffness"),
         "p_spring_tip" => pick(lang, "Скорость и жёсткость пружины, возвращающей оттянутую кнопку на место.", "Stiffness of the spring that pulls a stretched button back home."),
-        "p_damping" => pick(lang, "Демпфирование", "Damping"),
-        "p_damping_tip" => pick(lang, "Гашение колебаний при возврате: меньше 1 — кнопка перелетает место и пружинит, около 1 — возвращается мягко без перелёта.", "Oscillation damping on return: below 1 bounces past home, near 1 settles smoothly without overshoot."),
+        "p_damping" => pick(lang, "Затухание колебаний", "Damping"),
+        "p_damping_tip" => pick(lang, "Гашение колебаний при возврате: меньше 1 — кнопка перелетает место и колеблется, около 1 — возвращается мягко без перелёта.", "Oscillation damping on return: below 1 bounces past home, near 1 settles smoothly without overshoot."),
         "p_follow" => pick(lang, "Скорость за мышью", "Follow speed"),
-        "p_follow_tip" => pick(lang, "Насколько быстро пилюля селектора и кнопки догоняют курсор мыши при перетаскивании.", "How fast a dragged selector pill or button follows the cursor."),
-        "demo_toggle_lbl" => pick(lang, "Тестовый свитч", "Test switch"),
-        "demo_slider_lbl" => pick(lang, "Тестовый слайдер", "Test slider"),
+        "p_follow_tip" => pick(lang, "Насколько быстро капсула переключателя и кнопки догоняют курсор мыши при перетаскивании.", "How fast a dragged selector pill or button follows the cursor."),
+        "demo_toggle_lbl" => pick(lang, "Тестовый переключатель", "Test switch"),
+        "demo_slider_lbl" => pick(lang, "Тестовый ползунок", "Test slider"),
         "demo_btns_hint" => pick(lang, "Потяните любую стеклянную кнопку мышкой в сторону — она оттянется и вернётся.", "Drag any glass button sideways — it stretches and springs back."),
         "demo_btn_a" => pick(lang, "Тяни меня", "Pull me"),
         "demo_btn_b" => pick(lang, "Капля", "Drop"),
         "demo_picker_lbl" => pick(lang, "Тест палитры", "Palette test"),
         "glass_perf_hint" => pick(lang, "В режиме «Нет анимаций» стекло и его анимации отключены.", "In No animations mode glass and its animations are disabled."),
+        "pro_perf_hint" => pick(lang, "Pro: без стекла и анимаций. Полное разрешение кадра, 16-бит, ICC и все форматы.", "Pro: no glass or animations. Full-resolution frames, 16-bit, ICC and all formats."),
+        "no_transparency_cb" => pick(lang, "Выключить прозрачность элементов", "Disable element transparency"),
+        "no_transparency_tip" => pick(lang, "Делает фон карточек, чипов, окон палитры, подсказок и других элементов интерфейса полностью непрозрачным.", "Makes backgrounds of cards, chips, color picker windows, tooltips and other interface elements fully opaque."),
+        "sw_new_view_lbl" => pick(lang, "Новый вид переключателей", "New switch look"),
+        "sl_new_view_lbl" => pick(lang, "Новый вид слайдеров", "New slider look"),
+        "psw_w" => pick(lang, "Ширина", "Width"),
+        "psw_h" => pick(lang, "Высота", "Height"),
+        "psw_r" => pick(lang, "Растяг", "Stretch"),
+        "psw_g" => pick(lang, "Зазор", "Gap"),
+        "psl_t" => pick(lang, "Толщина", "Thickness"),
+        "psl_w" => pick(lang, "Ширина", "Width"),
+        "psl_h" => pick(lang, "Высота", "Height"),
+        "psl_r" => pick(lang, "Радиус", "Radius"),
+        "pro_size_tip" => pick(
+            lang,
+            "Подберите размеры под себя. Значения сразу пишутся в config.toml (ключи pro_*) — можно скопировать их оттуда для дефолта. Двойной клик по ползунку возвращает текущий дефолт.",
+            "Tune sizes as you like. Values are saved to config.toml right away (pro_* keys) so you can copy them for defaults. Double-click a slider to reset to its current default.",
+        ),
         _ => "",
     }
 }
@@ -985,47 +1054,47 @@ pub fn trf(lang: Language, key: &str, args: &[(&str, &str)]) -> String {
 
 const EMPTY_TIPS: &[(&str, &str)] = &[
     (
-        "Выжженные света в RAW почти не восстановить, а тени обычно можно вытянуть с меньшими потерями — при сомнениях лучше недодержать, чем пересветить.",
-        "Blown highlights in RAW are rarely recoverable, while shadows usually lift with far less damage — when in doubt, underexpose slightly rather than clip.",
+        "Выжженные света в RAW часто не восстановить, а тени обычно можно вытянуть с меньшими потерями — при сомнениях лучше чуть снизить экспозицию, чем выжечь света.",
+        "Blown highlights in RAW are rarely recoverable, while shadows usually lift with far less damage — when in doubt, lower exposure slightly rather than clip.",
     ),
     (
-        "Приём ETTR (Expose To The Right): если пересветов нет, держи гистограмму ближе к правому краю — после проявки в тенях будет заметно меньше шума.",
-        "Try ETTR (Expose To The Right): keep the histogram near the right edge without clipping — you'll get noticeably cleaner shadows after processing.",
+        "Приём ETTR (экспонирование вправо по гистограмме): при съёмке в RAW без пересветов держи гистограмму ближе к правому краю — после проявки в тенях будет заметно меньше шума.",
+        "Try ETTR (exposing to the right): when shooting RAW without clipping, keep the histogram near the right edge — you'll get noticeably cleaner shadows after processing.",
     ),
     (
-        "Один стоп (EV) — это удвоение или половина света: f/2.8 против f/4 пропускает ровно вдвое больше света, как и выдержка 1/100 против 1/200.",
-        "One stop (EV) means twice or half the light: f/2.8 lets in exactly twice as much light as f/4, just like 1/100 s vs 1/200 s shutter speed.",
+        "Одна ступень экспозиции (EV) — это удвоение или половина света: диафрагма f/2.8 пропускает вдвое больше света, чем f/4, как и выдержка 1/100 с против 1/200 с.",
+        "One stop (EV) means twice or half the light: aperture f/2.8 lets in exactly twice as much light as f/4, just like 1/100 s vs 1/200 s shutter speed.",
     ),
     (
-        "Резкость проверяй только на 100%: на вписанном в окно кадре ресайз сглаживает микроконтраст и легко маскирует лёгкий промах по фокусу.",
-        "Judge sharpness only at 100% zoom: fit-to-screen resampling smooths out micro-contrast and easily hides slight misfocus.",
+        "Мелкую резкость и шум проверяй лупой (клавиша M) или приблизив кадр: при уменьшении под размер окна сглаживание скрывает микроконтраст и лёгкий промах по фокусу.",
+        "Judge fine sharpness and noise with the loupe (M key) or by zooming in: fitting the frame to the window smooths micro-contrast and hides slight misfocus.",
     ),
     (
-        "Баланс белого в RAW не запечён в пиксели — это только настройка проявки. В JPEG сдвиг температуры уже часть данных и правится с потерями.",
-        "In RAW, white balance isn't baked into pixels — it's just a processing tag. In JPEG, color temperature is already baked in and edits cost quality.",
+        "В RAW баланс белого не «запечён» окончательно в сенсорных данных — это параметр проявки, и его можно менять без потери цветовых переходов. В JPEG температуры уже часть пикселей, и сдвиг идёт с потерями.",
+        "In RAW, white balance isn't baked into the sensor samples — it's a development parameter you can change without losing tonal gradation. In JPEG color temperature is already baked in, and shifting it loses quality.",
     ),
     (
-        "Камера рисует гистограмму и «мигалки» пересветов по JPEG-превью. В RAW часто спрятано ещё 0.5–1 EV светов сверх того, что обещает экран камеры.",
-        "Your camera draws histograms and highlight warnings from a JPEG preview. RAW files often hide an extra 0.5–1 EV of highlight headroom.",
+        "Камера рисует гистограмму и предупреждения о пересветах по служебному JPEG-кадру. В RAW часто остаётся ещё 0.5–1 EV запаса в светах сверх того, что обещает экран камеры.",
+        "Your camera draws histograms and highlight warnings from a JPEG preview. RAW files often keep an extra 0.5–1 EV of highlight headroom beyond what the camera screen promises.",
     ),
     (
-        "Глаз быстро привыкает к яркости одного кадра. Поставь две версии рядом или открой шторкой — сдвиг экспозиции и теплоты сразу бросается в глаза.",
-        "Your eyes quickly adapt to a single frame's brightness. Put two versions side by side or use a wipe — exposure and warmth shifts jump right out.",
+        "Глаз быстро привыкает к яркости одного кадра. Поставь две версии рядом или открой шторку — сдвиг экспозиции и теплоты сразу бросается в глаза.",
+        "Your eyes quickly adapt to a single frame's brightness. Put two versions side by side or use the wipe — exposure and warmth shifts jump right out.",
     ),
     (
-        "Провалы теней — не всегда брак: глубокий чёрный без деталей часто даёт кадру глубину. Важно, чтобы в них не терялся смысловой объект.",
+        "Провалы теней — не всегда брак: глубокий чёрный без деталей часто даёт кадру глубину. Важно, чтобы в них не терялся главный объект.",
         "Shadow clipping isn't always a flaw: deep, detail-free blacks often give an image depth. What matters is that your subject doesn't get lost in them.",
     ),
     (
-        "Контраст и цвет связаны: поднятие контраста визуально делает цвета плотнее и насыщеннее, даже если ползунок насыщенности остался на месте.",
+        "Контраст и цвет связаны: повышение контраста зрительно делает цвета плотнее и насыщеннее, даже если ползунок насыщенности остался на месте.",
         "Contrast and color are linked: raising contrast makes colors look richer and denser even when the saturation slider never moves.",
     ),
     (
-        "Сравнивай версии при одинаковом масштабе и кропе: разница в яркости на 0.1 EV или лёгкий сдвиг тона сразу видны, когда глазу не нужно перестраиваться.",
+        "Сравнивай версии при одинаковом масштабе и кадрировании: разница в яркости на 0.1 EV или лёгкий сдвиг тона сразу заметнее, когда глазу не нужно перестраиваться.",
         "Compare versions at the same zoom and crop: tiny 0.1 EV brightness shifts or subtle color changes stand out when your eye doesn't have to refocus.",
     ),
     (
-        "При съёмке светлого по светлому не ориентируйся только на среднюю яркость: снег и белая ткань в норме, когда на них ещё читается фактура.",
+        "При съёмке светлого по светлому не ориентируйся только на среднюю яркость: снег и белая ткань экспонированы верно, пока на них ещё читается фактура.",
         "In bright, high-key scenes don't judge by average brightness alone: snow and white fabric are properly exposed while their texture is still visible.",
     ),
     (

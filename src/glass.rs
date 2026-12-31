@@ -329,11 +329,16 @@ static LIVE_PARAMS: OnceLock<RwLock<GlassParams>> = OnceLock::new();
 static PERF_MODE: AtomicBool = AtomicBool::new(false);
 
 pub fn set_perf_mode(on: bool) {
-    PERF_MODE.store(on, Ordering::Relaxed);
+    let forced = if cfg!(feature = "pro") { true } else { on };
+    PERF_MODE.store(forced, Ordering::Relaxed);
 }
 
 pub fn perf_mode() -> bool {
-    PERF_MODE.load(Ordering::Relaxed)
+    if cfg!(feature = "pro") {
+        true
+    } else {
+        PERF_MODE.load(Ordering::Relaxed)
+    }
 }
 
 pub fn sync_params(p: &GlassParams) {
@@ -362,11 +367,11 @@ pub fn radius() -> f32 {
 }
 
 pub fn is_enabled() -> bool {
-    is_available() && current_params().enabled && !perf_mode()
+    !cfg!(feature = "pro") && is_available() && current_params().enabled && !perf_mode()
 }
 
 pub fn init(render_state: &eframe::egui_wgpu::RenderState) {
-    if SHARED.get().is_some() {
+    if cfg!(feature = "pro") || SHARED.get().is_some() {
         return;
     }
     let device = &render_state.device;
@@ -545,7 +550,7 @@ pub fn init(render_state: &eframe::egui_wgpu::RenderState) {
 }
 
 pub fn is_available() -> bool {
-    SHARED.get().is_some()
+    !cfg!(feature = "pro") && SHARED.get().is_some()
 }
 
 fn shared() -> Option<&'static Arc<GlassShared>> {

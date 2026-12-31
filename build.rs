@@ -25,13 +25,21 @@ fn find_rc_exe() -> Option<PathBuf> {
 }
 
 fn main() {
+    let pro = std::env::var_os("CARGO_FEATURE_PRO").is_some();
+    let ico_name = if pro {
+        "secondlook_pro.ico"
+    } else {
+        "secondlook.ico"
+    };
     println!("cargo:rerun-if-changed=assets/secondlook.ico");
+    println!("cargo:rerun-if-changed=assets/secondlook_pro.ico");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_PRO");
 
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     let ico_path = PathBuf::from(&manifest_dir)
         .join("assets")
-        .join("secondlook.ico")
+        .join(ico_name)
         .to_string_lossy()
         .replace('\\', "/");
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
