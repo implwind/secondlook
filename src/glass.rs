@@ -227,6 +227,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let tint = u.tint;
         glass_rgb = mix(bg, tint.rgb, tint.a);
 
+        glass_rgb = glass_rgb * u.color_adj.z;
+        glass_rgb = mix(glass_rgb, vec3<f32>(0.11, 0.115, 0.135), u.color_adj.w);
+        glass_rgb = clamp(glass_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+
         let light_dir = vec2<f32>(u.light.x, u.light.y);
         let ndl = dot(grad, light_dir);
         let up_lit = clamp(ndl, 0.0, 1.0);
@@ -561,6 +565,7 @@ pub struct GlassTexture {
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
     key: u64,
+    avg_luma: f32,
 }
 
 impl GlassTexture {
@@ -568,6 +573,20 @@ impl GlassTexture {
         let shared = shared()?;
         let w = image.width().max(1);
         let h = image.height().max(1);
+        let mut luma_sum = 0.0f32;
+        let mut luma_cnt = 0u32;
+        for (idx, px) in image.pixels().enumerate() {
+            if idx % 4 == 0 {
+                luma_sum += (0.2126 * px.0[0] as f32 + 0.7152 * px.0[1] as f32 + 0.0722 * px.0[2] as f32)
+                    / 255.0;
+                luma_cnt += 1;
+            }
+        }
+        let avg_luma = if luma_cnt > 0 {
+            luma_sum / luma_cnt as f32
+        } else {
+            0.0
+        };
         let texture = shared.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("sl_glass_backdrop_tex"),
             size: wgpu::Extent3d {
@@ -606,6 +625,7 @@ impl GlassTexture {
             _texture: texture,
             view,
             key: NEXT_TEX_KEY.fetch_add(1, Ordering::Relaxed),
+            avg_luma,
         }))
     }
 }
@@ -817,6 +837,83 @@ pub fn paint_screen_backdrop(
     }
 }
 
+fn overlap_area(a: Rect, b: Rect) -> f32 {
+    let r = a.intersect(b);
+    if r.width() > 0.0 && r.height() > 0.0 {
+        r.width() * r.height()
+    } else {
+        0.0
+    }
+}
+
+fn color_luma_srgb(c: [f32; 3]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+fn uniform_adaptive_glass(
+    rect: Rect,
+    scene: Option<&GlassScene>,
+    p: &GlassParams,
+    over: &ShapeOverrides,
+    base_bg: Color32,
+    tint_rgb: [u8; 3],
+    tint_alpha: f32,
+) -> (f32, f32) {
+    let ad_strength = if p.adaptive_brightness {
+        p.adaptive_strength.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if ad_strength <= 0.001 {
+        return (1.0, 0.0);
+    }
+
+    let total_area = (rect.width() * rect.height()).max(1.0);
+    let mut luma_weighted = 0.0f32;
+    let mut layer_w_sum = 0.0f32;
+    for layer in scene
+        .and_then(|s| s.layer0.as_ref())
+        .into_iter()
+        .chain(scene.and_then(|s| s.layer1.as_ref()))
+    {
+        if layer.visible.width() > 0.1 && layer.visible.height() > 0.1 {
+            let w = overlap_area(rect, layer.visible);
+            if w > 0.0 {
+                luma_weighted += layer.tex.avg_luma * w;
+                layer_w_sum += w;
+            }
+        }
+    }
+    let bg_w = (total_area - layer_w_sum).max(0.0);
+    let bg_lum = color_luma_srgb([
+        base_bg.r() as f32 / 255.0,
+        base_bg.g() as f32 / 255.0,
+        base_bg.b() as f32 / 255.0,
+    ]);
+    luma_weighted += bg_lum * bg_w;
+    let mut lum = luma_weighted / total_area;
+    lum = ((lum - 0.42) * p.contrast + 0.42).clamp(0.0, 1.0);
+    let brightness = over.brightness.unwrap_or(p.brightness);
+    lum = (lum * brightness).clamp(0.0, 1.0);
+    let tint_lum = color_luma_srgb([
+        tint_rgb[0] as f32 / 255.0,
+        tint_rgb[1] as f32 / 255.0,
+        tint_rgb[2] as f32 / 255.0,
+    ]);
+    lum = (lum * (1.0 - tint_alpha.clamp(0.0, 1.0)) + tint_lum * tint_alpha.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+
+    let target_luma = p.adaptive_target_luma.clamp(0.15, 0.8);
+    let over_l = (lum - target_luma).max(0.0);
+    if over_l <= 0.0005 {
+        return (1.0, 0.0);
+    }
+    let excess_t = (over_l / (1.0 - target_luma).max(0.001)).clamp(0.0, 1.0);
+    let to_target = (target_luma / lum.max(0.0001)).clamp(0.0, 1.0);
+    let mult = 1.0 - ad_strength * (1.0 - to_target);
+    let veil = (ad_strength * (0.25 + 0.35 * excess_t)).clamp(0.0, 0.65);
+    (mult.clamp(0.05, 1.0), veil)
+}
+
 fn make_shape_impl(
     rect: Rect,
     scene: Option<&GlassScene>,
@@ -928,6 +1025,8 @@ fn make_shape_impl(
     let rim_alpha = over.rim_alpha.unwrap_or(p.rim_alpha);
     let highlight = over.highlight.unwrap_or(p.highlight);
     let shadow = over.shadow.unwrap_or(p.shadow);
+    let (adaptive_mult, adaptive_veil) =
+        uniform_adaptive_glass(rect, scene, &p, &over, base_bg, tint_rgb, tint_alpha);
 
     let uniforms = GlassUniforms {
         rect: rect_minmax(rect),
@@ -976,7 +1075,7 @@ fn make_shape_impl(
         chip1_rect: chip_arrays(scene.and_then(|s| s.chips[1])).0,
         chip1_col: chip_arrays(scene.and_then(|s| s.chips[1])).1,
         fx,
-        color_adj: [p.vibrance, p.contrast, 0.0, 0.0],
+        color_adj: [p.vibrance, p.contrast, adaptive_mult, adaptive_veil],
     };
 
     let shadow_pad = if shadow > 0.01 {

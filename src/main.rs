@@ -46,6 +46,7 @@ const MAX_PARALLEL_DECODES: usize = 3;
 const SLOT_A_COLOR: Color32 = Color32::from_rgb(0x7b, 0xa7, 0xf0);
 const SLOT_B_COLOR: Color32 = Color32::from_rgb(0xa2, 0x84, 0xdb);
 
+#[derive(Clone)]
 struct Shot {
     name: String,
     texture: TextureHandle,
@@ -59,6 +60,17 @@ struct Shot {
     original_size: (u32, u32),
     source_path: PathBuf,
     feedback: Feedback,
+}
+
+struct PairPreviewMsg {
+    req_id: u64,
+    key: [i32; 5],
+    rgba: RgbaImage,
+    feedback: Feedback,
+    clip_sh: RgbaImage,
+    clip_hi: RgbaImage,
+    gray: RgbaImage,
+    glass_blur: RgbaImage,
 }
 
 #[derive(Clone)]
@@ -933,8 +945,17 @@ struct SecondLookApp {
     adj_in_vel: [f32; 5],
     adj_pop_font_s: [f32; 5],
     preview_vals: [f32; 5],
-    edit_preview_t: f32,
-    edit_preview_vel: f32,
+    preview_pair: bool,
+    preview_pair_in_a: bool,
+    preview_pair_opt_out: bool,
+    pair_prev_tx: Sender<PairPreviewMsg>,
+    pair_prev_rx: Receiver<PairPreviewMsg>,
+    pair_prev_busy: bool,
+    pair_prev_req_id: u64,
+    pair_prev_done_key: [i32; 5],
+    preview_pair_idle_since: Option<Instant>,
+    edit_split_t: f32,
+    edit_split_vel: f32,
     export_busy: bool,
     tiff_busy: bool,
     ev_preview_tex: Option<(egui::TextureId, [i32; 5], TextureHandle)>,
@@ -1794,6 +1815,7 @@ impl SecondLookApp {
         });
         let (tx, rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
+        let (pair_prev_tx, pair_prev_rx) = mpsc::channel();
         let settings = AppSettings::load();
     glass::set_perf_mode(!settings.beautiful_animations);
         glass::sync_params(&settings.glass);
@@ -1913,8 +1935,17 @@ impl SecondLookApp {
             adj_in_vel: [0.0; 5],
             adj_pop_font_s: [0.0; 5],
             preview_vals: [0.0, 0.0, 100.0, 100.0, 100.0],
-            edit_preview_t: 0.0,
-            edit_preview_vel: 0.0,
+            preview_pair: false,
+            preview_pair_in_a: false,
+            preview_pair_opt_out: false,
+            pair_prev_tx,
+            pair_prev_rx,
+            pair_prev_busy: false,
+            pair_prev_req_id: 0,
+            pair_prev_done_key: [i32::MIN; 5],
+            preview_pair_idle_since: None,
+            edit_split_t: 0.0,
+            edit_split_vel: 0.0,
             export_busy: false,
             tiff_busy: false,
             ev_preview_tex: None,
@@ -2062,6 +2093,9 @@ impl SecondLookApp {
     }
 
     fn spawn_decode(&mut self, path: PathBuf, slot_second: bool) {
+        if self.preview_pair {
+            self.teardown_preview_pair();
+        }
         self.reset_adjustments();
         self.loading += 1;
         if slot_second {
@@ -2189,6 +2223,9 @@ impl SecondLookApp {
     }
 
     fn clear_b(&mut self) {
+        if self.preview_pair {
+            self.teardown_preview_pair();
+        }
         self.shot_b = None;
         self.compare_mode = false;
         self.diff_cache = None;
@@ -2197,6 +2234,8 @@ impl SecondLookApp {
 
     fn reset_adjustments(&mut self) {
         self.preview_vals = [0.0, 0.0, 100.0, 100.0, 100.0];
+        self.preview_pair_opt_out = false;
+        self.preview_pair_idle_since = None;
         if self.dock_popup.is_some_and(|p| p < 5) {
             self.dock_popup = None;
         }
@@ -2494,17 +2533,6 @@ impl SecondLookApp {
         Rect::from_center_size(pos2(cx, cy), vec2(w, h))
     }
 
-    fn map_pop_rect(r_full: Rect, full_target: Rect, cur: Rect, spread: f32, w_scale: f32, h_scale: f32) -> Rect {
-        let c = pos2(
-            cur.center().x + (r_full.center().x - full_target.center().x) * spread,
-            cur.center().y + (r_full.center().y - full_target.center().y) * spread,
-        );
-        Rect::from_center_size(
-            c,
-            vec2((r_full.width() * w_scale).max(14.0), (r_full.height() * h_scale).max(6.0)),
-        )
-    }
-
     fn toggle_loupe_tool(&mut self) {
         if self.shot_a.is_none() {
             return;
@@ -2543,17 +2571,297 @@ impl SecondLookApp {
     }
 
     fn adjust_target_shot(&self) -> Option<&Shot> {
-        if self.adjusts_shot_b() {
+        if self.preview_pair {
+            if self.preview_pair_in_a {
+                self.shot_a.as_ref()
+            } else {
+                self.shot_b.as_ref()
+            }
+        } else if self.adjusts_shot_b() {
             self.shot_b.as_ref().or(self.shot_a.as_ref())
         } else {
             self.shot_a.as_ref().or(self.shot_b.as_ref())
         }
     }
 
-    fn single_edit_split_wanted(&self) -> bool {
-        self.shot_a.is_some()
-            && !self.adjusts_shot_b()
-            && preview_params_active(&preview_from_vals(&self.preview_vals))
+    fn swap_slots(&mut self) {
+        std::mem::swap(&mut self.shot_a, &mut self.shot_b);
+        self.diff_cache = None;
+        if self.preview_pair {
+            self.preview_pair_in_a = !self.preview_pair_in_a;
+        }
+    }
+
+    fn teardown_preview_pair(&mut self) {
+        if !self.preview_pair {
+            return;
+        }
+        if self.preview_pair_in_a {
+            self.shot_a = self.shot_b.take();
+        } else {
+            self.shot_b = None;
+        }
+        self.preview_pair = false;
+        self.preview_pair_in_a = false;
+        self.compare_mode = false;
+        self.diff_cache = None;
+        self.pair_prev_req_id = self.pair_prev_req_id.wrapping_add(1);
+        self.preview_pair_idle_since = None;
+    }
+
+    fn spawn_preview_pair(&mut self, ctx: &egui::Context) {
+        let lang = self.settings.language;
+        let Some(a) = self.shot_a.as_ref() else {
+            return;
+        };
+        let mut b = a.clone();
+        let init_rgba = apply_preview_rgba(&b.rgba, &preview_from_vals(&self.preview_vals));
+        b.texture = ctx.load_texture(
+            "secondlook_pair_preview",
+            ColorImage::from_rgba_unmultiplied(
+                [init_rgba.width() as usize, init_rgba.height() as usize],
+                init_rgba.as_raw(),
+            ),
+            TextureOptions::LINEAR,
+        );
+        b.texture_nearest = ctx.load_texture(
+            "secondlook_pair_preview / nearest",
+            ColorImage::from_rgba_unmultiplied(
+                [init_rgba.width() as usize, init_rgba.height() as usize],
+                init_rgba.as_raw(),
+            ),
+            TextureOptions::NEAREST,
+        );
+        b.rgba = init_rgba;
+        self.view_b = self.view_a;
+        self.edit_split_t = 0.0;
+        self.edit_split_vel = 0.0;
+        b.name = format!("{} ({})", a.name, tr(lang, "edited_suffix"));
+        self.shot_b = Some(b);
+        self.preview_pair = true;
+        self.preview_pair_in_a = false;
+        self.compare_mode = true;
+        self.diff_cache = None;
+        self.ev_preview_tex = None;
+        self.ev_preview_tex_near = None;
+        self.pair_prev_done_key = [i32::MIN; 5];
+        self.pair_prev_req_id = self.pair_prev_req_id.wrapping_add(1);
+        self.preview_pair_idle_since = None;
+    }
+
+    fn sync_preview_pair(&mut self, ctx: &egui::Context) {
+        const IDLE_DELAY: Duration = Duration::from_millis(800);
+
+        let pointer_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
+        let params_active = preview_params_active(&preview_from_vals(&self.preview_vals));
+
+        if self.preview_pair {
+            let orig_ok = if self.preview_pair_in_a {
+                self.shot_b.is_some()
+            } else {
+                self.shot_a.is_some()
+            };
+            let edit_ok = if self.preview_pair_in_a {
+                self.shot_a.is_some()
+            } else {
+                self.shot_b.is_some()
+            };
+            let enabled_ok = self.settings.preview_as_pair
+                && self.compare_mode
+                && orig_ok
+                && edit_ok;
+
+            if !enabled_ok {
+                if !self.compare_mode {
+                    self.preview_pair_opt_out = true;
+                }
+                self.teardown_preview_pair();
+                return;
+            }
+
+            if params_active || pointer_down {
+                self.preview_pair_idle_since = None;
+            } else {
+                let now = Instant::now();
+                let since = *self.preview_pair_idle_since.get_or_insert(now);
+                if now.duration_since(since) >= IDLE_DELAY {
+                    self.teardown_preview_pair();
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                }
+            }
+            return;
+        }
+
+        self.preview_pair_idle_since = None;
+        let want_spawn = self.settings.preview_as_pair
+            && !self.preview_pair_opt_out
+            && !self.settings_open
+            && self.shot_a.is_some()
+            && self.shot_b.is_none()
+            && params_active;
+
+        if want_spawn {
+            self.spawn_preview_pair(ctx);
+        }
+    }
+
+    fn ensure_preview_pair(&mut self) {
+        if !self.preview_pair || self.pair_prev_busy {
+            return;
+        }
+        let p = preview_from_vals(&self.preview_vals);
+        let key = [
+            (p.ev * 100.0).round() as i32,
+            p.wb.round() as i32,
+            p.vibr.round() as i32,
+            p.sat.round() as i32,
+            p.con.round() as i32,
+        ];
+        if self.pair_prev_done_key == key {
+            return;
+        }
+        let orig = if self.preview_pair_in_a {
+            self.shot_b.as_ref()
+        } else {
+            self.shot_a.as_ref()
+        };
+        let Some(rgba) = orig.map(|s| s.rgba.clone()) else {
+            return;
+        };
+        self.pair_prev_busy = true;
+        self.pair_prev_req_id += 1;
+        let req_id = self.pair_prev_req_id;
+        let tx = self.pair_prev_tx.clone();
+        thread::spawn(move || {
+            let out = apply_preview_rgba(&rgba, &p);
+            let feedback = Feedback::from_rgba(&out);
+            let clip = analysis::build_clip_masks(&out);
+            let (gw, gh) = analysis::fit_within(
+                out.width(),
+                out.height(),
+                GRAY_MAX_SIDE,
+                GRAY_MAX_SIDE,
+            );
+            let luma = image::imageops::grayscale(&out);
+            let gray = luma_to_rgba(&image::imageops::resize(
+                &luma,
+                gw,
+                gh,
+                image::imageops::FilterType::Triangle,
+            ));
+            let glass_blur = {
+                let (gw, gh) = analysis::fit_within(
+                    out.width(),
+                    out.height(),
+                    GLASS_BLUR_MAX_SIDE,
+                    GLASS_BLUR_MAX_SIDE,
+                );
+                let small = image::imageops::resize(
+                    &out,
+                    gw.max(1),
+                    gh.max(1),
+                    image::imageops::FilterType::Triangle,
+                );
+                image::imageops::blur(&small, 1.8)
+            };
+            let _ = tx.send(PairPreviewMsg {
+                req_id,
+                key,
+                rgba: out,
+                feedback,
+                clip_sh: clip.shadow,
+                clip_hi: clip.highlight,
+                gray,
+                glass_blur,
+            });
+        });
+    }
+
+    fn poll_pair_preview(&mut self, ctx: &egui::Context) {
+        let mut latest = None;
+        while let Ok(msg) = self.pair_prev_rx.try_recv() {
+            self.pair_prev_busy = false;
+            if msg.req_id == self.pair_prev_req_id {
+                latest = Some(msg);
+            }
+        }
+        let Some(msg) = latest else {
+            return;
+        };
+        if !self.preview_pair {
+            return;
+        }
+        let PairPreviewMsg {
+            key,
+            rgba,
+            feedback,
+            clip_sh,
+            clip_hi,
+            gray,
+            glass_blur,
+            ..
+        } = msg;
+        let tex = ctx.load_texture(
+            "secondlook_pair_preview",
+            ColorImage::from_rgba_unmultiplied(
+                [rgba.width() as usize, rgba.height() as usize],
+                rgba.as_raw(),
+            ),
+            TextureOptions::LINEAR,
+        );
+        let tex_near = ctx.load_texture(
+            "secondlook_pair_preview / nearest",
+            ColorImage::from_rgba_unmultiplied(
+                [rgba.width() as usize, rgba.height() as usize],
+                rgba.as_raw(),
+            ),
+            TextureOptions::NEAREST,
+        );
+        let gray_tex = ctx.load_texture(
+            "secondlook_pair_preview / gray",
+            ColorImage::from_rgba_unmultiplied(
+                [gray.width() as usize, gray.height() as usize],
+                gray.as_raw(),
+            ),
+            TextureOptions::LINEAR,
+        );
+        let clip_sh_tex = ctx.load_texture(
+            "secondlook_pair_preview / clip_sh",
+            ColorImage::from_rgba_unmultiplied(
+                [clip_sh.width() as usize, clip_sh.height() as usize],
+                clip_sh.as_raw(),
+            ),
+            TextureOptions::LINEAR,
+        );
+        let clip_hi_tex = ctx.load_texture(
+            "secondlook_pair_preview / clip_hi",
+            ColorImage::from_rgba_unmultiplied(
+                [clip_hi.width() as usize, clip_hi.height() as usize],
+                clip_hi.as_raw(),
+            ),
+            TextureOptions::LINEAR,
+        );
+        let glass_tex = glass::GlassTexture::from_rgba(&glass_blur);
+        let target = if self.preview_pair_in_a {
+            self.shot_a.as_mut()
+        } else {
+            self.shot_b.as_mut()
+        };
+        let Some(shot) = target else {
+            return;
+        };
+        shot.texture = tex;
+        shot.texture_nearest = tex_near;
+        shot.gray = gray_tex;
+        shot.clip_sh = clip_sh_tex;
+        shot.clip_hi = clip_hi_tex;
+        shot.rgba = rgba;
+        shot.feedback = feedback;
+        shot.glass_blur = glass_tex;
+        self.pair_prev_done_key = key;
+        self.diff_cache = None;
+        ctx.request_repaint();
     }
 
     fn loupe_pair(&self, shot: &Shot) -> (TextureHandle, TextureHandle) {
@@ -2737,6 +3045,9 @@ impl SecondLookApp {
     }
 
     fn ensure_ev_preview(&mut self, ctx: &egui::Context) {
+        if self.preview_pair {
+            return;
+        }
         let p = preview_from_vals(&self.preview_vals);
         if !preview_params_active(&p) {
             return;
@@ -3146,7 +3457,7 @@ impl SecondLookApp {
             tr(lang, "dock_sat"),
             tr(lang, "dock_con"),
         ];
-        let tips = if self.adjusts_shot_b() {
+        let tips = if self.adjusts_shot_b() && !self.preview_pair {
             [
                 tr(lang, "dock_mag_tip"),
                 tr(lang, "dock_ev_b_tip"),
@@ -3360,6 +3671,7 @@ impl SecondLookApp {
                 };
                 let ki = kind.idx();
                 self.preview_vals[ki] = adjust_default(kind);
+                self.preview_pair_opt_out = false;
                 if self.dock_popup == Some(ki) {
                     self.dock_popup = None;
                 }
@@ -3454,20 +3766,6 @@ impl SecondLookApp {
         let rad = (anchor.height() * 0.5 * (1.0 - t_cl) + 16.0 * t_cl).min(cur.height() * 0.5).min(cur.width() * 0.5).max(4.0);
         let alpha = (t_cl * 1.8).clamp(0.0, 1.0);
 
-        let spread = if pop_ov {
-            (0.38 + 0.62 * tin).clamp(0.30, 1.30)
-        } else {
-            (0.38 + 0.62 * tin.clamp(0.0, 1.0)).clamp(0.30, 1.0)
-        };
-        let w_scale = ((cur.width() / full_target.width()) * (0.90 + 0.10 * tin.clamp(-0.1, 1.2))).clamp(0.2, 1.18);
-        let h_scale = (0.55 + 0.45 * tin.clamp(-0.1, 1.2)).clamp(0.5, 1.12);
-        let font_scale = if !pop_ov {
-            spread
-        } else if ts_spring {
-            (0.38 + 0.62 * tin).clamp(0.32, 1.32)
-        } else {
-            (0.38 + 0.62 * self.loupe_pop_font_s.clamp(0.0, 1.0)).clamp(0.32, 1.0)
-        };
         let sm_t = ((tin - 0.22) / 0.50).clamp(0.0, 1.0);
         let content_a = (sm_t * sm_t * (3.0 - 2.0 * sm_t)) * (tm * 2.0).clamp(0.0, 1.0);
 
@@ -3494,12 +3792,16 @@ impl SecondLookApp {
             Vec2::splat(22.0),
         );
 
-        let hr = Self::map_pop_rect(hr_full, full_target, cur, spread, w_scale, h_scale);
-        let r1 = Self::map_pop_rect(r1_full, full_target, cur, spread, w_scale, h_scale);
-        let r2 = Self::map_pop_rect(r2_full, full_target, cur, spread, w_scale, h_scale);
-        let rpx = Self::map_pop_rect(rpx_full, full_target, cur, spread, w_scale, h_scale);
-        let rr = Self::map_pop_rect(rr_full, full_target, cur, spread, w_scale, h_scale);
-        let close_r = Self::map_pop_rect(close_full, full_target, cur, spread, w_scale, h_scale);
+        let inner_off = vec2(
+            (cur.center().x - full_target.center().x).round(),
+            (cur.center().y - full_target.center().y).round(),
+        );
+        let hr = hr_full.translate(inner_off);
+        let r1 = r1_full.translate(inner_off);
+        let r2 = r2_full.translate(inner_off);
+        let rpx = rpx_full.translate(inner_off);
+        let rr = rr_full.translate(inner_off);
+        let close_r = close_full.translate(inner_off);
 
         let rgb = self.loupe_last_rgb;
         let sw_rad = (glass::radius() * 0.25).clamp(0.0, 8.0);
@@ -3546,7 +3848,7 @@ impl SecondLookApp {
                         pos2(hr.center().x, hr.center().y),
                         egui::Align2::CENTER_CENTER,
                         tr(lang, "mag_title"),
-                        FontId::proportional(12.5 * font_scale),
+                        FontId::proportional(12.5),
                         Color32::WHITE,
                     );
 
@@ -3556,7 +3858,7 @@ impl SecondLookApp {
                         if interactive && content_a > 0.25 { Sense::click() } else { Sense::hover() },
                     );
                     let xc = close_r.center();
-                    let xr = (3.5 * font_scale).max(2.0);
+                    let xr = 3.5f32;
                     let col = if interactive && cr.hovered() { INK } else { MUTED };
                     let st = Stroke::new(1.4, col);
                     ui.painter().line_segment([pos2(xc.x - xr, xc.y - xr), pos2(xc.x + xr, xc.y + xr)], st);
@@ -3568,8 +3870,8 @@ impl SecondLookApp {
                         close_clicked = true;
                     }
 
-                    labeled_slider_in_rect(ui, r1, lang, tr(lang, "mag_mag_label"), "", egui::Id::unique("loupe_mag_slider"), &mut self.loupe_mag_target, 2.0, 12.0, 1, 3.0, "", false, Some(screen), font_scale, 1.0, interactive);
-                    labeled_slider_in_rect(ui, r2, lang, tr(lang, "mag_size_label"), "", egui::Id::unique("loupe_size_slider"), &mut self.loupe_size_target, 90.0, 360.0, 0, 184.0, "", false, Some(screen), font_scale, 1.0, interactive);
+                    labeled_slider_in_rect(ui, r1, lang, tr(lang, "mag_mag_label"), "", egui::Id::unique("loupe_mag_slider"), &mut self.loupe_mag_target, 2.0, 12.0, 1, 3.0, "", false, Some(screen), 1.0, 1.0, interactive);
+                    labeled_slider_in_rect(ui, r2, lang, tr(lang, "mag_size_label"), "", egui::Id::unique("loupe_size_slider"), &mut self.loupe_size_target, 90.0, 360.0, 0, 184.0, "", false, Some(screen), 1.0, 1.0, interactive);
 
                     {
                         let mut cui = ui.new_child(
@@ -3592,7 +3894,7 @@ impl SecondLookApp {
                         }
                     }
 
-                    let sw_sz = (20.0 * h_scale).clamp(8.0, 22.0);
+                    let sw_sz = 20.0f32;
                     let sw = Rect::from_center_size(
                         pos2(rr.left() + sw_sz * 0.5 + 1.0, rr.center().y),
                         Vec2::splat(sw_sz),
@@ -3615,7 +3917,7 @@ impl SecondLookApp {
                             "#{:02X}{:02X}{:02X}  ·  {} {} {}",
                             rgb[0], rgb[1], rgb[2], rgb[0], rgb[1], rgb[2]
                         ),
-                        FontId::monospace(11.0 * font_scale),
+                        FontId::monospace(11.0),
                         INK,
                     );
                 }
@@ -3656,7 +3958,7 @@ impl SecondLookApp {
         let perf = glass::perf_mode();
         let dt = ctx.input(|i| i.stable_dt).min(0.05);
         let open_now = self.dock_popup == Some(k_idx) && self.shot_a.is_some();
-        let pair_edit = self.adjusts_shot_b();
+        let pair_edit = self.adjusts_shot_b() && !self.preview_pair;
         let target = if open_now { 1.0 } else { 0.0 };
         let pop_ov = self.settings.glass.pop_overshoot;
         let ts_spring = self.settings.glass.pop_text_scale_spring;
@@ -3731,20 +4033,6 @@ impl SecondLookApp {
         let rad = (anchor.height() * 0.5 * (1.0 - t_cl) + 16.0 * t_cl).min(cur.height() * 0.5).min(cur.width() * 0.5).max(4.0);
         let alpha = (t_cl * 1.8).clamp(0.0, 1.0);
 
-        let spread = if pop_ov {
-            (0.38 + 0.62 * tin).clamp(0.30, 1.30)
-        } else {
-            (0.38 + 0.62 * tin.clamp(0.0, 1.0)).clamp(0.30, 1.0)
-        };
-        let w_scale = ((cur.width() / full_target.width()) * (0.90 + 0.10 * tin.clamp(-0.1, 1.2))).clamp(0.2, 1.18);
-        let h_scale = (0.55 + 0.45 * tin.clamp(-0.1, 1.2)).clamp(0.5, 1.12);
-        let font_scale = if !pop_ov {
-            spread
-        } else if ts_spring {
-            (0.38 + 0.62 * tin).clamp(0.32, 1.32)
-        } else {
-            (0.38 + 0.62 * self.adj_pop_font_s[k_idx].clamp(0.0, 1.0)).clamp(0.32, 1.0)
-        };
         let sm_t = ((tin - 0.22) / 0.50).clamp(0.0, 1.0);
         let content_a = (sm_t * sm_t * (3.0 - 2.0 * sm_t)) * (tm * 2.0).clamp(0.0, 1.0);
 
@@ -3768,13 +4056,17 @@ impl SecondLookApp {
             Vec2::splat(22.0),
         );
 
-        let hr = Self::map_pop_rect(hr_full, full_target, cur, spread, w_scale, h_scale);
-        let sr = Self::map_pop_rect(sr_full, full_target, cur, spread, w_scale, h_scale);
-        let hr2 = Self::map_pop_rect(hr2_full, full_target, cur, spread, w_scale, h_scale);
-        let row = Self::map_pop_rect(row_full, full_target, cur, spread, w_scale, h_scale);
-        let r1 = Self::map_pop_rect(r1_full, full_target, cur, spread, w_scale, h_scale);
-        let r2 = Self::map_pop_rect(r2_full, full_target, cur, spread, w_scale, h_scale);
-        let close_r = Self::map_pop_rect(close_full, full_target, cur, spread, w_scale, h_scale);
+        let inner_off = vec2(
+            (cur.center().x - full_target.center().x).round(),
+            (cur.center().y - full_target.center().y).round(),
+        );
+        let hr = hr_full.translate(inner_off);
+        let sr = sr_full.translate(inner_off);
+        let hr2 = hr2_full.translate(inner_off);
+        let row = row_full.translate(inner_off);
+        let r1 = r1_full.translate(inner_off);
+        let r2 = r2_full.translate(inner_off);
+        let close_r = close_full.translate(inner_off);
 
         let mut close_clicked = false;
         let mut match_clicked = false;
@@ -3826,7 +4118,7 @@ impl SecondLookApp {
                         pos2(hr.center().x, hr.center().y),
                         egui::Align2::CENTER_CENTER,
                         tr(lang, title_key),
-                        FontId::proportional(12.5 * font_scale),
+                        FontId::proportional(12.5),
                         Color32::WHITE,
                     );
 
@@ -3836,7 +4128,7 @@ impl SecondLookApp {
                         if interactive && content_a > 0.25 { Sense::click() } else { Sense::hover() },
                     );
                     let xc = close_r.center();
-                    let xr = (3.5 * font_scale).max(2.0);
+                    let xr = 3.5f32;
                     let col = if interactive && cr.hovered() { INK } else { MUTED };
                     let st = Stroke::new(1.4, col);
                     ui.painter().line_segment([pos2(xc.x - xr, xc.y - xr), pos2(xc.x + xr, xc.y + xr)], st);
@@ -3848,14 +4140,14 @@ impl SecondLookApp {
                         close_clicked = true;
                     }
 
-                    labeled_slider_in_rect(ui, sr, lang, tr(lang, lbl_key), "", egui::Id::unique("adj_b_slider").with(k_idx), &mut self.preview_vals[k_idx], min_v, max_v, dec_v, def_v, suf_v, plus_v, Some(screen), font_scale, 1.0, interactive);
+                    let slider_changed = labeled_slider_in_rect(ui, sr, lang, tr(lang, lbl_key), "", egui::Id::unique("adj_b_slider").with(k_idx), &mut self.preview_vals[k_idx], min_v, max_v, dec_v, def_v, suf_v, plus_v, Some(screen), 1.0, 1.0, interactive);
+                    if slider_changed {
+                        self.preview_pair_opt_out = false;
+                    }
 
-                    let hfs = (10.5 * font_scale).max(5.0);
-                    ui.painter().text(
-                        pos2(hr2.left(), hr2.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        hint_text.clone(),
-                        FontId::proportional(hfs),
+                    ui.painter().galley(
+                        hr2.min,
+                        hint_galley.clone(),
                         MUTED,
                     );
 
@@ -3928,9 +4220,11 @@ impl SecondLookApp {
         }
         if match_clicked {
             self.do_match_a(kind);
+            self.preview_pair_opt_out = false;
         }
         if reset_clicked {
             self.preview_vals[k_idx] = adjust_default(kind);
+            self.preview_pair_opt_out = false;
         }
         if !perf
             && ((self.adj_pop_t[k_idx] - target).abs() > 0.001
@@ -5389,6 +5683,9 @@ impl SecondLookApp {
                         partial: decoded.partial_raw,
                     };
                     self.reset_adjustments();
+                    if self.preview_pair {
+                        self.teardown_preview_pair();
+                    }
                     if slot_second {
                         self.shot_b = Some(shot);
                         self.compare_mode = true;
@@ -5956,7 +6253,7 @@ fn glass_col_common(
             "g_blur_radius", "g_blur_samples", "g_tint_alpha", "g_saturation", "g_vibrance",
             "g_brightness", "g_contrast", "g_rim_alpha", "g_highlight", "g_highlight_offset",
             "g_highlight_width", "g_inner_shade", "g_sheen", "g_light_angle", "g_shadow",
-            "g_shadow_blur", "g_shadow_offset",
+            "g_shadow_blur", "g_shadow_offset", "g_adaptive_target_luma",
         ],
         w,
     );
@@ -6036,6 +6333,22 @@ fn glass_col_common(
     changed |= col_slider_f32(ui, w, lw, lang, "g_vibrance", "g_vibrance_tip", &mut gp.vibrance, 0.0, 2.0, 2, def.vibrance, "", clip_limit);
     changed |= col_slider_f32(ui, w, lw, lang, "g_brightness", "g_brightness_tip", &mut gp.brightness, 0.2, 1.8, 2, def.brightness, "", clip_limit);
     changed |= col_slider_f32(ui, w, lw, lang, "g_contrast", "g_contrast_tip", &mut gp.contrast, 0.2, 2.0, 2, def.contrast, "", clip_limit);
+    let r_ad = glass_row(ui, w, 26.0);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(r_ad), |ui| {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        if ios_widgets::ios_toggle_row_opts(
+            ui,
+            egui::Id::unique("settings_dd_g_adaptive"),
+            tr(lang, "g_adaptive_cb"),
+            tr(lang, "g_adaptive_tip"),
+            &mut gp.adaptive_brightness,
+            clip_limit,
+        ) {
+            changed = true;
+        }
+    });
+    changed |= col_slider_f32(ui, w, lw, lang, "g_adaptive_strength", "g_adaptive_strength_tip", &mut gp.adaptive_strength, 0.0, 1.0, 2, def.adaptive_strength, "", clip_limit);
+    changed |= col_slider_f32(ui, w, lw, lang, "g_adaptive_target_luma", "g_adaptive_target_luma_tip", &mut gp.adaptive_target_luma, 0.15, 0.8, 2, def.adaptive_target_luma, "", clip_limit);
     changed |= col_slider_f32(ui, w, lw, lang, "g_saturation", "g_saturation_tip", &mut gp.saturation, 0.0, 2.0, 2, def.saturation, "", clip_limit);
 
     glass_group_header(ui, tr(lang, "glass_grp_light"), w);
@@ -6366,6 +6679,9 @@ impl eframe::App for SecondLookApp {
         }
         self.poll_workers(&ctx);
         self.poll_ev_results(&ctx);
+        self.poll_pair_preview(&ctx);
+        self.sync_preview_pair(&ctx);
+        self.ensure_preview_pair();
         self.ensure_ev_preview(&ctx);
 
         let lang = self.settings.language;
@@ -6429,8 +6745,7 @@ impl eframe::App for SecondLookApp {
 
         if !self.settings_open && self.shot_a.is_some() && self.shot_b.is_some() {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F)) {
-                std::mem::swap(&mut self.shot_a, &mut self.shot_b);
-                self.diff_cache = None;
+                self.swap_slots();
             }
         }
         if ctx.input_mut(|i| {
@@ -6634,8 +6949,7 @@ impl eframe::App for SecondLookApp {
                             .sl_tip(tr(lang, "swap_tip"))
                             .clicked()
                         {
-                            std::mem::swap(&mut self.shot_a, &mut self.shot_b);
-                            self.diff_cache = None;
+                            self.swap_slots();
                         }
                         if ui
                             .button("×")
@@ -6759,6 +7073,16 @@ impl eframe::App for SecondLookApp {
                     &mut self.settings.pixel_zoom,
                 ) {
                     self.save_settings();
+                }
+                if ios_widgets::ios_toggle_row(
+                    ui,
+                    egui::Id::unique("right_toggle_edit_pair"),
+                    tr(lang, "edit_pair_cb"),
+                    tr(lang, "edit_pair_tip"),
+                    &mut self.settings.preview_as_pair,
+                ) {
+                    self.save_settings();
+                    self.sync_preview_pair(ui.ctx());
                 }
                 ui.separator();
 
@@ -7036,32 +7360,17 @@ impl eframe::App for SecondLookApp {
             let mut hovered_hex: Option<String> = None;
             self.center_pane_rect = Some(ui.available_rect_before_wrap());
             self.loupe_frames.clear();
-            let split_target = if self.single_edit_split_wanted() {
-                1.0
-            } else {
-                0.0
-            };
+            let split_target = if self.preview_pair { 1.0 } else { 0.0 };
             if glass::perf_mode() {
-                self.edit_preview_t = split_target;
-                self.edit_preview_vel = 0.0;
+                self.edit_split_t = split_target;
+                self.edit_split_vel = 0.0;
             } else {
-                step_dd_spring(
-                    &mut self.edit_preview_t,
-                    &mut self.edit_preview_vel,
-                    split_target,
-                    260.0,
-                    25.0,
-                    dt,
-                );
+                step_dd_spring(&mut self.edit_split_t, &mut self.edit_split_vel, split_target, 260.0, 25.0, dt);
             }
-            if (self.edit_preview_t - split_target).abs() < 0.0005
-                && self.edit_preview_vel.abs() < 0.01
-            {
-                self.edit_preview_t = split_target;
-                self.edit_preview_vel = 0.0;
-            } else if (self.edit_preview_t - split_target).abs() > 0.0005
-                || self.edit_preview_vel.abs() > 0.01
-            {
+            if (self.edit_split_t - split_target).abs() < 0.0005 && self.edit_split_vel.abs() < 0.01 {
+                self.edit_split_t = split_target;
+                self.edit_split_vel = 0.0;
+            } else {
                 ctx.request_repaint();
             }
             let ev_tex_b = self.shot_b.as_ref().and_then(|b| self.ev_texture_for(b));
@@ -7074,11 +7383,25 @@ impl eframe::App for SecondLookApp {
                         ui.allocate_rect(full, Sense::hover());
                         let gap = 8.0;
                         let half_w = ((full.width() - gap) / 2.0).max(60.0);
-                        let r_a = Rect::from_min_size(full.min, Vec2::new(half_w, full.height()));
-                        let r_b = Rect::from_min_size(
-                            pos2(r_a.right() + gap, full.top()),
-                            Vec2::new((full.right() - r_a.right() - gap).max(60.0), full.height()),
-                        );
+                        let anim_t = if self.preview_pair { self.edit_split_t.clamp(0.0, 1.0) } else { 1.0 };
+                        let (r_a, r_b) = if self.preview_pair && anim_t < 0.999 {
+                            let e = smoothstep(anim_t);
+                            let left_w = (full.width() * (1.0 - e) + half_w * e).min(full.width()).max(40.0);
+                            let ra = Rect::from_min_max(
+                                full.min,
+                                pos2((full.left() + left_w).min(full.right()), full.bottom()),
+                            );
+                            let rx0 = (ra.right() + gap * e).min(full.right());
+                            let rb = Rect::from_min_max(pos2(rx0, full.top()), full.max);
+                            (ra, rb)
+                        } else {
+                            let ra = Rect::from_min_size(full.min, Vec2::new(half_w, full.height()));
+                            let rb = Rect::from_min_size(
+                                pos2(ra.right() + gap, full.top()),
+                                Vec2::new((full.right() - ra.right() - gap).max(60.0), full.height()),
+                            );
+                            (ra, rb)
+                        };
 
                         let (_, base_a) = fit_rect(r_a, tex_size(&a.texture), 1.0);
                         let (_, base_b) = fit_rect(r_b, tex_size(&b.texture), 1.0);
@@ -7152,24 +7475,28 @@ impl eframe::App for SecondLookApp {
                             scene_opt,
                             "chip_a_side",
                         );
-                        paint_chip_at(
-                            ui.painter(),
-                            r_b.min + Vec2::new(10.0, 10.0),
-                            &format!("B · {}", b.name),
-                            Some(SLOT_B_COLOR),
-                            1.0,
-                            scene_opt,
-                            "chip_b_side",
-                        );
-                        if let Some(pb) = self.preview_badge_text() {
-                            paint_chip_right(
+                        if !self.preview_pair || (anim_t > 0.02 && r_b.width() > 60.0) {
+                            paint_chip_at(
                                 ui.painter(),
-                                pos2(r_b.right() - 10.0, r_b.bottom() - 32.0),
-                                &pb,
-                                Some(accent()),
+                                r_b.min + Vec2::new(10.0, 10.0),
+                                &format!("B · {}", b.name),
+                                Some(SLOT_B_COLOR),
+                                anim_t,
                                 scene_opt,
-                                "chip_ev_side",
+                                "chip_b_side",
                             );
+                        }
+                        if !self.preview_pair || (anim_t > 0.5 && r_b.width() > 200.0) {
+                            if let Some(pb) = self.preview_badge_text() {
+                                paint_chip_right(
+                                    ui.painter(),
+                                    pos2(r_b.right() - 10.0, r_b.bottom() - 32.0),
+                                    &pb,
+                                    Some(accent()),
+                                    scene_opt,
+                                    "chip_ev_side",
+                                );
+                            }
                         }
                         if view_a.zoom > 1.02 {
                             paint_chip_at(
@@ -7495,157 +7822,77 @@ impl eframe::App for SecondLookApp {
                 },
                 (Some(a), _, _) => {
                     let peek_b = space_held && self.shot_b.is_some();
-                    let t_split = self.edit_preview_t.clamp(0.0, 1.0);
-                    let split_vis = t_split > 0.01;
-                    let left_shot = if split_vis {
-                        a
-                    } else if peek_b {
+                    let shown = if peek_b {
                         self.shot_b.as_ref().unwrap()
                     } else {
                         a
                     };
                     let full = ui.available_rect_before_wrap();
                     ui.allocate_rect(full, Sense::hover());
-
-                    let e = smoothstep(t_split);
-                    let half_w = ((full.width() - 8.0) / 2.0).max(60.0);
-                    let left_w = (full.width() * (1.0 - e) + half_w * e)
-                        .min(full.width())
-                        .max(40.0);
-                    let r_l = Rect::from_min_max(
-                        full.min,
-                        pos2((full.left() + left_w).min(full.right()), full.bottom()),
-                    );
-                    let rx0 = (r_l.right() + 8.0 * e).min(full.right());
-                    let r_r = Rect::from_min_max(pos2(rx0, full.top()), full.max);
-
-                    let (_, base_l) = fit_rect(r_l, tex_size(&left_shot.texture), 1.0);
-                    let resp_l = ui.interact(r_l, ui.scope_id().with("single_pane"), pane_sense);
-                    if split_vis && r_r.width() > 8.0 {
-                        let (_, base_r) = fit_rect(r_r, tex_size(&a.texture), 1.0);
-                        let resp_r = ui.interact(
-                            r_r,
-                            ui.scope_id().with("single_edit_right"),
-                            pane_sense,
-                        );
-                        let mut shared = view_a;
-                        shared.handle_input(ui, &resp_l, r_l, base_l, input_blocked_central);
-                        shared.handle_input(ui, &resp_r, r_r, base_r, input_blocked_central);
-                        view_a = shared;
-                    } else {
-                        view_a.handle_input(ui, &resp_l, r_l, base_l, input_blocked_central);
-                    }
-
-                    let draw_l = view_draw_rect(r_l, base_l, &view_a);
-                    let left_preview = if split_vis {
-                        None
-                    } else {
-                        self.ev_texture_for(left_shot)
-                    };
+                    let (_, base) = fit_rect(full, tex_size(&shown.texture), 1.0);
+                    let resp = ui.interact(full, ui.scope_id().with("single_pane"), pane_sense);
+                    view_a.handle_input(ui, &resp, full, base, input_blocked_central);
+                    let draw_rect = view_draw_rect(full, base, &view_a);
+                    let preview_tex = self.ev_texture_for(shown);
                     paint_shot(
                         ui,
-                        left_shot,
-                        draw_l,
+                        shown,
+                        draw_rect,
                         full_uv(),
-                        r_l,
+                        full,
                         loading_amount,
                         clip_hi_on,
                         clip_sh_on,
                         self.settings.pixel_zoom && view_a.zoom > 1.02,
-                        left_preview.as_ref(),
+                        preview_tex.as_ref(),
                     );
                     self.loupe_frames.push(LoupeFrame {
-                        tex: left_shot.texture.clone(),
-                        tex_near: left_shot.texture_nearest.clone(),
-                        draw_rect: draw_l,
+                        tex: preview_tex
+                            .clone()
+                            .unwrap_or_else(|| shown.texture.clone()),
+                        tex_near: self
+                            .ev_texture_nearest_for(shown)
+                            .unwrap_or_else(|| shown.texture_nearest.clone()),
+                        draw_rect,
                         uv: full_uv(),
-                        pane_rect: r_l,
-                        slot: if !split_vis && peek_b { 1 } else { 0 },
+                        pane_rect: full,
+                        slot: if peek_b { 1 } else { 0 },
                     });
-
-                    let mut layer1 = None;
-                    if split_vis && r_r.width() > 1.0 {
-                        let (_, base_r) = fit_rect(r_r, tex_size(&a.texture), 1.0);
-                        let draw_r = view_draw_rect(r_r, base_r, &view_a);
-                        let preview_r = self.ev_texture_for(a);
-                        paint_shot(
-                            ui,
-                            a,
-                            draw_r,
-                            full_uv(),
-                            r_r,
-                            loading_amount,
-                            clip_hi_on,
-                            clip_sh_on,
-                            self.settings.pixel_zoom && view_a.zoom > 1.02,
-                            preview_r.as_ref(),
-                        );
-                        layer1 = a.glass_blur.clone().map(|tex| glass::GlassLayer {
-                            tex,
-                            draw_rect: draw_r,
-                            uv: full_uv(),
-                            visible: draw_r.intersect(r_r),
-                        });
-                        let (rl, rn) = self.loupe_pair(a);
-                        self.loupe_frames.push(LoupeFrame {
-                            tex: rl,
-                            tex_near: rn,
-                            draw_rect: draw_r,
-                            uv: full_uv(),
-                            pane_rect: r_r,
-                            slot: 0,
-                        });
-                    }
 
                     let scene = glass::GlassScene {
                         base_bg: panel_bg,
-                        layer0: left_shot.glass_blur.clone().map(|tex| glass::GlassLayer {
+                        layer0: shown.glass_blur.clone().map(|tex| glass::GlassLayer {
                             tex,
-                            draw_rect: draw_l,
+                            draw_rect,
                             uv: full_uv(),
-                            visible: draw_l.intersect(r_l),
+                            visible: draw_rect.intersect(full),
                         }),
-                        layer1,
+                        layer1: None,
                         chips: [None, None],
                     };
-                    let scene_opt = if scene.layer0.is_some() || scene.layer1.is_some() {
-                        Some(&scene)
-                    } else {
-                        None
-                    };
-                    let (badge_text, badge_color) = if !split_vis && peek_b {
+                    let scene_opt = if scene.layer0.is_some() { Some(&scene) } else { None };
+                    let (badge_text, badge_color) = if peek_b {
                         (
-                            trf(lang, "peek_b_fmt", &[("name", &left_shot.name)]),
+                            trf(lang, "peek_b_fmt", &[("name", &shown.name)]),
                             SLOT_B_COLOR,
                         )
                     } else {
-                        (format!("A · {}", a.name), SLOT_A_COLOR)
+                        (format!("A · {}", shown.name), SLOT_A_COLOR)
                     };
                     paint_chip_at(
                         ui.painter(),
-                        r_l.min + Vec2::new(10.0, 10.0),
+                        full.min + Vec2::new(10.0, 10.0),
                         &badge_text,
                         Some(badge_color),
                         1.0,
                         scene_opt,
                         "chip_single_badge",
                     );
-                    if split_vis && r_r.width() > 80.0 {
-                        paint_chip_at(
-                            ui.painter(),
-                            r_r.min + Vec2::new(10.0, 10.0),
-                            tr(lang, "chip_edit_preview"),
-                            Some(accent()),
-                            t_split,
-                            scene_opt,
-                            "chip_edit_preview",
-                        );
-                    }
-                    if split_vis && t_split > 0.5 && r_r.width() > 200.0 {
+                    if peek_b || !self.adjusts_shot_b() {
                         if let Some(pb) = self.preview_badge_text() {
                             paint_chip_right(
                                 ui.painter(),
-                                pos2(r_r.right() - 10.0, r_r.bottom() - 32.0),
+                                pos2(full.right() - 10.0, full.bottom() - 32.0),
                                 &pb,
                                 Some(accent()),
                                 scene_opt,
@@ -7656,7 +7903,7 @@ impl eframe::App for SecondLookApp {
                     if view_a.zoom > 1.02 {
                         paint_chip_at(
                             ui.painter(),
-                            pos2(r_l.left() + 10.0, r_l.bottom() - 32.0),
+                            pos2(full.left() + 10.0, full.bottom() - 32.0),
                             &format!("{:.0}%", view_a.zoom * 100.0),
                             None,
                             1.0,
@@ -7667,12 +7914,12 @@ impl eframe::App for SecondLookApp {
                     if self.settings.color_probe && !self.loupe_on && loading_amount < 0.01 {
                         hovered_hex = paint_color_probe(
                             ui,
-                            r_l,
-                            draw_l,
+                            full,
+                            draw_rect,
                             full_uv(),
                             pointer_pos,
-                            left_shot,
-                            if !split_vis && peek_b { "B" } else { "A" },
+                            shown,
+                            if peek_b { "B" } else { "A" },
                             None,
                             scene_opt,
                         );
@@ -7744,7 +7991,7 @@ impl eframe::App for SecondLookApp {
         self.paint_settings(root_ui, &ctx, center_scene.as_ref());
         self.paint_settings_morph_button(root_ui, center_scene.as_ref(), self.settings.language);
         self.prev_center_scene = center_scene.clone();
-        if self.ev_in_flight {
+        if self.ev_in_flight || self.pair_prev_busy {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
         if self.loading > 0

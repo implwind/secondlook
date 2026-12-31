@@ -43,6 +43,9 @@ pub struct GlassParams {
     pub vibrance: f32,
     pub brightness: f32,
     pub contrast: f32,
+    pub adaptive_brightness: bool,
+    pub adaptive_strength: f32,
+    pub adaptive_target_luma: f32,
     pub rim_alpha: f32,
     pub highlight: f32,
     pub highlight_offset: f32,
@@ -94,6 +97,9 @@ impl Default for GlassParams {
             vibrance: 2.0,
             brightness: 1.31,
             contrast: 1.44,
+            adaptive_brightness: true,
+            adaptive_strength: 0.85,
+            adaptive_target_luma: 0.36,
             rim_alpha: 0.14,
             highlight: 0.13,
             highlight_offset: 3.2,
@@ -146,6 +152,8 @@ impl GlassParams {
     pub fn sanitize(&mut self) {
         self.radius = self.radius.clamp(0.0, 40.0).round();
         self.refraction = self.refraction.clamp(0.0, 20.0);
+        self.adaptive_strength = self.adaptive_strength.clamp(0.0, 1.0);
+        self.adaptive_target_luma = self.adaptive_target_luma.clamp(0.15, 0.8);
     }
 
     fn set_kv(&mut self, key: &str, v: &str) {
@@ -197,6 +205,13 @@ impl GlassParams {
             "vibrance" => fset!(vibrance, 0.0, 2.0),
             "brightness" => fset!(brightness, 0.2, 1.8),
             "contrast" => fset!(contrast, 0.2, 2.0),
+            "adaptive_brightness" => {
+                if let Some(b) = parse_bool(v) {
+                    self.adaptive_brightness = b;
+                }
+            }
+            "adaptive_strength" => fset!(adaptive_strength, 0.0, 1.0),
+            "adaptive_target_luma" => fset!(adaptive_target_luma, 0.15, 0.8),
             "rim_alpha" => fset!(rim_alpha, 0.0, 1.0),
             "highlight" => fset!(highlight, 0.0, 1.5),
             "highlight_offset" => fset!(highlight_offset, 0.0, 15.0),
@@ -267,6 +282,9 @@ impl GlassParams {
         let _ = writeln!(s, "glass_vibrance = {}", self.vibrance);
         let _ = writeln!(s, "glass_brightness = {}", self.brightness);
         let _ = writeln!(s, "glass_contrast = {}", self.contrast);
+        let _ = writeln!(s, "glass_adaptive_brightness = {}", self.adaptive_brightness);
+        let _ = writeln!(s, "glass_adaptive_strength = {}", self.adaptive_strength);
+        let _ = writeln!(s, "glass_adaptive_target_luma = {}", self.adaptive_target_luma);
         let _ = writeln!(s, "glass_rim_alpha = {}", self.rim_alpha);
         let _ = writeln!(s, "glass_highlight = {}", self.highlight);
         let _ = writeln!(s, "glass_highlight_offset = {}", self.highlight_offset);
@@ -309,6 +327,7 @@ pub struct AppSettings {
     pub sync_zoom: bool,
     pub pixel_zoom: bool,
     pub loupe_pixel: bool,
+    pub preview_as_pair: bool,
     pub accent_color: [u8; 3],
     pub glass: GlassParams,
 }
@@ -322,6 +341,7 @@ impl Default for AppSettings {
             sync_zoom: true,
             pixel_zoom: true,
             loupe_pixel: false,
+            preview_as_pair: true,
             accent_color: [0xcd, 0xbd, 0xf0],
             glass: GlassParams::default(),
         }
@@ -399,6 +419,11 @@ impl AppSettings {
                         out.loupe_pixel = b;
                     }
                 }
+                "preview_as_pair" => {
+                    if let Some(b) = parse_bool(v) {
+                        out.preview_as_pair = b;
+                    }
+                }
                 "accent_color" => {
                     if let Some(rgb) = parse_hex_color(v) {
                         out.accent_color = rgb;
@@ -418,13 +443,14 @@ impl AppSettings {
     pub fn save(&self) -> io::Result<()> {
         fs::create_dir_all(config_dir())?;
         let mut text = format!(
-            "# secondlook settings\nlanguage = \"{}\"\nbeautiful_animations = {}\ncolor_probe = {}\nsync_zoom = {}\npixel_zoom = {}\nloupe_pixel = {}\naccent_color = \"#{:02x}{:02x}{:02x}\"\n",
+            "# secondlook settings\nlanguage = \"{}\"\nbeautiful_animations = {}\ncolor_probe = {}\nsync_zoom = {}\npixel_zoom = {}\nloupe_pixel = {}\npreview_as_pair = {}\naccent_color = \"#{:02x}{:02x}{:02x}\"\n",
             self.language.code(),
             self.beautiful_animations,
             self.color_probe,
             self.sync_zoom,
             self.pixel_zoom,
             self.loupe_pixel,
+            self.preview_as_pair,
             self.accent_color[0],
             self.accent_color[1],
             self.accent_color[2]

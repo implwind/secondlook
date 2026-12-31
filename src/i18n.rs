@@ -692,6 +692,9 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
             "Config file: {path}",
         ),
 
+        "edit_pair_cb" => pick(lang, "Правки как кадр B", "Edits as frame B"),
+        "edit_pair_tip" => pick(lang, "При включении изменение ползунков на одном кадре (или при выключенном сравнении) добавляет справа изменённую копию как полноценный кадр B для сравнения: с метриками A/B, карточками внизу и режимами сравнения. При выключении правки применяются прямо к одному кадру без добавления второго.", "When enabled, moving adjustment sliders on a single frame (or with comparison off) adds the edited copy on the right as a full comparison frame B: with A/B metrics, bottom cards and compare views. When off, adjustments apply directly to the single frame without adding a second one."),
+        "edited_suffix" => pick(lang, "правки", "edited"),
         "pixel_zoom_cb" => pick(lang, "Без сглаживания при зуме", "Pixelated zoom (no smoothing)"),
         "loupe_pixel_cb" => pick(lang, "Без сглаживания", "No smoothing"),
         "pixel_zoom_tip" => pick(
@@ -913,6 +916,12 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
             "Контраст фона под стеклом до наложения тонировки (1.0 — без изменения).",
             "Contrast of the backdrop under glass before tint is applied (1.0 = unchanged).",
         ),
+        "g_adaptive_cb" => pick(lang, "Адаптивная яркость стекла", "Adaptive glass brightness"),
+        "g_adaptive_tip" => pick(lang, "Равномерно затемняет всю поверхность стекла, когда средний фон под ним слишком яркий, чтобы белый текст был читаемым (без пятен). Тёмный фон не меняется.", "Evenly darkens the entire glass surface when average backdrop brightness exceeds the threshold so white text stays readable (no blotches). Dark backgrounds are left unchanged."),
+        "g_adaptive_strength" => pick(lang, "Сила адаптации", "Adaptation strength"),
+        "g_adaptive_strength_tip" => pick(lang, "Насколько сильно стекло темнеет на ярких участках. 0 — эффект выключен.", "How strongly glass darkens over bright areas. 0 turns the effect off."),
+        "g_adaptive_target_luma" => pick(lang, "Порог яркости", "Brightness threshold"),
+        "g_adaptive_target_luma_tip" => pick(lang, "Максимальная яркость фона под стеклом: выше этого порога стекло начинает затемняться для читаемости белого текста.", "Maximum backdrop luminance behind glass above which it darkens for white text readability."),
         "sec_widgets" => pick(lang, "Элементы", "Elements"),
         "sec_common" => pick(lang, "Общее стекло", "General glass"),
         "sec_physics" => pick(lang, "Физика", "Physics"),
