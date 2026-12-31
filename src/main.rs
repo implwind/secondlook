@@ -954,6 +954,7 @@ struct SecondLookApp {
     pair_prev_req_id: u64,
     pair_prev_done_key: [i32; 5],
     preview_pair_idle_since: Option<Instant>,
+    preview_pair_closing: bool,
     edit_split_t: f32,
     edit_split_vel: f32,
     export_busy: bool,
@@ -1944,6 +1945,7 @@ impl SecondLookApp {
             pair_prev_req_id: 0,
             pair_prev_done_key: [i32::MIN; 5],
             preview_pair_idle_since: None,
+            preview_pair_closing: false,
             edit_split_t: 0.0,
             edit_split_vel: 0.0,
             export_busy: false,
@@ -2603,10 +2605,13 @@ impl SecondLookApp {
         }
         self.preview_pair = false;
         self.preview_pair_in_a = false;
+        self.preview_pair_closing = false;
         self.compare_mode = false;
         self.diff_cache = None;
         self.pair_prev_req_id = self.pair_prev_req_id.wrapping_add(1);
         self.preview_pair_idle_since = None;
+        self.edit_split_t = 0.0;
+        self.edit_split_vel = 0.0;
     }
 
     fn spawn_preview_pair(&mut self, ctx: &egui::Context) {
@@ -2636,6 +2641,7 @@ impl SecondLookApp {
         self.view_b = self.view_a;
         self.edit_split_t = 0.0;
         self.edit_split_vel = 0.0;
+        self.preview_pair_closing = false;
         b.name = format!("{} ({})", a.name, tr(lang, "edited_suffix"));
         self.shot_b = Some(b);
         self.preview_pair = true;
@@ -2679,16 +2685,25 @@ impl SecondLookApp {
                 return;
             }
 
+            if self.preview_pair_closing
+                && !params_active
+                && self.edit_split_t <= 0.004
+                && self.edit_split_vel.abs() < 0.05
+            {
+                self.teardown_preview_pair();
+                return;
+            }
+
             if params_active || pointer_down {
                 self.preview_pair_idle_since = None;
+                self.preview_pair_closing = false;
             } else {
                 let now = Instant::now();
                 let since = *self.preview_pair_idle_since.get_or_insert(now);
-                if now.duration_since(since) >= IDLE_DELAY {
-                    self.teardown_preview_pair();
-                } else {
-                    ctx.request_repaint_after(Duration::from_millis(50));
+                if now.duration_since(since) >= IDLE_DELAY || self.preview_pair_closing {
+                    self.preview_pair_closing = true;
                 }
+                ctx.request_repaint_after(Duration::from_millis(50));
             }
             return;
         }
@@ -4245,7 +4260,7 @@ impl SecondLookApp {
         lang: Language,
         scene: Option<&glass::GlassScene>,
     ) {
-        if !self.compare_mode || self.shot_a.is_none() || self.shot_b.is_none() {
+        if !self.compare_mode || self.shot_a.is_none() || self.shot_b.is_none() || (self.preview_pair && self.edit_split_t < 0.6) {
             return;
         }
 
@@ -7274,6 +7289,75 @@ impl eframe::App for SecondLookApp {
 
         if self.compare_mode {
             if let (Some(a), Some(b)) = (&self.shot_a, &self.shot_b) {
+                'bottom: {
+                if self.preview_pair && !self.bottom_panel_collapsed {
+                    let open_h = 264.0 * smoothstep(self.edit_split_t.clamp(0.0, 1.0));
+                    egui::Panel::bottom("compare_bottom_edit_pair")
+                        .resizable(false)
+                        .exact_size(open_h)
+                        .show(root_ui, |ui| {
+                            let inner = ui.available_rect_before_wrap();
+                            let tab_text = tr(lang, "bottom_tab");
+                            let tab_w = painter_tab_width(ui, tab_text);
+                            self.bottom_tab_home_rect = Some(Rect::from_center_size(
+                                pos2(inner.center().x, inner.top() + 16.0),
+                                Vec2::new(tab_w, 24.0),
+                            ));
+                            if open_h > 0.5 {
+                                let full_inner = Rect::from_min_max(
+                                    pos2(inner.left(), inner.bottom() - 264.0),
+                                    pos2(inner.right(), inner.bottom()),
+                                );
+                                let gap = 8.0;
+                                let mid_w = (inner.width() * 0.25).clamp(270.0, 330.0);
+                                let card_w = ((inner.width() - mid_w - gap * 2.0) / 2.0).max(140.0);
+                                let card_top = full_inner.top() + 32.0;
+                                let card_bottom = full_inner.bottom() - 3.0;
+
+                                let rect_a = Rect::from_min_max(
+                                    pos2(inner.left(), card_top),
+                                    pos2(inner.left() + card_w, card_bottom),
+                                );
+                                let rect_mid = Rect::from_min_max(
+                                    pos2(rect_a.right() + gap, card_top),
+                                    pos2(rect_a.right() + gap + mid_w, card_bottom),
+                                );
+                                let rect_b = Rect::from_min_max(
+                                    pos2(rect_mid.right() + gap, card_top),
+                                    pos2(inner.right(), card_bottom),
+                                );
+
+                                ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                                    ui.set_clip_rect(inner);
+                                    draw_analysis_card(
+                                        ui,
+                                        rect_a,
+                                        "A",
+                                        SLOT_A_COLOR,
+                                        &a.name,
+                                        a.original_size,
+                                        &a.feedback,
+                                        lang,
+                                        self.prev_center_scene.as_ref(),
+                                    );
+                                    draw_delta_panel(ui, rect_mid, &a.feedback, &b.feedback, lang, self.prev_center_scene.as_ref());
+                                    draw_analysis_card(
+                                        ui,
+                                        rect_b,
+                                        "B",
+                                        SLOT_B_COLOR,
+                                        &b.name,
+                                        b.original_size,
+                                        &b.feedback,
+                                        lang,
+                                        self.prev_center_scene.as_ref(),
+                                    );
+                                });
+                            }
+                        });
+                    self.bottom_panel_collapsed = false;
+                    break 'bottom;
+                }
                 let mut is_expanded = !self.bottom_panel_collapsed;
                 let collapsed_panel = egui::Panel::bottom("compare_bottom_collapsed")
                     .resizable(false)
@@ -7345,6 +7429,7 @@ impl eframe::App for SecondLookApp {
                     },
                 );
                 self.bottom_panel_collapsed = !is_expanded;
+                }
             }
         }
 
@@ -7360,7 +7445,7 @@ impl eframe::App for SecondLookApp {
             let mut hovered_hex: Option<String> = None;
             self.center_pane_rect = Some(ui.available_rect_before_wrap());
             self.loupe_frames.clear();
-            let split_target = if self.preview_pair { 1.0 } else { 0.0 };
+            let split_target = if self.preview_pair && !self.preview_pair_closing { 1.0 } else { 0.0 };
             if glass::perf_mode() {
                 self.edit_split_t = split_target;
                 self.edit_split_vel = 0.0;
@@ -7475,12 +7560,17 @@ impl eframe::App for SecondLookApp {
                             scene_opt,
                             "chip_a_side",
                         );
-                        if !self.preview_pair || (anim_t > 0.02 && r_b.width() > 60.0) {
+                        if !self.preview_pair || anim_t > 0.02 {
+                            let b_chip_label = if self.preview_pair {
+                                tr(lang, "chip_edit_preview").to_string()
+                            } else {
+                                format!("B · {}", b.name)
+                            };
                             paint_chip_at(
                                 ui.painter(),
                                 r_b.min + Vec2::new(10.0, 10.0),
-                                &format!("B · {}", b.name),
-                                Some(SLOT_B_COLOR),
+                                &b_chip_label,
+                                Some(accent()),
                                 anim_t,
                                 scene_opt,
                                 "chip_b_side",
