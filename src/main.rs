@@ -156,6 +156,13 @@ struct EvResp {
     clip: analysis::ClipMasks,
 }
 
+struct LevelDone {
+    source_path: PathBuf,
+    new_deg: f32,
+    rgba: RgbaImage,
+    full: Option<(HiBuf, CpuMipChain)>,
+}
+
 struct FullEvMsg {
     req_id: u64,
     base_tex_id: egui::TextureId,
@@ -289,6 +296,7 @@ fn rgb16_vec_to_rgba16(w: u32, h: u32, rgb: &[u16], al: &[u16]) -> Vec<u16> {
 
 fn hi_to_dynamic(hi: raw_support::HiImage, params: &PreviewParams) -> (DynamicImage, u16) {
     use raw_support::HiImage;
+    let src_bits = hi.bit_depth();
     match hi {
         HiImage::Rgb8 { w, h, data } => {
             let mut rgba = Vec::with_capacity(data.len() / 3 * 4);
@@ -300,20 +308,20 @@ fn hi_to_dynamic(hi: raw_support::HiImage, params: &PreviewParams) -> (DynamicIm
             if preview_params_active(params) {
                 img = apply_preview_rgba(&img, params);
             }
-            (DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(img).to_rgb8()), 8)
+            (DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(img).to_rgb8()), src_bits)
         }
         HiImage::Rgba8 { w, h, data } => {
             let mut img = RgbaImage::from_raw(w, h, data).unwrap_or_else(|| RgbaImage::new(w, h));
             if preview_params_active(params) {
                 img = apply_preview_rgba(&img, params);
             }
-            (DynamicImage::ImageRgba8(img), 8)
+            (DynamicImage::ImageRgba8(img), src_bits)
         }
         HiImage::Rgb16 { w, h, data } => {
             let out = if preview_params_active(params) { apply_preview_rgb16(&data, params) } else { data };
             let buf = image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::from_raw(w, h, out)
                 .unwrap_or_else(|| image::ImageBuffer::new(w, h));
-            (DynamicImage::ImageRgb16(buf), 16)
+            (DynamicImage::ImageRgb16(buf), src_bits)
         }
         HiImage::Rgba16 { w, h, data } => {
             let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
@@ -326,13 +334,13 @@ fn hi_to_dynamic(hi: raw_support::HiImage, params: &PreviewParams) -> (DynamicIm
             let rgba = rgb16_vec_to_rgba16(w, h, &out, &al);
             let buf = image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::from_raw(w, h, rgba)
                 .unwrap_or_else(|| image::ImageBuffer::new(w, h));
-            (DynamicImage::ImageRgba16(buf), 16)
+            (DynamicImage::ImageRgba16(buf), src_bits)
         }
     }
 }
 
 fn save_tiff(dyn_img: DynamicImage, path: &Path) -> Result<(), String> {
-    use tiff::encoder::colortype::{RGBA16, RGB16, RGB8, RGBA8};
+    use tiff::encoder::colortype::{RGB16, RGB8};
     use tiff::tags::{ExtraSamples, Tag};
     let file = std::fs::File::create(path).map_err(|e| format!("TIFF: {e}"))?;
     let writer = std::io::BufWriter::new(file);
@@ -351,7 +359,7 @@ fn save_tiff(dyn_img: DynamicImage, path: &Path) -> Result<(), String> {
         }
         DynamicImage::ImageRgba16(buf) => {
             let (w, h) = (buf.width(), buf.height());
-            let mut im = enc.new_image::<RGBA16>(w, h).map_err(|e| format!("TIFF: {e}"))?;
+            let mut im = enc.new_image::<RGB16>(w, h).map_err(|e| format!("TIFF: {e}"))?;
             im.extra_samples(&[ExtraSamples::UnassociatedAlpha]).map_err(|e| format!("TIFF alpha: {e}"))?;
             if let Some(ic) = icc.as_deref() {
                 im.encoder().write_tag(Tag::IccProfile, ic).map_err(|e| format!("TIFF icc: {e}"))?;
@@ -360,7 +368,7 @@ fn save_tiff(dyn_img: DynamicImage, path: &Path) -> Result<(), String> {
         }
         DynamicImage::ImageRgba8(buf) => {
             let (w, h) = (buf.width(), buf.height());
-            let mut im = enc.new_image::<RGBA8>(w, h).map_err(|e| format!("TIFF: {e}"))?;
+            let mut im = enc.new_image::<RGB8>(w, h).map_err(|e| format!("TIFF: {e}"))?;
             im.extra_samples(&[ExtraSamples::UnassociatedAlpha]).map_err(|e| format!("TIFF alpha: {e}"))?;
             if let Some(ic) = icc.as_deref() {
                 im.encoder().write_tag(Tag::IccProfile, ic).map_err(|e| format!("TIFF icc: {e}"))?;
@@ -1260,6 +1268,11 @@ struct SecondLookApp {
     tiff_busy: bool,
     ev_preview: Option<EvPreview>,
     ev_gen: u64,
+    apply_target: Option<[f32; 5]>,
+    apply_vel: [f32; 5],
+    level_tx: Sender<LevelDone>,
+    level_rx: Receiver<LevelDone>,
+    minimap_rect: Option<Rect>,
     ev_in_flight: bool,
     ev_tx: Sender<EvResp>,
     ev_rx: Receiver<EvResp>,
@@ -1324,6 +1337,52 @@ fn view_draw_rect(pane: Rect, base_size: Vec2, view: &ViewTransform) -> Rect {
 fn tex_size(tex: &TextureHandle) -> Vec2 {
     Vec2::new(tex.resolution()[0] as f32, tex.resolution()[1] as f32)
 }
+
+fn paint_minimap_widget(ui_root: &mut egui::Ui, pane: Rect, base: Vec2, view: &mut ViewTransform, tex_id: egui::TextureId) -> Option<Rect> {
+        if view.zoom <= 1.05 || pane.width() < 260.0 || pane.height() < 220.0 {
+            return None;
+        }
+        let sc = (165.0 / base.x.max(1.0)).min(108.0 / base.y.max(1.0));
+        let (iw, ih) = (base.x * sc, base.y * sc);
+        let card = Rect::from_min_size(pos2(pane.left() + 14.0, pane.bottom() - ih - 64.0), vec2(iw + 12.0, ih + 12.0));
+        let inner = card.shrink(6.0);
+        let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("minimap_fg_layer"));
+        ui_root.scope_builder(egui::UiBuilder::new().layer_id(layer).max_rect(pane), |ui| {
+            ui.set_clip_rect(pane);
+            let resp = ui.interact(card, egui::Id::unique("minimap_box"), Sense::click_and_drag());
+            if glass::is_enabled() {
+                glass::paint(ui.painter(), card, None, egui::Id::unique("minimap_glass"), 1.0);
+            } else {
+                ui.painter().rect_filled(card, 8.0, Color32::from_rgba_unmultiplied(18, 19, 23, 230));
+                ui.painter().rect_stroke(card, 8.0, Stroke::new(1.0, Color32::from_white_alpha(45)), egui::StrokeKind::Inside);
+            }
+            ui.painter().image(tex_id, inner, full_uv(), Color32::WHITE);
+            let dr = view_draw_rect(pane, base, view);
+            let u0 = ((pane.left() - dr.left()) / dr.width().max(1.0)).clamp(0.0, 1.0);
+            let v0 = ((pane.top() - dr.top()) / dr.height().max(1.0)).clamp(0.0, 1.0);
+            let u1 = ((pane.right() - dr.left()) / dr.width().max(1.0)).clamp(0.0, 1.0);
+            let v1 = ((pane.bottom() - dr.top()) / dr.height().max(1.0)).clamp(0.0, 1.0);
+            let vp = Rect::from_min_max(
+                pos2(inner.left() + u0 * inner.width(), inner.top() + v0 * inner.height()),
+                pos2(inner.left() + u1 * inner.width(), inner.top() + v1 * inner.height()),
+            );
+            ui.painter().rect_filled(vp, 0.0, accent().gamma_multiply(0.18));
+            ui.painter().rect_stroke(vp, 2.0, Stroke::new(2.0, accent()), egui::StrokeKind::Inside);
+            if resp.dragged() || resp.clicked() {
+                if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+                    let u = ((p.x - inner.left()) / inner.width().max(1.0)).clamp(0.0, 1.0);
+                    let v = ((p.y - inner.top()) / inner.height().max(1.0)).clamp(0.0, 1.0);
+                    view.pan = vec2((0.5 - u) * base.x * view.zoom, (0.5 - v) * base.y * view.zoom);
+                    let mp = ((base * view.zoom - pane.size()) * 0.5 + Vec2::splat(48.0)).max(Vec2::ZERO);
+                    view.pan.x = view.pan.x.clamp(-mp.x, mp.x);
+                    view.pan.y = view.pan.y.clamp(-mp.y, mp.y);
+                    ui.ctx().request_repaint();
+                }
+            }
+        });
+    Some(card)
+}
+
 
 fn paint_shot(
     ui: &egui::Ui,
@@ -2183,6 +2242,7 @@ impl SecondLookApp {
         });
         let (tx, rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
+        let (level_tx, level_rx) = mpsc::channel();
         let (pair_prev_tx, pair_prev_rx) = mpsc::channel();
         let (full_ev_tx, full_ev_rx) = mpsc::channel();
         let (diff_full_tx, diff_full_rx) = mpsc::channel();
@@ -2321,6 +2381,11 @@ impl SecondLookApp {
             tiff_busy: false,
             ev_preview: None,
             ev_gen: 0,
+            apply_target: None,
+            apply_vel: [0.0; 5],
+            level_tx,
+            level_rx,
+            minimap_rect: None,
             ev_in_flight: false,
             ev_tx,
             ev_rx,
@@ -2632,6 +2697,8 @@ impl SecondLookApp {
 
     fn reset_adjustments(&mut self) {
         self.preview_vals = [0.0, 0.0, 100.0, 100.0, 100.0];
+        self.apply_target = None;
+        self.apply_vel = [0.0; 5];
         self.preview_pair_opt_out = false;
         self.preview_pair_idle_since = None;
         self.ev_preview = None;
@@ -3932,7 +3999,7 @@ impl SecondLookApp {
         let pane_rect = self.center_pane_rect.unwrap_or_else(|| ctx.content_rect());
         let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
         let over_dock = pointer_pos
-            .map(|p| self.dock_ui_rects.iter().any(|r| r.contains(p)))
+            .map(|p| self.dock_ui_rects.iter().any(|r| r.contains(p)) || self.minimap_rect.map(|r| r.contains(p)).unwrap_or(false))
             .unwrap_or(false);
         let want_visible = self.loupe_on
             && !self.settings_open
@@ -4182,6 +4249,111 @@ impl SecondLookApp {
                 self.loupe_last_rgb = self.edit_preview_rgba_for(sh).map(|m| sample_rgba_nearest(m, u0, v0)).unwrap_or_else(|| sample_shot_rgb(sh, u0, v0, hi.as_deref()));
             }
         }
+    }
+
+    fn step_apply_suggestions(&mut self, ctx: &egui::Context) {
+        let Some(tgt) = self.apply_target else { return; };
+        if ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary)) {
+            self.apply_target = None;
+            return;
+        }
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.04);
+        let kinds = [AdjustKind::Ev, AdjustKind::Wb, AdjustKind::Vibrance, AdjustKind::Sat, AdjustKind::Contrast];
+        let mut done = true;
+        for k in 0..5 {
+            let (lo, hi) = adjust_range(kinds[k]);
+            let acc = (tgt[k] - self.preview_vals[k]) * 260.0 - self.apply_vel[k] * 28.0;
+            self.apply_vel[k] += acc * dt;
+            self.preview_vals[k] = (self.preview_vals[k] + self.apply_vel[k] * dt).max(lo).min(hi);
+            if (self.preview_vals[k] - tgt[k]).abs() > 0.02 || self.apply_vel[k].abs() > 0.05 {
+                done = false;
+            }
+        }
+        if done || glass::perf_mode() {
+            self.preview_vals = tgt;
+            self.apply_target = None;
+            self.apply_vel = [0.0; 5];
+        }
+        self.preview_pair_opt_out = false;
+        ctx.request_repaint();
+    }
+
+    fn copy_current_frame_to_clipboard(&mut self) {
+        let Some(shot) = self.adjust_target_shot() else { return; };
+        let mut img = shot.rgba.clone();
+        let p = preview_from_vals(&self.preview_vals);
+        if preview_params_active(&p) {
+            img = apply_preview_rgba(&img, &p);
+        }
+        match clipboard_img::copy_rgba_to_clipboard(&img) {
+            Ok(()) => self.status = AppStatus::FrameCopied,
+            Err(e) => self.status = AppStatus::FrameCopyErr(e),
+        }
+    }
+
+    fn request_straighten(&mut self, new_deg: f32) {
+        let Some(shot) = self.adjust_target_shot() else { return; };
+        let delta = new_deg - shot.straighten_deg;
+        if delta.abs() < 0.01 {
+            return;
+        }
+        let rgba = shot.rgba.clone();
+        let source_path = shot.source_path.clone();
+        let max_tex = self.max_tex_side;
+        let full_hi = if cfg!(feature = "pro") { shot.full_hi.clone() } else { None };
+        let tx = self.level_tx.clone();
+        thread::spawn(move || {
+            let rot = horizon::rotate_rgba_crop(&rgba, delta);
+            let full = full_hi.map(|hi| {
+                let rh = horizon::rotate_hi(&hi, delta);
+                let mips = CpuMipChain::from_rgb16(&rh.rgb, rh.w, rh.h, max_tex, true);
+                (rh, mips)
+            });
+            let _ = tx.send(LevelDone { source_path, new_deg, rgba: rot, full });
+        });
+        logging::log(&format!("straighten requested: target_deg={new_deg:.2} delta={delta:.2}"));
+    }
+
+    fn poll_level_results(&mut self, ctx: &egui::Context) {
+        let mut items = Vec::new();
+        while let Ok(msg) = self.level_rx.try_recv() {
+            items.push(msg);
+        }
+        if items.is_empty() {
+            return;
+        }
+        let rs_opt = self.render_state.clone();
+        for msg in items {
+            let LevelDone { source_path, new_deg, rgba, mut full } = msg;
+            for s in self.shot_a.iter_mut().chain(self.shot_b.iter_mut()) {
+                if s.source_path != source_path {
+                    continue;
+                }
+                let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+                let ci = ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw());
+                s.texture = ctx.load_texture("secondlook_leveled", ci.clone(), TextureOptions::LINEAR);
+                s.texture_nearest = ctx.load_texture("secondlook_leveled near", ci, TextureOptions::NEAREST);
+                s.feedback = Feedback::from_rgba(&rgba);
+                let cm = analysis::build_clip_masks(&rgba);
+                s.clip_sh = ctx.load_texture("sl_lev_sh", ColorImage::from_rgba_unmultiplied([cm.shadow.width() as usize, cm.shadow.height() as usize], cm.shadow.as_raw()), TextureOptions::LINEAR);
+                s.clip_hi = ctx.load_texture("sl_lev_hi", ColorImage::from_rgba_unmultiplied([cm.highlight.width() as usize, cm.highlight.height() as usize], cm.highlight.as_raw()), TextureOptions::LINEAR);
+                s.rgba = rgba.clone();
+                s.straighten_deg = new_deg;
+                if let (Some(rs), Some((hi, mips))) = (&rs_opt, full.take()) {
+                    if let Some(nt) = NativeTex::from_mips(rs, &mips) {
+                        s.full_hi = Some(Arc::new(hi));
+                        s.full_tex = Some(Arc::new(nt));
+                    }
+                }
+            }
+        }
+        self.ev_preview = None;
+        self.full_ev_tex = None;
+        self.diff_cache = None;
+        self.diff_full_tex = None;
+        self.pair_prev_full_key = [i32::MIN; 5];
+        self.ev_gen = self.ev_gen.wrapping_add(1);
+        ctx.request_repaint();
     }
 
     fn paint_tool_dock(
@@ -5571,12 +5743,15 @@ impl SecondLookApp {
         let desc_h_mode = desc_wrapped_height(root_ui, lang_now, side_inner_w - 16.0, 11.5);
         let mut body_h = [0.0f32; 5];
         body_h[0] = 36.0;
-        body_h[1] = 38.0 + 8.0 + desc_h_mode + if cfg!(feature = "pro") {
-            10.0 + 34.0 + 92.0
+        let pro_hint_h = if cfg!(feature = "pro") {
+            root_ui.painter().layout(tr(lang_now, "pro_perf_hint").to_string(), FontId::proportional(11.0), MUTED, (side_inner_w - 16.0).max(40.0)).size().y.ceil() + 6.0
+        } else { 0.0 };
+        body_h[1] = if cfg!(feature = "pro") {
+            pro_hint_h + 136.0
                 + if self.settings.pro_style.sw_new_view { 104.0 } else { 0.0 }
                 + if self.settings.pro_style.sl_new_view { 104.0 } else { 0.0 }
         } else {
-            0.0
+            38.0 + 8.0 + desc_h_mode
         };
 
         let ctx_note = self.note.as_ref().filter(|n| {
@@ -5599,6 +5774,9 @@ impl SecondLookApp {
         let glass_flag_early = self.settings.glass.enabled && !perf;
         if glass_flag_early {
             full_hs[2] = area.height().max(300.0);
+        } else if cfg!(feature = "pro") {
+            let picker_extra = self.accent_picker.anim * color_picker::body_full_height(false);
+            full_hs[2] = (145.0 + picker_extra).min(area.height()).max(120.0);
         } else {
             let comp_inner_w = (compact_w - 44.0).min(440.0).max(120.0);
             let hint_txt = if cfg!(feature = "pro") { tr(lang_now, "pro_perf_hint") } else if perf { tr(lang_now, "glass_perf_hint") } else { tr(lang_now, "glass_off_hint") };
@@ -5726,9 +5904,8 @@ impl SecondLookApp {
                     positions[2] = pos2(area.center().x - cur_cw * 0.5, area.top());
                 } else {
                     let v_gap = 10.0f32;
-                    let h_gap = ((area.width() - 2.0 * side_w - cur_cw) * 0.5).clamp(8.0, 24.0);
-                    let lx = (area.center().x - cur_cw * 0.5 - h_gap - side_w).max(area.left());
-                    let rx = (area.center().x + cur_cw * 0.5 + h_gap).min(area.right() - side_w);
+                    let lx = area.left();
+                    let rx = (area.right() - side_w).max(lx);
                     let top_y = area.top();
                     positions[0] = pos2(lx, top_y);
                     positions[1] = pos2(lx, top_y + cur_hs[0] + v_gap);
@@ -5904,30 +6081,8 @@ impl SecondLookApp {
                                                 1 => {
                                                     let lang = self.settings.language;
                                                     if cfg!(feature = "pro") {
-                                                        let seg_r = snap_center_rect(ui, side_inner_w - 12.0, 38.0);
-                                                        let pad = 3.0f32;
-                                                        let seg_w = ((seg_r.width() - pad * 2.0) * 0.5).max(10.0);
-                                                        let cy = seg_r.center().y;
-                                                        let seg_cx0 = seg_r.left() + pad + seg_w * 0.5;
-                                                        let seg_cx1 = seg_r.left() + pad + seg_w * 1.5;
-                                                        let painter = ui.painter().with_clip_rect(content_clip);
-                                                        painter.rect_filled(seg_r, seg_r.height() * 0.5, Color32::from_rgba_unmultiplied(14, 15, 20, settings::ui_bg_alpha(235)));
-                                                        painter.rect_stroke(seg_r, seg_r.height() * 0.5, Stroke::new(1.0, Color32::from_white_alpha(18)), egui::StrokeKind::Inside);
-                                                        let pill_h = (seg_r.height() - pad * 2.0).max(8.0);
-                                                        let pill_rect = Rect::from_center_size(pos2(seg_cx1, cy), Vec2::new(seg_w, pill_h));
-                                                        let ac = accent();
-                                                        painter.rect_filled(pill_rect, pill_rect.height() * 0.5, Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), (255.0 * content_alpha).round() as u8));
-                                                        let labels = [tr(lang, "mode_beautiful"), tr(lang, "mode_perf")];
-                                                        let over_col = accent_ink_for(ac);
-                                                        let base_col = color_alpha_mul(Color32::from_rgb(188, 192, 202), content_alpha);
-                                                        for i in 0..2 {
-                                                            let seg_cx = if i == 0 { seg_cx0 } else { seg_cx1 };
-                                                            let g0 = painter.layout_no_wrap(labels[i].to_string(), FontId::proportional(11.5), base_col);
-                                                            let max_seg_tw = (seg_w - 10.0).max(16.0);
-                                                            let fs = if g0.size().x > max_seg_tw { (11.5 * max_seg_tw / g0.size().x).max(7.5) } else { 11.5 };
-                                                            let text_col = if i == 1 { color_alpha_mul(over_col, content_alpha) } else { base_col };
-                                                            painter.text(pos2(seg_cx, cy), egui::Align2::CENTER_CENTER, labels[i], FontId::proportional(fs), text_col);
-                                                        }
+                                                        let pr = snap_center_rect(ui, side_inner_w - 16.0, pro_hint_h);
+                                                        ui.put(pr, egui::Label::new(egui::RichText::new(tr(lang, "pro_perf_hint")).size(11.0).color(color_alpha_mul(MUTED, content_alpha))).wrap().halign(egui::Align::Center));
                                                     } else {
                                                         let prev_anim = self.settings.beautiful_animations;
                                                         let cur_idx = if self.settings.beautiful_animations { 0 } else { 1 };
@@ -5956,6 +6111,7 @@ impl SecondLookApp {
                                                             logging::log(&format!("beautiful_animations set to {}", self.settings.beautiful_animations));
                                                         }
                                                     }
+                                                    if !cfg!(feature = "pro") {
                                                     ui.add_space(8.0);
                                                     let mode_desc = if cfg!(feature = "pro") { "pro_perf_hint" } else if self.settings.beautiful_animations {
                                                         "mode_beautiful_desc"
@@ -5973,6 +6129,7 @@ impl SecondLookApp {
                                                         .wrap()
                                                         .halign(egui::Align::Center),
                                                     );
+                                                    }
                                                     if cfg!(feature = "pro") {
                                                         let pro_switch_row = |ui: &mut egui::Ui, id: &str, label: &str, tip: &str, value: &mut bool| -> bool {
                                                             let row_r = glass_row(ui, side_inner_w - 12.0, 34.0);
@@ -6006,7 +6163,7 @@ impl SecondLookApp {
 
                                                         ui.add_space(8.0);
                                                         let mut sw_nv = self.settings.pro_style.sw_new_view;
-                                                        if pro_switch_row(ui, "pro_sw_new_view", tr(lang, "sw_new_view_lbl"), tr(lang, "pro_size_tip"), &mut sw_nv) {
+                                                        if pro_switch_row(ui, "pro_sw_new_view", tr(lang, "sw_new_view_lbl"), tr(lang, "sw_new_view_tip"), &mut sw_nv) {
                                                             self.settings.pro_style.sw_new_view = sw_nv;
                                                             settings::set_pro_style(self.settings.pro_style);
                                                             self.save_settings();
@@ -6014,10 +6171,10 @@ impl SecondLookApp {
                                                         ui.add_space(4.0);
                                                         if self.settings.pro_style.sw_new_view {
                                                             let mut dirty = false;
-                                                            dirty |= col_slider_f32(ui, side_inner_w - 12.0, 58.0, lang, "psw_w", "pro_size_tip", &mut self.settings.pro_style.sw_track_w, 28.0, 68.0, 0, 38.0, "", Some(content_clip));
-                                                            dirty |= col_slider_f32(ui, side_inner_w - 12.0, 58.0, lang, "psw_h", "pro_size_tip", &mut self.settings.pro_style.sw_track_h, 16.0, 24.0, 0, 20.0, "", Some(content_clip));
-                                                            dirty |= col_slider_f32(ui, side_inner_w - 12.0, 58.0, lang, "psw_r", "pro_size_tip", &mut self.settings.pro_style.sw_knob_ratio, 1.0, 2.4, 2, 1.45, "", Some(content_clip));
-                                                            dirty |= col_slider_f32(ui, side_inner_w - 12.0, 58.0, lang, "psw_g", "pro_size_tip", &mut self.settings.pro_style.sw_pad, 1.0, 4.0, 0, 2.0, "", Some(content_clip));
+                                                            dirty |= col_slider_f32(ui, side_inner_w - 12.0, 58.0, lang, "psw_w", "pro_sw_params_tip", &mut self.settings.pro_style.sw_track_w, 28.0, 68.0, 0, 38.0, "", Some(content_clip));
+                                                            dirty |= col_slider_f32(ui, side_inner_w - 12.0, 58.0, lang, "psw_h", "pro_sw_params_tip", &mut self.settings.pro_style.sw_track_h, 16.0, 24.0, 0, 20.0, "", Some(content_clip));
+                                                            dirty |= col_slider_f32(ui, side_inner_w - 12.0, 58.0, lang, "psw_r", "pro_sw_params_tip", &mut self.settings.pro_style.sw_knob_ratio, 1.0, 2.4, 2, 1.45, "", Some(content_clip));
+                                                            dirty |= col_slider_f32(ui, side_inner_w - 12.0, 58.0, lang, "psw_g", "pro_sw_params_tip", &mut self.settings.pro_style.sw_pad, 1.0, 4.0, 0, 2.0, "", Some(content_clip));
                                                             if dirty {
                                                                 self.settings.pro_style.sanitize();
                                                                 settings::set_pro_style(self.settings.pro_style);
@@ -6027,7 +6184,7 @@ impl SecondLookApp {
 
                                                         ui.add_space(8.0);
                                                         let mut sl_nv = self.settings.pro_style.sl_new_view;
-                                                        if pro_switch_row(ui, "pro_sl_new_view", tr(lang, "sl_new_view_lbl"), tr(lang, "pro_size_tip"), &mut sl_nv) {
+                                                        if pro_switch_row(ui, "pro_sl_new_view", tr(lang, "sl_new_view_lbl"), tr(lang, "sl_new_view_tip"), &mut sl_nv) {
                                                             self.settings.pro_style.sl_new_view = sl_nv;
                                                             settings::set_pro_style(self.settings.pro_style);
                                                             self.save_settings();
@@ -6035,10 +6192,10 @@ impl SecondLookApp {
                                                         ui.add_space(4.0);
                                                         if self.settings.pro_style.sl_new_view {
                                                             let mut dirty = false;
-                                                            dirty |= col_slider_f32(ui, side_inner_w - 12.0, 58.0, lang, "psl_t", "pro_size_tip", &mut self.settings.pro_style.sl_track_h, 3.0, 12.0, 0, 5.0, "", Some(content_clip));
-                                                            dirty |= col_slider_f32(ui, side_inner_w - 12.0, 58.0, lang, "psl_w", "pro_size_tip", &mut self.settings.pro_style.sl_knob_w, 12.0, 40.0, 0, 18.0, "", Some(content_clip));
-                                                            dirty |= col_slider_f32(ui, side_inner_w - 12.0, 58.0, lang, "psl_h", "pro_size_tip", &mut self.settings.pro_style.sl_knob_h, 10.0, 24.0, 0, 16.0, "", Some(content_clip));
-                                                            dirty |= col_slider_f32(ui, side_inner_w - 12.0, 58.0, lang, "psl_r", "pro_size_tip", &mut self.settings.pro_style.sl_knob_rad, 0.0, 12.0, 0, 8.0, "", Some(content_clip));
+                                                            dirty |= col_slider_f32(ui, side_inner_w - 12.0, 58.0, lang, "psl_t", "pro_sl_params_tip", &mut self.settings.pro_style.sl_track_h, 3.0, 12.0, 0, 5.0, "", Some(content_clip));
+                                                            dirty |= col_slider_f32(ui, side_inner_w - 12.0, 58.0, lang, "psl_w", "pro_sl_params_tip", &mut self.settings.pro_style.sl_knob_w, 12.0, 40.0, 0, 18.0, "", Some(content_clip));
+                                                            dirty |= col_slider_f32(ui, side_inner_w - 12.0, 58.0, lang, "psl_h", "pro_sl_params_tip", &mut self.settings.pro_style.sl_knob_h, 10.0, 24.0, 0, 16.0, "", Some(content_clip));
+                                                            dirty |= col_slider_f32(ui, side_inner_w - 12.0, 58.0, lang, "psl_r", "pro_sl_params_tip", &mut self.settings.pro_style.sl_knob_rad, 0.0, 12.0, 0, 8.0, "", Some(content_clip));
                                                             if dirty {
                                                                 self.settings.pro_style.sanitize();
                                                                 settings::set_pro_style(self.settings.pro_style);
@@ -6385,6 +6542,7 @@ impl SecondLookApp {
                                                 ui.set_clip_rect(content_clip);
                                                 ui.spacing_mut().item_spacing.y = 0.0;
                                                 let mut g_dirty = false;
+                                                if !cfg!(feature = "pro") {
                                                 let hint_txt = if cfg!(feature = "pro") { tr(lang_now, "pro_perf_hint") } else if perf { tr(lang_now, "glass_perf_hint") } else { tr(lang_now, "glass_off_hint") };
                                                 let hg = ui.painter().layout(hint_txt.to_string(), FontId::proportional(11.5), MUTED, (comp_w - 4.0).max(80.0));
                                                 let hh = (hg.size().y.ceil() + 6.0).max(20.0);
@@ -6393,8 +6551,9 @@ impl SecondLookApp {
                                                     r0,
                                                     egui::Label::new(egui::RichText::new(hint_txt).size(11.5).color(MUTED)).wrap().halign(egui::Align::Center),
                                                 );
+                                                }
                                                 if cfg!(feature = "pro") {
-                                                    ui.add_space(2.0);
+                                                    ui.add_space(4.0);
                                                 } else {
                                                     ui.add_space(6.0);
                                                     let r_en = glass_row(ui, comp_w - 4.0, 28.0);
@@ -7607,6 +7766,8 @@ impl eframe::App for SecondLookApp {
         }
         self.poll_workers(&ctx);
         self.poll_ev_results(&ctx);
+        self.poll_level_results(&ctx);
+        self.step_apply_suggestions(&ctx);
         self.poll_pair_preview(&ctx);
         self.poll_full_ev(&ctx);
         self.poll_full_diff(&ctx);
@@ -7648,7 +7809,7 @@ impl eframe::App for SecondLookApp {
         let dt = ctx.input(|input| input.stable_dt).min(0.05);
         let ptr_now_for_dock = ctx.input(|i| i.pointer.hover_pos());
         let ptr_over_dock_ui = ptr_now_for_dock
-            .map(|p| self.dock_ui_rects.iter().any(|r| r.contains(p)))
+            .map(|p| self.dock_ui_rects.iter().any(|r| r.contains(p)) || self.minimap_rect.map(|r| r.contains(p)).unwrap_or(false))
             .unwrap_or(false);
         let loupe_wheel_capture = self.loupe_on
             && !self.settings_open
@@ -7687,6 +7848,9 @@ impl eframe::App for SecondLookApp {
             ))
         }) {
             self.start_open(false);
+        }
+        if !self.settings_open && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers { ctrl: true, shift: true, ..Default::default() }, egui::Key::C))) {
+            self.copy_current_frame_to_clipboard();
         }
         if !self.settings_open && self.shot_a.is_some() {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::M)) {
@@ -8018,6 +8182,53 @@ impl eframe::App for SecondLookApp {
                 }
                 ui.separator();
 
+                if self.shot_a.is_some() {
+                    let cur = self.preview_vals;
+                    let ranges = [
+                        adjust_range(AdjustKind::Ev),
+                        adjust_range(AdjustKind::Wb),
+                        adjust_range(AdjustKind::Vibrance),
+                        adjust_range(AdjustKind::Sat),
+                        adjust_range(AdjustKind::Contrast),
+                    ];
+                    let apply_pair = if self.apply_target.is_none() {
+                        self.adjust_target_shot().map(|t| {
+                            let tv = suggest::target_vals(&t.feedback, cur, ranges);
+                            (suggest::meaningful(&tv, &cur), tv)
+                        }).unwrap_or((false, cur))
+                    } else { (false, cur) };
+                    if apply_pair.0 {
+                        let tip = format!("{} — {}", tr(lang, "apply_suggestions_tip"), suggest::summary(lang, &apply_pair.1, &cur));
+                        let ac = accent();
+                        let btn = egui::Button::new(egui::RichText::new(tr(lang, "apply_suggestions")).color(accent_ink_for(ac))).fill(ac);
+                        if ui.add_sized(vec2(ui.available_width().max(40.0), 28.0), btn).sl_tip(tip).clicked() {
+                            self.apply_target = Some(apply_pair.1);
+                            self.apply_vel = [0.0; 5];
+                            self.preview_pair_opt_out = false;
+                        }
+                        ui.add_space(4.0);
+                    }
+                    if !self.preview_pair {
+                        let st = self.adjust_target_shot().map(|t| (t.horizon_tilt, t.straighten_deg)).unwrap_or((None, 0.0));
+                        let can_level = st.0.map(|t| t.abs() >= 0.4).unwrap_or(false);
+                        if can_level || st.1.abs() > 0.05 {
+                            let label = if st.1.abs() > 0.05 {
+                                tr(lang, "level_reset").to_string()
+                            } else {
+                                format!("{} ({:+.1}°)", tr(lang, "level_btn"), st.0.unwrap_or(0.0))
+                            };
+                            if ui.add_sized(vec2(ui.available_width().max(40.0), 26.0), egui::Button::new(label)).sl_tip(tr(lang, "level_tip")).clicked() {
+                                let nd = if st.1.abs() > 0.05 { 0.0 } else { st.0.unwrap_or(0.0) };
+                                self.request_straighten(nd);
+                            }
+                            ui.add_space(4.0);
+                        }
+                    }
+                    if ui.add_sized(vec2(ui.available_width().max(40.0), 26.0), egui::Button::new(tr(lang, "copy_frame_btn"))).sl_tip(tr(lang, "copy_frame_tip")).clicked() {
+                        self.copy_current_frame_to_clipboard();
+                    }
+                    ui.add_space(4.0);
+                }
                 let compare_both = self.compare_mode && self.shot_a.is_some() && self.shot_b.is_some();
                 if compare_both {
                     let a = self.shot_a.as_ref().unwrap();
@@ -8356,6 +8567,7 @@ impl eframe::App for SecondLookApp {
         }
 
         let mut center_scene: Option<glass::GlassScene> = None;
+        let mut mini_rect: Option<Rect> = None;
         egui::CentralPanel::default().show(root_ui, |ui| {
             let panel_bg = ui.visuals().panel_fill;
             let mut view_a = self.view_a;
@@ -8363,7 +8575,10 @@ impl eframe::App for SecondLookApp {
             let mut view_diff = self.view_diff;
             let clip_hi_on = self.clip_hi_overlay ^ hold_hi;
             let clip_sh_on = self.clip_sh_overlay ^ hold_sh;
-            let pointer_pos = if input_blocked_central || self.settings_open { None } else { ctx.input(|i| i.pointer.hover_pos()) };
+            let pointer_pos = if input_blocked_central || self.settings_open { None } else {
+                let hp = ctx.input(|i| i.pointer.hover_pos());
+                if hp.map(|p| self.minimap_rect.map(|r| r.contains(p)).unwrap_or(false)).unwrap_or(false) { None } else { hp }
+            };
             let mut hovered_hex: Option<String> = None;
             self.center_pane_rect = Some(ui.available_rect_before_wrap());
             self.loupe_frames.clear();
@@ -8800,6 +9015,7 @@ impl eframe::App for SecondLookApp {
                             pane_rect: full,
                             slot: 2,
                         });
+                        mini_rect = paint_minimap_widget(ui, full, base, &mut view_diff, draw_tex_id);
                         let scene = glass::GlassScene {
                             base_bg: panel_bg,
                             layer0: diff_glass.map(|tex| glass::GlassLayer {
@@ -8876,6 +9092,9 @@ impl eframe::App for SecondLookApp {
                         &ss,
                         self.preview_clips_for(shown),
                     );
+                    if !peek_b {
+                        mini_rect = paint_minimap_widget(ui, full, base, &mut view_a, ss.linear);
+                    }
                     self.loupe_frames.push(LoupeFrame {
                         tex: ss.linear,
                         tex_near: ss.nearest,
@@ -8962,6 +9181,7 @@ impl eframe::App for SecondLookApp {
             }
 
             self.view_a = view_a;
+            self.minimap_rect = mini_rect;
             self.view_b = view_b;
             self.view_diff = view_diff;
             if copy_requested {
@@ -9137,4 +9357,174 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(SecondLookApp::new(cc, initial_paths.clone(), listener)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn out_dir() -> PathBuf {
+        let d = std::env::temp_dir().join("sl_headless_files");
+        let _ = std::fs::create_dir_all(&d);
+        d
+    }
+
+    fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("assets").join("testdata").join(name)
+    }
+
+    #[test]
+    fn export_formats_preserve_bits_alpha_and_icc() {
+        let d = out_dir();
+        let p10 = fixture("libheif_10bit_alpha.heic");
+        let hi = raw_support::decode_hi_rgba(&p10).unwrap();
+        let (img, bits) = hi_to_dynamic(hi, &PreviewParams::default());
+        assert_eq!(bits, 16);
+        assert_eq!((img.width(), img.height()), (96, 64));
+        assert!(matches!(img, DynamicImage::ImageRgba16(_)));
+        save_image(img.clone(), &d.join("heic10_alpha.tif")).unwrap();
+        let rb = image::open(&d.join("heic10_alpha.tif")).unwrap();
+        assert!(matches!(rb, DynamicImage::ImageRgba16(_)), "expected 16-bit RGBA readback, got {:?}", rb.color());
+        save_image(img.clone(), &d.join("heic10_alpha.png")).unwrap();
+        let p_sat = PreviewParams { ev: 0.0, wb: 0.0, vibr: 100.0, sat: 150.0, con: 100.0 };
+        let hi2 = raw_support::decode_hi_rgba(&p10).unwrap();
+        let (img_sat, _) = hi_to_dynamic(hi2, &p_sat);
+        if let (DynamicImage::ImageRgba16(a), DynamicImage::ImageRgba16(b)) = (&img, &img_sat) {
+            for y in 0..a.height() {
+                for x in 0..a.width() {
+                    assert_eq!(a.get_pixel(x, y)[3], b.get_pixel(x, y)[3], "alpha changed at ({},{})", x, y);
+                }
+            }
+        } else {
+            panic!("expected 16-bit rgba");
+        }
+        save_image(img_sat, &d.join("heic10_sat150.tif")).unwrap();
+
+        let gpath = fixture("libheif_grid.heic");
+        let gh = raw_support::decode_hi_rgba(&gpath).unwrap();
+        let (gimg, gbits) = hi_to_dynamic(gh, &PreviewParams::default());
+        assert_eq!(gbits, 8);
+        assert_eq!((gimg.width(), gimg.height()), (136, 200));
+        save_image(gimg, &d.join("grid8.tif")).unwrap();
+        let rb2 = image::open(&d.join("grid8.tif")).unwrap();
+        assert_eq!((rb2.width(), rb2.height()), (136, 200));
+
+        let mut g16 = image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::new(600, 40);
+        for y in 0..40 {
+            for x in 0..600u32 {
+                g16.put_pixel(x, y, image::Rgb([((x * 97 + y * 31) % 65536) as u16, ((x * 13 + y) % 65536) as u16, 65535 - x as u16 * 100]));
+            }
+        }
+        let g16_path = d.join("src16_grad.png");
+        DynamicImage::ImageRgb16(g16).save(&g16_path).unwrap();
+        let dec = raw_support::decode_hi_rgba(&g16_path).unwrap();
+        let (gimg2, gbits2) = hi_to_dynamic(dec, &PreviewParams::default());
+        assert_eq!(gbits2, 16);
+        save_image(gimg2, &d.join("grad16_lzw.tif")).unwrap();
+        let rb3 = image::open(&d.join("grad16_lzw.tif")).unwrap();
+        assert!(matches!(rb3, DynamicImage::ImageRgb16(_)), "expected 16-bit RGB TIFF readback");
+        for nm in ["libheif_1024.heic", "flat_red_64.heic"] {
+            let hp = fixture(nm);
+            let hf = raw_support::decode_hi_frame16(&hp).unwrap();
+            assert!(hf.w > 0 && hf.h > 0 && hf.rgb.len() == (hf.w * hf.h * 3) as usize);
+        }
+        let _ = save_jpg_file(DynamicImage::ImageRgb8(g16_to_rgb()), &d.join("out8.jpg"));
+        let img_a = RgbaImage::from_pixel(50, 40, image::Rgba([200, 60, 30, 128]));
+        save_image(DynamicImage::ImageRgba8(img_a), &d.join("rgba8_exp.png")).unwrap();
+    }
+
+    fn g16_to_rgb() -> image::RgbImage {
+        image::RgbImage::from_pixel(32, 16, image::Rgb([120, 140, 180]))
+    }
+
+    #[test]
+    fn preview_alpha_and_vibrance_parity_8_16() {
+        let mut src = RgbaImage::new(64, 64);
+        for y in 0..64 {
+            for x in 0..64 {
+                let a = [0u8, 64, 128, 200, 255][((x + y) % 5) as usize];
+                src.put_pixel(x, y, image::Rgba([(x * 4) as u8, (y * 3 + 20) as u8, (200 - x * 2) as u8, a]));
+            }
+        }
+        let p = PreviewParams { ev: 0.3, wb: 200.0, vibr: 145.0, sat: 170.0, con: 105.0 };
+        let out8 = apply_preview_rgba(&src, &p);
+        let mut s16 = Vec::with_capacity(64 * 64 * 3);
+        for px in src.pixels() {
+            s16.extend_from_slice(&[px[0] as u16 * 257, px[1] as u16 * 257, px[2] as u16 * 257]);
+        }
+        let out16 = apply_preview_rgb16(&s16, &p);
+        for (i, px) in out8.pixels().enumerate() {
+            assert_eq!(px[3], src.get_pixel(i as u32 % 64, i as u32 / 64)[3], "alpha must stay identical");
+            for c in 0..3 {
+                let c16 = ((out16[i * 3 + c] as u32 * 255 + 32767) / 65535) as i32;
+                assert!((px[c] as i32 - c16).abs() <= 2, "8 vs 16 diff {} at {}", px[c], c16);
+            }
+        }
+    }
+
+    #[test]
+    fn raw_camera_default_crop_preserved() {
+        let p = Path::new(r"C:\Users\thewindhimself\Pictures\sony\100MSDCF\DSC09901.ARW");
+        if !p.exists() {
+            return;
+        }
+        let hf = raw_support::decode_hi_frame16(&p).unwrap();
+        assert_eq!((hf.w, hf.h), (6000, 4000), "camera default crop expected, got uncropped sensor");
+        assert!(hf.alpha.is_none());
+    }
+
+    #[test]
+    fn clipboard_dib_roundtrip_smoke() {
+        let img = RgbaImage::from_pixel(6, 2, image::Rgba([200, 40, 90, 255]));
+        if clipboard_img::copy_rgba_to_clipboard(&img).is_ok() {
+            assert!(clipboard_img::has_clipboard_dib());
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn stress_headless_parallel_decode() {
+        let d = out_dir().join("stress_jpg");
+        let _ = std::fs::create_dir_all(&d);
+        for i in 0..40u32 {
+            let p = d.join(format!("s_{i:02}.jpg"));
+            if p.exists() {
+                continue;
+            }
+            let mut im = image::RgbImage::new(1800, 1200);
+            for y in 0..1200u32 {
+                for x in 0..1800u32 {
+                    im.put_pixel(x, y, image::Rgb([((x + i * 7) % 255) as u8, ((y + i * 11) % 255) as u8, ((x ^ y) & 255) as u8]));
+                }
+            }
+            im.save_with_format(&p, image::ImageFormat::Jpeg).unwrap();
+        }
+        let gate = Arc::new(DecodeGate { count: Mutex::new(0), cv: Condvar::new() });
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let ok_count = std::sync::atomic::AtomicUsize::new(0);
+        let t0 = std::time::Instant::now();
+        std::thread::scope(|sc| {
+            for _ in 0..4 {
+                let d = &d;
+                let gate = &gate;
+                let next = &next;
+                let ok_count = &ok_count;
+                sc.spawn(move || {
+                    loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if k >= 120 {
+                            break;
+                        }
+                        let path = d.join(format!("s_{:02}.jpg", k % 40));
+                        if let Ok(dec) = decode_shot(&path, gate, 8192) {
+                            drop(dec);
+                            ok_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+        println!("headless decode stress: 120 decodes ok={} in {:.2}s", ok_count.load(std::sync::atomic::Ordering::SeqCst), t0.elapsed().as_secs_f64());
+        assert_eq!(ok_count.load(std::sync::atomic::Ordering::SeqCst), 120);
+    }
 }

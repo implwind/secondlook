@@ -673,4 +673,31 @@ mod tests {
     fn preview_as_pair_defaults_off() {
         assert!(!AppSettings::default().preview_as_pair);
     }
+
+    #[test]
+    fn config_save_load_roundtrip_isolated_disk() {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::env::var_os("APPDATA");
+        let tmp = std::env::temp_dir().join(format!("sl_cfg_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        unsafe { std::env::set_var("APPDATA", &tmp) };
+        let mut s = AppSettings::default();
+        s.color_probe = false;
+        s.sync_zoom = false;
+        s.accent_color = [10, 20, 30];
+        s.save().unwrap();
+        assert!(config_file().starts_with(&tmp));
+        let loaded = AppSettings::load();
+        assert!(!loaded.color_probe && !loaded.sync_zoom);
+        assert_eq!(loaded.accent_color, [10, 20, 30]);
+        let deleted = AppSettings::delete_all_files().unwrap();
+        assert!(deleted >= 1);
+        assert!(!config_file().exists());
+        match old {
+            Some(v) => unsafe { std::env::set_var("APPDATA", v) },
+            None => unsafe { std::env::remove_var("APPDATA") },
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

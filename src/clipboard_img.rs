@@ -72,3 +72,19 @@ pub fn copy_rgba_to_clipboard(img: &RgbaImage) -> Result<(), String> {
 pub fn copy_rgba_to_clipboard(_img: &RgbaImage) -> Result<(), String> {
     Err("clipboard image copy is Windows-only".to_string())
 }
+
+#[cfg(windows)]
+#[cfg(test)]
+pub fn has_clipboard_dib() -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn IsClipboardFormatAvailable(format: u32) -> i32;
+    }
+    unsafe { IsClipboardFormatAvailable(8) != 0 }
+}
+
+#[cfg(not(windows))]
+#[cfg(test)]
+pub fn has_clipboard_dib() -> bool {
+    false
+}
