@@ -51,12 +51,20 @@ pub fn init() {
         .unwrap_or_else(|| std::env::temp_dir().join("secondlook-logs"));
     let _ = fs::create_dir_all(&dir);
     let _ = LOG_DIR.set(dir.clone());
-    let path = dir.join("secondlook.log");
+    let path = dir.join(if cfg!(feature = "pro") {
+        "secondlook-pro.log"
+    } else {
+        "secondlook.log"
+    });
 
     if let Ok(meta) = fs::metadata(&path)
         && meta.len() > MAX_LOG_BYTES
     {
-        let prev = dir.join("secondlook.prev.log");
+        let prev = dir.join(if cfg!(feature = "pro") {
+            "secondlook-pro.prev.log"
+        } else {
+            "secondlook.prev.log"
+        });
         let _ = fs::remove_file(&prev);
         let _ = fs::rename(&path, &prev);
     }
@@ -87,8 +95,9 @@ pub fn init() {
     }));
 
     log(&format!(
-        "=== secondlook start: version={} pid={} exe={:?} cwd={:?} ===",
+        "=== secondlook start: version={} edition={} pid={} exe={:?} cwd={:?} ===",
         env!("CARGO_PKG_VERSION"),
+        if cfg!(feature = "pro") { "pro" } else { "full" },
         std::process::id(),
         std::env::current_exe().ok(),
         std::env::current_dir().ok()

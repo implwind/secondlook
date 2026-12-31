@@ -51,6 +51,7 @@ pub struct HiFrame16 {
     pub w: u32,
     pub h: u32,
     pub rgb: Vec<u16>,
+    pub alpha: Option<Vec<u16>>,
     pub partial: bool,
     pub bits: u16,
 }
@@ -87,7 +88,17 @@ pub enum HiImage {
         h: u32,
         data: Vec<u8>,
     },
+    Rgba8 {
+        w: u32,
+        h: u32,
+        data: Vec<u8>,
+    },
     Rgb16 {
+        w: u32,
+        h: u32,
+        data: Vec<u16>,
+    },
+    Rgba16 {
         w: u32,
         h: u32,
         data: Vec<u16>,
@@ -97,26 +108,10 @@ pub enum HiImage {
 impl HiImage {
     pub fn bit_depth(&self) -> u16 {
         match self {
-            Self::Rgb8 { .. } => 8,
-            Self::Rgb16 { .. } => 16,
+            Self::Rgb8 { .. } | Self::Rgba8 { .. } => 8,
+            Self::Rgb16 { .. } | Self::Rgba16 { .. } => 16,
         }
     }
-}
-
-fn strip_alpha8(rgba: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity((rgba.len() / 4) * 3);
-    for px in rgba.chunks_exact(4) {
-        out.extend_from_slice(&px[..3]);
-    }
-    out
-}
-
-fn strip_alpha16(rgba: &[u16]) -> Vec<u16> {
-    let mut out = Vec::with_capacity((rgba.len() / 4) * 3);
-    for px in rgba.chunks_exact(4) {
-        out.extend_from_slice(&px[..3]);
-    }
-    out
 }
 
 fn rgba16_to_rgb16_parallel(rgba: &[u16], pixels: usize) -> Vec<u16> {
@@ -145,14 +140,11 @@ fn linear_f32_to_srgb_u16(v: f32) -> u16 {
     (g * 65535.0).round().clamp(0.0, 65535.0) as u16
 }
 
-fn decode_raw16_frame(path: &Path, full_sensor: bool) -> Result<HiFrame16, String> {
+fn decode_raw16_frame(path: &Path) -> Result<HiFrame16, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("не удалось прочитать файл: {e}"))?;
-    let mut raw = fcs_raw::decode(&bytes).map_err(|e| format!("RAW: {e}"))?;
+    let raw = fcs_raw::decode(&bytes).map_err(|e| format!("RAW: {e}"))?;
     let partial = raw.partial;
     let orientation = raw.orientation;
-    if full_sensor {
-        raw.crop = (0, 0, raw.active_area.2, raw.active_area.3);
-    }
     let developed = raw
         .develop16()
         .map_err(|e| format!("не удалось проявить RAW в 16 бит: {e}"))?;
@@ -174,6 +166,7 @@ fn decode_raw16_frame(path: &Path, full_sensor: bool) -> Result<HiFrame16, Strin
         w: nw,
         h: nh,
         rgb: rgb_img.into_raw(),
+        alpha: None,
         partial,
         bits: 16,
     })
@@ -190,10 +183,14 @@ fn decode_heic_hi16(path: &Path) -> Result<HiFrame16, String> {
     let h = decoded.height;
     let buf_bits = decoded.bit_depth() as u16;
     let pixels = (w as usize) * (h as usize);
-    let rgb = match decoded.pixels {
-        heif_oxide::Pixels::Rgb16(v) => v,
-        heif_oxide::Pixels::Rgba16(v) => rgba16_to_rgb16_parallel(&v, pixels),
-        heif_oxide::Pixels::Rgb8(v) => expand_u8_to_u16_parallel(&v),
+    let (rgb, alpha) = match decoded.pixels {
+        heif_oxide::Pixels::Rgb16(v) => (v, None),
+        heif_oxide::Pixels::Rgba16(v) => {
+            let rgb = rgba16_to_rgb16_parallel(&v, pixels);
+            let alpha: Vec<u16> = v.par_chunks_exact(4).map(|i| i[3]).collect();
+            (rgb, Some(alpha))
+        }
+        heif_oxide::Pixels::Rgb8(v) => (expand_u8_to_u16_parallel(&v), None),
         heif_oxide::Pixels::Rgba8(v) => {
             let mut out = vec![0u16; pixels * 3];
             out.par_chunks_exact_mut(3)
@@ -203,13 +200,15 @@ fn decode_heic_hi16(path: &Path) -> Result<HiFrame16, String> {
                     o[1] = i[1] as u16 * 257;
                     o[2] = i[2] as u16 * 257;
                 });
-            out
+            let alpha: Vec<u16> = v.par_chunks_exact(4).map(|i| i[3] as u16 * 257).collect();
+            (out, Some(alpha))
         }
     };
     Ok(HiFrame16 {
         w,
         h,
         rgb,
+        alpha,
         partial: false,
         bits: meta_bits.max(buf_bits).max(8),
     })
@@ -218,7 +217,8 @@ fn decode_heic_hi16(path: &Path) -> Result<HiFrame16, String> {
 struct StdHi16 {
     w: u32,
     h: u32,
-    rgb: Vec<u16>,
+    data: Vec<u16>,
+    channels: usize,
     bits: u16,
 }
 
@@ -238,9 +238,9 @@ fn decode_std_hi16(path: &Path) -> Result<StdHi16, String> {
     let (w, h) = (dyn_img.width(), dyn_img.height());
     let pixels = (w as usize) * (h as usize);
 
-    let (mut rgb, bits) = match dyn_img {
-        DynamicImage::ImageRgb16(buf) => (buf.into_raw(), 16u16),
-        DynamicImage::ImageRgba16(buf) => (rgba16_to_rgb16_parallel(&buf.into_raw(), pixels), 16),
+    let (mut data, channels, bits): (Vec<u16>, usize, u16) = match dyn_img {
+        DynamicImage::ImageRgb16(buf) => (buf.into_raw(), 3usize, 16u16),
+        DynamicImage::ImageRgba16(buf) => (buf.into_raw(), 4usize, 16u16),
         DynamicImage::ImageLuma16(buf) => {
             let v = buf.into_raw();
             let mut out = vec![0u16; pixels * 3];
@@ -251,72 +251,134 @@ fn decode_std_hi16(path: &Path) -> Result<StdHi16, String> {
                     o[1] = l;
                     o[2] = l;
                 });
-            (out, 16)
+            (out, 3, 16)
         }
         DynamicImage::ImageLumaA16(buf) => {
             let v = buf.into_raw();
-            let mut out = vec![0u16; pixels * 3];
-            out.par_chunks_exact_mut(3)
+            let mut out = vec![0u16; pixels * 4];
+            out.par_chunks_exact_mut(4)
                 .zip(v.par_chunks_exact(2))
                 .for_each(|(o, i)| {
                     o[0] = i[0];
                     o[1] = i[0];
                     o[2] = i[0];
+                    o[3] = i[1];
                 });
-            (out, 16)
+            (out, 4, 16)
         }
         DynamicImage::ImageRgb32F(buf) => {
             let v = buf.into_raw();
             let out: Vec<u16> = v.par_iter().map(|&f| linear_f32_to_srgb_u16(f)).collect();
-            (out, 16)
+            (out, 3, 16)
         }
         DynamicImage::ImageRgba32F(buf) => {
             let v = buf.into_raw();
-            let mut out = vec![0u16; pixels * 3];
-            out.par_chunks_exact_mut(3)
+            let mut out = vec![0u16; pixels * 4];
+            out.par_chunks_exact_mut(4)
                 .zip(v.par_chunks_exact(4))
                 .for_each(|(o, i)| {
                     o[0] = linear_f32_to_srgb_u16(i[0]);
                     o[1] = linear_f32_to_srgb_u16(i[1]);
                     o[2] = linear_f32_to_srgb_u16(i[2]);
+                    o[3] = (i[3].clamp(0.0, 1.0) * 65535.0).round() as u16;
                 });
-            (out, 16)
+            (out, 4, 16)
         }
         other => {
-            let rgb8 = other.to_rgb8();
-            let data = rgb8.into_raw();
-            (expand_u8_to_u16_parallel(&data), 8)
+            let has_alpha = matches!(
+                &other,
+                DynamicImage::ImageRgba8(_) | DynamicImage::ImageLumaA8(_)
+            );
+            if has_alpha {
+                let rgba8 = other.to_rgba8();
+                (expand_u8_to_u16_parallel(&rgba8.into_raw()), 4, 8)
+            } else {
+                let rgb8 = other.to_rgb8();
+                (expand_u8_to_u16_parallel(&rgb8.into_raw()), 3, 8)
+            }
         }
     };
 
     if let Some(ic) = icc {
-        crate::icc::to_srgb_in_place(&ic, &mut rgb, w, h);
+        if channels == 4 {
+            let mut rgb_only = vec![0u16; pixels * 3];
+            rgb_only
+                .par_chunks_exact_mut(3)
+                .zip(data.par_chunks_exact(4))
+                .for_each(|(o, i)| {
+                    o[0] = i[0];
+                    o[1] = i[1];
+                    o[2] = i[2];
+                });
+            crate::icc::to_srgb_in_place(&ic, &mut rgb_only, w, h);
+            data.par_chunks_exact_mut(4)
+                .zip(rgb_only.par_chunks_exact(3))
+                .for_each(|(d, r)| {
+                    d[0] = r[0];
+                    d[1] = r[1];
+                    d[2] = r[2];
+                });
+        } else {
+            crate::icc::to_srgb_in_place(&ic, &mut data, w, h);
+        }
     }
 
-    Ok(StdHi16 { w, h, rgb, bits })
+    Ok(StdHi16 {
+        w,
+        h,
+        data,
+        channels,
+        bits,
+    })
 }
 
-pub fn decode_hi_frame16(path: &Path, full_sensor: bool) -> Result<HiFrame16, String> {
+pub fn decode_hi_frame16(path: &Path) -> Result<HiFrame16, String> {
     if is_raw_path(path) {
-        return decode_raw16_frame(path, full_sensor);
+        return decode_raw16_frame(path);
     }
     if is_heic_path(path) {
         return decode_heic_hi16(path);
     }
     match decode_std_hi16(path) {
-        Ok(s) => Ok(HiFrame16 {
-            w: s.w,
-            h: s.h,
-            rgb: s.rgb,
-            partial: false,
-            bits: s.bits,
-        }),
-        Err(err) => decode_raw16_frame(path, full_sensor).map_err(|_| err),
+        Ok(s) => {
+            if s.channels == 4 {
+                let pixels = (s.w as usize) * (s.h as usize);
+                let mut rgb = vec![0u16; pixels * 3];
+                let mut alpha = vec![0u16; pixels];
+                rgb.par_chunks_exact_mut(3)
+                    .zip(alpha.par_iter_mut())
+                    .zip(s.data.par_chunks_exact(4))
+                    .for_each(|((o, a), i)| {
+                        o[0] = i[0];
+                        o[1] = i[1];
+                        o[2] = i[2];
+                        *a = i[3];
+                    });
+                Ok(HiFrame16 {
+                    w: s.w,
+                    h: s.h,
+                    rgb,
+                    alpha: Some(alpha),
+                    partial: false,
+                    bits: s.bits,
+                })
+            } else {
+                Ok(HiFrame16 {
+                    w: s.w,
+                    h: s.h,
+                    rgb: s.data,
+                    alpha: None,
+                    partial: false,
+                    bits: s.bits,
+                })
+            }
+        }
+        Err(err) => decode_raw16_frame(path).map_err(|_| err),
     }
 }
 
 fn decode_raw16_rgb(path: &Path) -> Result<HiImage, String> {
-    let f = decode_raw16_frame(path, cfg!(feature = "pro"))?;
+    let f = decode_raw16_frame(path)?;
     Ok(HiImage::Rgb16 {
         w: f.w,
         h: f.h,
@@ -333,34 +395,38 @@ pub fn decode_hi_rgba(path: &Path) -> Result<HiImage, String> {
         let (w, h) = (decoded.width, decoded.height);
         return Ok(match decoded.pixels {
             heif_oxide::Pixels::Rgb16(v) => HiImage::Rgb16 { w, h, data: v },
-            heif_oxide::Pixels::Rgba16(v) => HiImage::Rgb16 {
-                w,
-                h,
-                data: strip_alpha16(&v),
-            },
+            heif_oxide::Pixels::Rgba16(v) => HiImage::Rgba16 { w, h, data: v },
             heif_oxide::Pixels::Rgb8(v) => HiImage::Rgb8 { w, h, data: v },
-            heif_oxide::Pixels::Rgba8(v) => HiImage::Rgb8 {
-                w,
-                h,
-                data: strip_alpha8(&v),
-            },
+            heif_oxide::Pixels::Rgba8(v) => HiImage::Rgba8 { w, h, data: v },
         });
     }
     match decode_std_hi16(path) {
         Ok(s) => {
             if s.bits >= 16 {
-                Ok(HiImage::Rgb16 {
-                    w: s.w,
-                    h: s.h,
-                    data: s.rgb,
-                })
+                if s.channels == 4 {
+                    Ok(HiImage::Rgba16 {
+                        w: s.w,
+                        h: s.h,
+                        data: s.data,
+                    })
+                } else {
+                    Ok(HiImage::Rgb16 {
+                        w: s.w,
+                        h: s.h,
+                        data: s.data,
+                    })
+                }
             } else {
                 let data: Vec<u8> = s
-                    .rgb
-                    .into_iter()
+                    .data
+                    .into_par_iter()
                     .map(|v| ((v as u32 * 255 + 32767) / 65535) as u8)
                     .collect();
-                Ok(HiImage::Rgb8 { w: s.w, h: s.h, data })
+                if s.channels == 4 {
+                    Ok(HiImage::Rgba8 { w: s.w, h: s.h, data })
+                } else {
+                    Ok(HiImage::Rgb8 { w: s.w, h: s.h, data })
+                }
             }
         }
         Err(err) => decode_raw16_rgb(path).map_err(|_| err),
@@ -414,4 +480,74 @@ pub fn decode_raw_rgba(path: &Path) -> Result<RawDecoded, String> {
         image: dyn_img.to_rgba8(),
         partial,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hi_decode_preserves_alpha_16_and_8() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir();
+        let base = format!("secondlook_hi_alpha_{}_{stamp}", std::process::id());
+        let p16 = dir.join(format!("{base}_16.png"));
+        let p8 = dir.join(format!("{base}_8.png"));
+
+        let raw16 = vec![
+            1000u16, 2000, 3000, 12345, 4000, 5000, 6000, 54321,
+        ];
+        let buf16 = image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::from_raw(2, 1, raw16.clone())
+            .expect("valid 16-bit buffer");
+        let raw8 = vec![10u8, 20, 30, 77, 40, 50, 60, 201];
+        let buf8 = image::RgbaImage::from_raw(2, 1, raw8.clone()).expect("valid 8-bit buffer");
+
+        DynamicImage::ImageRgba16(buf16)
+            .save_with_format(&p16, image::ImageFormat::Png)
+            .expect("save 16-bit png");
+        DynamicImage::ImageRgba8(buf8)
+            .save_with_format(&p8, image::ImageFormat::Png)
+            .expect("save 8-bit png");
+
+        let result = (|| -> Result<_, String> {
+            let hi16 = decode_hi_rgba(&p16)?;
+            let hi8 = decode_hi_rgba(&p8)?;
+            let std16 = decode_std_hi16(&p16)?;
+            let frame16 = decode_hi_frame16(&p16)?;
+            Ok((hi16, hi8, std16, frame16))
+        })();
+
+        let _ = std::fs::remove_file(&p16);
+        let _ = std::fs::remove_file(&p8);
+
+        let (hi16, hi8, std16, frame16) = result.expect("decode test images");
+
+        assert_eq!(hi16.bit_depth(), 16);
+        match hi16 {
+            HiImage::Rgba16 { w, h, data } => {
+                assert_eq!((w, h), (2, 1));
+                assert_eq!(data, raw16);
+            }
+            _ => panic!("expected Rgba16 from 16-bit RGBA png"),
+        }
+
+        match hi8 {
+            HiImage::Rgba8 { w, h, data } => {
+                assert_eq!((w, h), (2, 1));
+                assert_eq!(data, raw8);
+            }
+            _ => panic!("expected Rgba8 from 8-bit RGBA png"),
+        }
+
+        assert_eq!(std16.channels, 4);
+        assert_eq!(std16.bits, 16);
+        assert_eq!(std16.data, raw16);
+
+        assert_eq!(frame16.alpha, Some(vec![12345u16, 54321u16]));
+        assert_eq!(frame16.rgb, vec![1000, 2000, 3000, 4000, 5000, 6000]);
+        assert_eq!(frame16.bits, 16);
+    }
 }

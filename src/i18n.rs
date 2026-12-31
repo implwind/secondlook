@@ -308,14 +308,14 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
         "export_btn" => pick(lang, "Экспорт", "Export"),
         "export_tip" => pick(
             lang,
-            "Сохранить кадр в полном разрешении с текущими правками в TIFF без потерь, с сохранением битности (16-битный TIFF для RAW, 16-битных TIFF/PNG и 10/12-битных HEIC; 8-битные источники остаются 8-битными) и встроенным профилем sRGB. При включённом сравнении сохраняется кадр B, иначе кадр A.",
-            "Save the frame at full resolution with current adjustments as a lossless TIFF, preserving bit depth (16-bit TIFF for RAW, 16-bit TIFF/PNG and 10/12-bit HEIC; 8-bit sources stay 8-bit) with an embedded sRGB profile. In comparison mode saves frame B; otherwise frame A.",
+            "Сохранить кадр в исходном разрешении с текущими правками и выравниванием: PNG (сохраняет прозрачность, 8/16 бит), JPEG или TIFF (LZW без потерь, с альфой) — формат выбирается расширением файла в диалоге сохранения. Встраивается профиль sRGB.",
+            "Save at original resolution with current adjustments and straightening: PNG (keeps transparency, 8/16-bit), JPEG, or LZW lossless TIFF (keeps alpha) — pick format by file extension in the save dialog. Embeds sRGB profile.",
         ),
         "tiff_btn" => pick(lang, "В TIFF", "To TIFF"),
         "tiff_tip" => pick(
             lang,
-            "Конвертировать в TIFF без потерь с сохранением битности: RAW, 16-битные TIFF/PNG и 10/12-битные HEIC становятся 16-битными TIFF, 8-битные источники — 8-битными TIFF. Если открыты RAW или HEIC — сохраняет их рядом с оригиналами без перезаписи, иначе предлагает выбрать файлы.",
-            "Convert to lossless TIFF preserving bit depth: RAW, 16-bit TIFF/PNG and 10/12-bit HEIC become 16-bit TIFF, 8-bit sources become 8-bit TIFF. If RAW or HEIC files are open, saves them next to the originals without overwriting; otherwise lets you pick files.",
+            "Конвертировать в TIFF без потерь (LZW-сжатие, сохранение альфы и битности): RAW, 16-битные TIFF/PNG и 10/12-битные HEIC дают 16-битный TIFF. Если открыты RAW, HEIC, PNG или TIFF — конвертирует их рядом с оригиналами без перезаписи, иначе предлагает выбрать файлы.",
+            "Convert to lossless TIFF (LZW compression, preserving alpha and bit depth): RAW, 16-bit TIFF/PNG and 10/12-bit HEIC yield 16-bit TIFF. If RAW, HEIC, PNG or TIFF files are open, converts them next to originals without overwriting; otherwise lets you pick files.",
         ),
         "compare" => pick(lang, "Сравнение", "Compare"),
         "view_side" => pick(lang, "Рядом", "Side by side"),
@@ -521,12 +521,12 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
             "Цвет {hex} скопирован в буфер обмена",
             "Color {hex} copied to clipboard",
         ),
-        "st_exporting" => pick(lang, "Экспортирую в TIFF…", "Exporting to TIFF…"),
+        "st_exporting" => pick(lang, "Сохраняю кадр…", "Saving frame…"),
         "st_converting_tiff" => pick(lang, "Конвертирую в TIFF…", "Converting to TIFF…"),
         "st_exported" => pick(
             lang,
-            "Сохранено ({bits}-бит TIFF): {name}",
-            "Saved ({bits}-bit TIFF): {name}",
+            "Сохранено ({bits}-бит {fmt}): {name}",
+            "Saved ({bits}-bit {fmt}): {name}",
         ),
         "st_export_err" => pick(
             lang,
@@ -1040,7 +1040,28 @@ pub fn tr(lang: Language, key: &str) -> &'static str {
             "Подберите размеры под себя. Значения сразу пишутся в config.toml (ключи pro_*) — можно скопировать их оттуда для дефолта. Двойной клик по ползунку возвращает текущий дефолт.",
             "Tune sizes as you like. Values are saved to config.toml right away (pro_* keys) so you can copy them for defaults. Double-click a slider to reset to its current default.",
         ),
+        "sw_new_view_tip" => pick_sw_view_tip(lang),
+        "sl_new_view_tip" => pick(lang, "Включает настройку внешнего вида и размеров ползунков ниже.", "Enables custom slider sizing and corner radius below."),
+        "pro_sw_params_tip" => pick(lang, "Размеры и пропорции трека и кнопки переключателя. Двойной клик возвращает дефолт.", "Track and knob dimensions for switches. Double-click resets to default."),
+        "pro_sl_params_tip" => pick(lang, "Толщина трека, размеры и скругление кнопки ползунка. Двойной клик возвращает дефолт.", "Track thickness, thumb size and corner radius for sliders. Double-click resets to default."),
+        "apply_suggestions" => pick(lang, "Применить советы", "Apply suggestions"),
+        "apply_suggestions_tip" => pick(lang, "Выставит ползунки в соответствии с разбором исходника (с плавной пружинистой анимацией). Дальше можно докрутить вручную.", "Sets sliders according to the frame analysis with a smooth spring animation. You can fine-tune them afterwards."),
+        "sug_none" => pick(lang, "Советов по яркости/ББ/контрасту нет — параметры близки к эталону.", "No exposure/WB/contrast suggestions — values are close to reference."),
+        "level_btn" => pick(lang, "Выровнять горизонт", "Straighten horizon"),
+        "level_reset" => pick(lang, "Сбросить поворот", "Reset rotation"),
+        "level_tip" => pick(lang, "Поворачивает кадр так, чтобы заваленная линия стала горизонтальной, с обрезкой без чёрных углов. Применяется и к экспорту.", "Rotates the frame to level the horizon, cropping out empty corners. Applied on export too."),
+        "copy_frame_btn" => pick(lang, "Копировать кадр", "Copy frame"),
+        "copy_frame_tip" => pick(lang, "Скопировать текущий кадр с правками в буфер обмена как изображение (Ctrl+Shift+C).", "Copy current frame with adjustments to clipboard as an image (Ctrl+Shift+C)."),
+        "st_frame_copied" => pick(lang, "Кадр скопирован в буфер обмена", "Frame copied to clipboard"),
+        "st_frame_copy_err" => pick(lang, "Не удалось скопировать кадр: {err}", "Could not copy frame: {err}"),
         _ => "",
+    }
+}
+
+fn pick_sw_view_tip(lang: Language) -> &'static str {
+    match lang {
+        Language::Ru => "Включает настройку размеров и формы переключателей ниже.",
+        Language::En => "Enables custom switch track and knob sizing below.",
     }
 }
 

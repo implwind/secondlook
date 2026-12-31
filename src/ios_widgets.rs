@@ -168,10 +168,19 @@ pub fn toggle_at(
             {
                 st.down = true;
                 st.dragging = false;
+                st.press_x = press_origin.map(|p| p.x).unwrap_or(pointer_x.unwrap_or(track_rect.center().x));
+            }
+            if st.down && !st.dragging {
+                let px = pointer_x.unwrap_or(st.press_x);
+                if (px - st.press_x).abs() > 6.0 {
+                    st.dragging = true;
+                }
+            }
+        } else if st.down {
+            if !st.dragging && pointer_pos.map(|p| track_rect.expand(20.0).contains(p)).unwrap_or(true) {
                 *value = !*value;
                 changed = true;
             }
-        } else if st.down {
             st.down = false;
             st.dragging = false;
             st.press_x = 0.0;
@@ -233,7 +242,9 @@ pub fn toggle_at(
     let min_cx = track_rect.left() + inset;
     let max_cx = (track_rect.right() - inset).max(min_cx);
 
-    let target_pos = if st.down && st.dragging {
+    let target_pos = if cfg!(feature = "pro") {
+        if *value { 1.0 } else { 0.0 }
+    } else if st.down && st.dragging {
         let px = pointer_x.unwrap_or(track_rect.center().x);
         let raw = (px - min_cx) / (max_cx - min_cx).max(1.0);
         if raw < 0.0 {

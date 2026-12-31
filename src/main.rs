@@ -2,8 +2,10 @@
 
 mod analysis;
 mod branding;
+mod clipboard_img;
 mod color_picker;
 mod full_res;
+mod horizon;
 mod glass;
 mod glass_widgets;
 mod icc;
@@ -14,6 +16,7 @@ mod logging;
 mod raw_support;
 mod seg;
 mod settings;
+mod suggest;
 mod tips;
 
 use std::io::{Read, Write};
@@ -66,6 +69,8 @@ struct Shot {
     feedback: Feedback,
     full_hi: Option<Arc<HiBuf>>,
     full_tex: Option<Arc<NativeTex>>,
+    horizon_tilt: Option<f32>,
+    straighten_deg: f32,
 }
 
 struct PairFullPart {
@@ -109,6 +114,7 @@ struct DecodedShot {
     partial_raw: bool,
     full_hi: Option<HiBuf>,
     full_mips: Option<CpuMipChain>,
+    horizon_tilt: Option<f32>,
 }
 
 #[derive(Clone)]
@@ -131,6 +137,25 @@ struct FullEvTex {
     hi: Arc<HiBuf>,
 }
 
+struct EvPreview {
+    base_tex: egui::TextureId,
+    key: [i32; 5],
+    tex: TextureHandle,
+    tex_near: TextureHandle,
+    rgba: RgbaImage,
+    feedback: Feedback,
+    clip_sh: TextureHandle,
+    clip_hi: TextureHandle,
+}
+
+struct EvResp {
+    base_tex: egui::TextureId,
+    key: [i32; 5],
+    rgba: RgbaImage,
+    feedback: Feedback,
+    clip: analysis::ClipMasks,
+}
+
 struct FullEvMsg {
     req_id: u64,
     base_tex_id: egui::TextureId,
@@ -145,6 +170,7 @@ struct DiffKey {
     a_ptr: usize,
     b_ptr: usize,
     gain_key: u32,
+    gen_key: u64,
 }
 
 struct DiffFullMsg {
@@ -203,11 +229,17 @@ fn load_oriented_rgba(path: &Path) -> Result<RgbaImage, String> {
         .map_err(|e| e.to_string())?;
     let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
     let orientation = decoder.orientation().ok();
+    let icc = decoder.icc_profile().ok().flatten();
     let mut dyn_img = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
     if let Some(orientation) = orientation {
         dyn_img.apply_orientation(orientation);
     }
-    Ok(dyn_img.to_rgba8())
+    let mut rgba = dyn_img.to_rgba8();
+    if let Some(ic) = icc.as_deref() {
+        let (w, h) = rgba.dimensions();
+        icc::to_rgba8_srgb_in_place(ic, rgba.as_mut(), w, h);
+    }
+    Ok(rgba)
 }
 
 fn decode_source_rgba(path: &Path) -> Result<(RgbaImage, bool), String> {
@@ -246,11 +278,20 @@ fn unique_tiff_path(src: &Path) -> PathBuf {
     parent.join(format!("{stem}_{}.tif", std::process::id()))
 }
 
-fn hi_to_tiff_image(hi: raw_support::HiImage, params: &PreviewParams) -> (DynamicImage, u16) {
-    let bits = hi.bit_depth();
-    let dyn_img = match hi {
-        raw_support::HiImage::Rgb8 { w, h, data } => {
-            let mut rgba = Vec::with_capacity((data.len() / 3) * 4);
+fn rgb16_vec_to_rgba16(w: u32, h: u32, rgb: &[u16], al: &[u16]) -> Vec<u16> {
+    let n = ((w as usize) * (h as usize)).min(al.len()).min(rgb.len() / 3);
+    let mut out = Vec::with_capacity(n * 4);
+    for i in 0..n {
+        out.extend_from_slice(&[rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2], al[i]]);
+    }
+    out
+}
+
+fn hi_to_dynamic(hi: raw_support::HiImage, params: &PreviewParams) -> (DynamicImage, u16) {
+    use raw_support::HiImage;
+    match hi {
+        HiImage::Rgb8 { w, h, data } => {
+            let mut rgba = Vec::with_capacity(data.len() / 3 * 4);
             for px in data.chunks_exact(3) {
                 rgba.extend_from_slice(px);
                 rgba.push(255);
@@ -259,60 +300,132 @@ fn hi_to_tiff_image(hi: raw_support::HiImage, params: &PreviewParams) -> (Dynami
             if preview_params_active(params) {
                 img = apply_preview_rgba(&img, params);
             }
-            let mut rgb8 = Vec::with_capacity((img.width() * img.height() * 3) as usize);
-            for px in img.pixels() {
-                rgb8.extend_from_slice(&px.0[..3]);
-            }
-            let buf = image::ImageBuffer::<image::Rgb<u8>, Vec<u8>>::from_raw(
-                img.width(),
-                img.height(),
-                rgb8,
-            )
-            .unwrap_or_else(|| image::ImageBuffer::new(img.width(), img.height()));
-            DynamicImage::ImageRgb8(buf)
+            (DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(img).to_rgb8()), 8)
         }
-        raw_support::HiImage::Rgb16 { w, h, data } => {
-            let out = if preview_params_active(params) {
-                apply_preview_rgb16(&data, params)
-            } else {
-                data
-            };
+        HiImage::Rgba8 { w, h, data } => {
+            let mut img = RgbaImage::from_raw(w, h, data).unwrap_or_else(|| RgbaImage::new(w, h));
+            if preview_params_active(params) {
+                img = apply_preview_rgba(&img, params);
+            }
+            (DynamicImage::ImageRgba8(img), 8)
+        }
+        HiImage::Rgb16 { w, h, data } => {
+            let out = if preview_params_active(params) { apply_preview_rgb16(&data, params) } else { data };
             let buf = image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::from_raw(w, h, out)
                 .unwrap_or_else(|| image::ImageBuffer::new(w, h));
-            DynamicImage::ImageRgb16(buf)
+            (DynamicImage::ImageRgb16(buf), 16)
         }
-    };
-    (dyn_img, bits)
+        HiImage::Rgba16 { w, h, data } => {
+            let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+            let mut al = Vec::with_capacity((w as usize) * (h as usize));
+            for px in data.chunks_exact(4) {
+                rgb.extend_from_slice(&px[..3]);
+                al.push(px[3]);
+            }
+            let out = if preview_params_active(params) { apply_preview_rgb16(&rgb, params) } else { rgb };
+            let rgba = rgb16_vec_to_rgba16(w, h, &out, &al);
+            let buf = image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::from_raw(w, h, rgba)
+                .unwrap_or_else(|| image::ImageBuffer::new(w, h));
+            (DynamicImage::ImageRgba16(buf), 16)
+        }
+    }
 }
 
 fn save_tiff(dyn_img: DynamicImage, path: &Path) -> Result<(), String> {
-    use image::ImageEncoder;
+    use tiff::encoder::colortype::{RGBA16, RGB16, RGB8, RGBA8};
+    use tiff::tags::{ExtraSamples, Tag};
     let file = std::fs::File::create(path).map_err(|e| format!("TIFF: {e}"))?;
     let writer = std::io::BufWriter::new(file);
-    let mut enc = image::codecs::tiff::TiffEncoder::new(writer);
-    if let Some(icc) = icc::srgb_icc_bytes() {
-        let _ = enc.set_icc_profile(icc);
-    }
-    let res = match dyn_img {
-        DynamicImage::ImageRgb16(buf) => enc.write_image(
-            bytemuck::cast_slice(buf.as_raw()),
-            buf.width(),
-            buf.height(),
-            image::ExtendedColorType::Rgb16,
-        ),
+    let mut enc = tiff::encoder::TiffEncoder::new(writer)
+        .map_err(|e| format!("TIFF: {e}"))?
+        .with_compression(tiff::encoder::Compression::Lzw);
+    let icc = icc::srgb_icc_bytes();
+    match dyn_img {
+        DynamicImage::ImageRgb16(buf) => {
+            let (w, h) = (buf.width(), buf.height());
+            let mut im = enc.new_image::<RGB16>(w, h).map_err(|e| format!("TIFF: {e}"))?;
+            if let Some(ic) = icc.as_deref() {
+                im.encoder().write_tag(Tag::IccProfile, ic).map_err(|e| format!("TIFF icc: {e}"))?;
+            }
+            im.write_data(buf.as_raw()).map_err(|e| format!("TIFF: {e}"))
+        }
+        DynamicImage::ImageRgba16(buf) => {
+            let (w, h) = (buf.width(), buf.height());
+            let mut im = enc.new_image::<RGBA16>(w, h).map_err(|e| format!("TIFF: {e}"))?;
+            im.extra_samples(&[ExtraSamples::UnassociatedAlpha]).map_err(|e| format!("TIFF alpha: {e}"))?;
+            if let Some(ic) = icc.as_deref() {
+                im.encoder().write_tag(Tag::IccProfile, ic).map_err(|e| format!("TIFF icc: {e}"))?;
+            }
+            im.write_data(buf.as_raw()).map_err(|e| format!("TIFF: {e}"))
+        }
+        DynamicImage::ImageRgba8(buf) => {
+            let (w, h) = (buf.width(), buf.height());
+            let mut im = enc.new_image::<RGBA8>(w, h).map_err(|e| format!("TIFF: {e}"))?;
+            im.extra_samples(&[ExtraSamples::UnassociatedAlpha]).map_err(|e| format!("TIFF alpha: {e}"))?;
+            if let Some(ic) = icc.as_deref() {
+                im.encoder().write_tag(Tag::IccProfile, ic).map_err(|e| format!("TIFF icc: {e}"))?;
+            }
+            im.write_data(buf.as_raw()).map_err(|e| format!("TIFF: {e}"))
+        }
         other => {
             let rgb = other.to_rgb8();
             let (w, h) = (rgb.width(), rgb.height());
-            enc.write_image(&rgb.into_raw(), w, h, image::ExtendedColorType::Rgb8)
+            let mut im = enc.new_image::<RGB8>(w, h).map_err(|e| format!("TIFF: {e}"))?;
+            if let Some(ic) = icc.as_deref() {
+                im.encoder().write_tag(Tag::IccProfile, ic).map_err(|e| format!("TIFF icc: {e}"))?;
+            }
+            im.write_data(rgb.as_raw()).map_err(|e| format!("TIFF: {e}"))
         }
-    };
-    res.map_err(|e| format!("TIFF: {e}"))
+    }
 }
 
-fn decode_shot(path: &Path, gate: &Arc<DecodeGate>, max_tex: u32) -> Result<DecodedShot, String> {
+fn save_png_file(dyn_img: DynamicImage, path: &Path) -> Result<u16, String> {
+    use image::ImageEncoder;
+    let f = std::fs::File::create(path).map_err(|e| format!("PNG: {e}"))?;
+    let mut enc = image::codecs::png::PngEncoder::new(std::io::BufWriter::new(f));
+    if let Some(ic) = icc::srgb_icc_bytes() {
+        let _ = enc.set_icc_profile(ic);
+    }
+    let bits = if matches!(dyn_img, DynamicImage::ImageRgb16(_) | DynamicImage::ImageRgba16(_)) { 16 } else { 8 };
+    let res = match dyn_img {
+        DynamicImage::ImageRgb16(b) => enc.write_image(bytemuck::cast_slice(b.as_raw()), b.width(), b.height(), image::ExtendedColorType::Rgb16),
+        DynamicImage::ImageRgba16(b) => enc.write_image(bytemuck::cast_slice(b.as_raw()), b.width(), b.height(), image::ExtendedColorType::Rgba16),
+        DynamicImage::ImageRgba8(b) => enc.write_image(b.as_raw(), b.width(), b.height(), image::ExtendedColorType::Rgba8),
+        other => { let b = other.to_rgb8(); enc.write_image(b.as_raw(), b.width(), b.height(), image::ExtendedColorType::Rgb8) },
+    };
+    res.map(|_| bits).map_err(|e| format!("PNG: {e}"))
+}
+
+
+fn save_jpg_file(dyn_img: DynamicImage, path: &Path) -> Result<u16, String> {
+    use image::ImageEncoder;
+    let rgb = dyn_img.to_rgb8();
+    let (w, h) = (rgb.width(), rgb.height());
+    let f = std::fs::File::create(path).map_err(|e| format!("JPEG: {e}"))?;
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(f), 95);
+    if let Some(ic) = icc::srgb_icc_bytes() {
+        let _ = enc.set_icc_profile(ic);
+    }
+    enc.write_image(rgb.as_raw(), w, h, image::ExtendedColorType::Rgb8).map_err(|e| format!("JPEG: {e}"))?;
+    Ok(8)
+}
+
+fn save_image(dyn_img: DynamicImage, path: &Path) -> Result<u16, String> {
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("png").to_ascii_lowercase();
+    match ext.as_str() {
+        "tif" | "tiff" => {
+            let is16 = matches!(dyn_img, DynamicImage::ImageRgb16(_) | DynamicImage::ImageRgba16(_));
+            let bits = if is16 { 16 } else { 8 };
+            save_tiff(dyn_img, path)?;
+            Ok(bits)
+        }
+        "jpg" | "jpeg" => save_jpg_file(dyn_img, path),
+        _ => save_png_file(dyn_img, path),
+    }
+}fn decode_shot(path: &Path, gate: &Arc<DecodeGate>, max_tex: u32) -> Result<DecodedShot, String> {
     let _permit = acquire_gate(gate);
     let (preview, partial_raw, original_size, full_hi, full_mips) = if cfg!(feature = "pro") {
-        let hf = raw_support::decode_hi_frame16(path, true)?;
+        let hf = raw_support::decode_hi_frame16(path)?;
         logging::log(&format!(
             "decode_shot hi16 {}x{} src_bits={} path={}",
             hf.w,
@@ -324,6 +437,7 @@ fn decode_shot(path: &Path, gate: &Arc<DecodeGate>, max_tex: u32) -> Result<Deco
             w: hf.w,
             h: hf.h,
             rgb: hf.rgb,
+            alpha: hf.alpha,
         };
         let original_size = (hi.w, hi.h);
         let preview = hi.rgba8_preview(MAX_PREVIEW_SIDE);
@@ -397,6 +511,7 @@ fn decode_shot(path: &Path, gate: &Arc<DecodeGate>, max_tex: u32) -> Result<Deco
         None
     };
 
+    let horizon_tilt = horizon::detect_horizon_tilt(&preview);
     Ok(DecodedShot {
         name,
         original_size,
@@ -410,6 +525,7 @@ fn decode_shot(path: &Path, gate: &Arc<DecodeGate>, max_tex: u32) -> Result<Deco
         partial_raw,
         full_hi,
         full_mips,
+        horizon_tilt,
     })
 }
 
@@ -428,9 +544,11 @@ enum WorkerMsg {
         err: String,
         panicked: bool,
     },
+    ExportStarted,
     ExportDone {
         saved: Option<PathBuf>,
         bits: u16,
+        fmt: String,
         err: Option<String>,
     },
     TiffConvertStarted,
@@ -840,11 +958,14 @@ enum AppStatus {
         partial: bool,
     },
     ColorCopied(String),
+    FrameCopied,
+    FrameCopyErr(String),
     Exporting,
     ConvertingTiff,
     Exported {
         name: String,
         bits: u16,
+        fmt: String,
     },
     ExportFailed(String),
     TiffConverted {
@@ -895,11 +1016,13 @@ impl AppStatus {
             Self::ColorCopied(hex) => trf(lang, "st_color_copied", &[("hex", hex)]),
             Self::Exporting => tr(lang, "st_exporting").to_string(),
             Self::ConvertingTiff => tr(lang, "st_converting_tiff").to_string(),
-            Self::Exported { name, bits } => trf(
+            Self::Exported { name, bits, fmt } => trf(
                 lang,
                 "st_exported",
-                &[("name", name), ("bits", &bits.to_string())],
+                &[("name", name), ("bits", &bits.to_string()), ("fmt", fmt)],
             ),
+            Self::FrameCopied => tr(lang, "st_frame_copied").to_string(),
+            Self::FrameCopyErr(e) => trf(lang, "st_frame_copy_err", &[("err", e)]),
             Self::ExportFailed(err) => trf(lang, "st_export_err", &[("err", err)]),
             Self::TiffConverted {
                 ok8,
@@ -1035,7 +1158,7 @@ struct SecondLookApp {
     diff_cache: Option<(
         egui::TextureId,
         egui::TextureId,
-        u32,
+        (u32, u64),
         TextureHandle,
         Option<Arc<glass::GlassTexture>>,
         TextureHandle,
@@ -1135,11 +1258,11 @@ struct SecondLookApp {
     edit_split_vel: f32,
     export_busy: bool,
     tiff_busy: bool,
-    ev_preview_tex: Option<(egui::TextureId, [i32; 5], TextureHandle)>,
-    ev_preview_tex_near: Option<(egui::TextureId, [i32; 5], TextureHandle)>,
+    ev_preview: Option<EvPreview>,
+    ev_gen: u64,
     ev_in_flight: bool,
-    ev_tx: Sender<(egui::TextureId, [i32; 5], RgbaImage)>,
-    ev_rx: Receiver<(egui::TextureId, [i32; 5], RgbaImage)>,
+    ev_tx: Sender<EvResp>,
+    ev_rx: Receiver<EvResp>,
     render_state: Option<eframe::egui_wgpu::RenderState>,
     max_tex_side: u32,
     full_ev_tx: Sender<FullEvMsg>,
@@ -1213,7 +1336,10 @@ fn paint_shot(
     clip_sh_on: bool,
     nearest_on: bool,
     sel: &DisplayTex,
+    clips: Option<(egui::TextureId, egui::TextureId)>,
 ) {
+    let clip_sh_tex = clips.map(|c| c.0).unwrap_or_else(|| shot.clip_sh.id());
+    let clip_hi_tex = clips.map(|c| c.1).unwrap_or_else(|| shot.clip_hi.id());
     let nearest_on = nearest_on && loading_amount <= 0.001 && sel.respect_nearest_zoom;
     let ppp = ui.ctx().pixels_per_point().max(0.25);
     let fits_preview = draw_rect.width() * ppp <= sel.fit_w_px * 1.05
@@ -1229,10 +1355,10 @@ fn paint_shot(
     painter.image(tex_id, draw_rect, uv, Color32::WHITE);
     if loading_amount <= 0.001 {
         if clip_sh_on {
-            painter.image(shot.clip_sh.id(), draw_rect, uv, Color32::WHITE);
+            painter.image(clip_sh_tex, draw_rect, uv, Color32::WHITE);
         }
         if clip_hi_on {
-            painter.image(shot.clip_hi.id(), draw_rect, uv, Color32::WHITE);
+            painter.image(clip_hi_tex, draw_rect, uv, Color32::WHITE);
         }
         return;
     }
@@ -1290,10 +1416,10 @@ fn paint_shot(
         );
     }
     if clip_sh_on {
-        painter.image(shot.clip_sh.id(), draw_rect, uv, Color32::WHITE);
+        painter.image(clip_sh_tex, draw_rect, uv, Color32::WHITE);
     }
     if clip_hi_on {
-        painter.image(shot.clip_hi.id(), draw_rect, uv, Color32::WHITE);
+        painter.image(clip_hi_tex, draw_rect, uv, Color32::WHITE);
     }
 }
 
@@ -1379,6 +1505,15 @@ fn paint_chip_bottom(
     paint_chip_at(painter, pos2(left, top), text, None, alpha, glass_scene, glass_tag);
 }
 
+fn sample_rgba_nearest(img: &RgbaImage, u: f32, v: f32) -> [u8; 3] {
+    let w = img.width().max(1);
+    let h = img.height().max(1);
+    let x = ((u * w as f32) as i64).clamp(0, w as i64 - 1) as u32;
+    let y = ((v * h as f32) as i64).clamp(0, h as i64 - 1) as u32;
+    let px = img.get_pixel(x, y).0;
+    [px[0], px[1], px[2]]
+}
+
 fn sample_shot_rgb(shot: &Shot, u: f32, v: f32, hi: Option<&HiBuf>) -> [u8; 3] {
     if let Some(hi) = hi {
         return hi.sample_u8(u, v);
@@ -1422,6 +1557,8 @@ fn paint_color_probe(
     glass_scene: Option<&glass::GlassScene>,
     main_hi: Option<&HiBuf>,
     other_hi: Option<&HiBuf>,
+    main_prev: Option<&RgbaImage>,
+    other_prev: Option<&RgbaImage>,
 ) -> Option<String> {
     let pos = pos_opt?;
     if !draw_rect.contains(pos) || !pane_rect.contains(pos) || draw_rect.width() < 4.0 {
@@ -1432,10 +1569,10 @@ fn paint_color_probe(
     let u = uv.min.x + fx * (uv.max.x - uv.min.x);
     let v = uv.min.y + fy * (uv.max.y - uv.min.y);
 
-    let [r1, g1, b1] = sample_shot_rgb(main_shot, u, v, main_hi);
+    let [r1, g1, b1] = main_prev.map(|m| sample_rgba_nearest(m, u, v)).unwrap_or_else(|| sample_shot_rgb(main_shot, u, v, main_hi));
     let main_hex = format!("#{r1:02X}{g1:02X}{b1:02X}");
 
-    let painter = ui.painter().with_clip_rect(pane_rect);
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("color_probe_fg_layer"))).with_clip_rect(pane_rect);
     let cur_rad = (glass::radius() * 0.12).clamp(0.0, 5.0);
     painter.rect_stroke(
         Rect::from_center_size(pos, Vec2::splat(14.0)),
@@ -1461,8 +1598,8 @@ fn paint_color_probe(
     if origin.y + card_h > inner.bottom() {
         origin.y = pos.y - card_h - 18.0;
     }
-    origin.x = origin.x.max(inner.left());
-    origin.y = origin.y.max(inner.top());
+    origin.x = origin.x.min((inner.right() - card_w).max(inner.left())).max(inner.left());
+    origin.y = origin.y.min((inner.bottom() - card_h).max(inner.top())).max(inner.top());
     let card = Rect::from_min_size(origin, Vec2::new(card_w, card_h));
 
     if glass::is_enabled() {
@@ -1485,7 +1622,7 @@ fn paint_color_probe(
 
     draw_probe_row(&painter, card, 0, main_label, [r1, g1, b1]);
     if let Some((oshot, olabel)) = other {
-        let [r2, g2, b2] = sample_shot_rgb(oshot, u, v, other_hi);
+        let [r2, g2, b2] = other_prev.map(|m| sample_rgba_nearest(m, u, v)).unwrap_or_else(|| sample_shot_rgb(oshot, u, v, other_hi));
         draw_probe_row(&painter, card, 1, olabel, [r2, g2, b2]);
     }
 
@@ -1677,7 +1814,6 @@ fn apply_preview_rgba(src: &RgbaImage, p: &PreviewParams) -> RgbaImage {
         px.0[0] = (luma + (r0 - luma) * k).round().clamp(0.0, 255.0) as u8;
         px.0[1] = (luma + (g0 - luma) * k).round().clamp(0.0, 255.0) as u8;
         px.0[2] = (luma + (b0 - luma) * k).round().clamp(0.0, 255.0) as u8;
-        px.0[3] = 255;
     }
     out
 }
@@ -1739,7 +1875,7 @@ fn apply_preview_rgb16(src: &[u16], p: &PreviewParams) -> Vec<u16> {
                     let b0 = sb[px[2] as usize] as f32;
                     let mx = r0.max(g0).max(b0);
                     let mn = r0.min(g0).min(b0);
-                    let s_frac = if mx > 0.0 { (mx - mn) / mx } else { 0.0 };
+                    let s_frac = if mx > 128.5 { (mx - mn) / mx } else { 0.0 };
                     let luma = 0.299 * r0 + 0.587 * g0 + 0.114 * b0;
                     let vib_k = (1.0 + (vib_f - 1.0) * (1.0 - s_frac)).max(0.0);
                     let k = sat_f * vib_k;
@@ -1996,15 +2132,15 @@ fn capture_client_area() -> Option<RgbaImage> {
 
 fn compute_diff_texture(
     ctx: &egui::Context,
-    a: &Shot,
-    b: &Shot,
+    a_img: &RgbaImage,
+    b_img: &RgbaImage,
     gain: f32,
 ) -> (TextureHandle, TextureHandle, Option<Arc<glass::GlassTexture>>) {
-    let max_w = a.rgba.width().max(b.rgba.width());
-    let max_h = a.rgba.height().max(b.rgba.height());
+    let max_w = a_img.width().max(b_img.width());
+    let max_h = a_img.height().max(b_img.height());
     let (w, h) = analysis::fit_within(max_w, max_h, DIFF_MAX_SIDE, DIFF_MAX_SIDE);
-    let ra = image::imageops::resize(&a.rgba, w, h, image::imageops::FilterType::Triangle);
-    let rb = image::imageops::resize(&b.rgba, w, h, image::imageops::FilterType::Triangle);
+    let ra = image::imageops::resize(a_img, w, h, image::imageops::FilterType::Triangle);
+    let rb = image::imageops::resize(b_img, w, h, image::imageops::FilterType::Triangle);
     let mut out = RgbaImage::new(w, h);
     for ((pa, pb), po) in ra.pixels().zip(rb.pixels()).zip(out.pixels_mut()) {
         for c in 0..3 {
@@ -2183,8 +2319,8 @@ impl SecondLookApp {
             edit_split_vel: 0.0,
             export_busy: false,
             tiff_busy: false,
-            ev_preview_tex: None,
-            ev_preview_tex_near: None,
+            ev_preview: None,
+            ev_gen: 0,
             ev_in_flight: false,
             ev_tx,
             ev_rx,
@@ -2351,11 +2487,13 @@ impl SecondLookApp {
         });
     }
 
-    fn spawn_decode(&mut self, path: PathBuf, slot_second: bool) {
+    fn spawn_decode(&mut self, path: PathBuf, slot_second: bool, keep_adjustments: bool) {
         if self.preview_pair {
             self.teardown_preview_pair();
         }
-        self.reset_adjustments();
+        if !keep_adjustments {
+            self.reset_adjustments();
+        }
         self.loading += 1;
         if slot_second {
             self.slot_target_b = Some(path.clone());
@@ -2471,7 +2609,7 @@ impl SecondLookApp {
         let count = paths.len();
         for (idx, path) in paths.into_iter().enumerate() {
             let slot_second = if count >= 2 { idx == 1 } else { prefer_second };
-            self.spawn_decode(path, slot_second);
+            self.spawn_decode(path, slot_second, false);
         }
         self.status = if count >= 2 {
             AppStatus::LoadingTwo
@@ -2496,11 +2634,7 @@ impl SecondLookApp {
         self.preview_vals = [0.0, 0.0, 100.0, 100.0, 100.0];
         self.preview_pair_opt_out = false;
         self.preview_pair_idle_since = None;
-        if self.dock_popup.is_some_and(|p| p < 5) {
-            self.dock_popup = None;
-        }
-        self.ev_preview_tex = None;
-        self.ev_preview_tex_near = None;
+        self.ev_preview = None;
         self.full_ev_tex = None;
     }
 
@@ -2561,7 +2695,7 @@ impl SecondLookApp {
             files[next].1.display(),
             files_len = files.len()
         ));
-        self.spawn_decode(files[next].1.clone(), into_second);
+        self.spawn_decode(files[next].1.clone(), into_second, true);
     }
 
     fn poll_ipc(&mut self, ctx: &egui::Context) {
@@ -2814,19 +2948,23 @@ impl SecondLookApp {
     }
 
     fn poll_ev_results(&mut self, ctx: &egui::Context) {
-        while let Ok((tex_id, key, rgba)) = self.ev_rx.try_recv() {
+        let mut latest = None;
+        while let Ok(msg) = self.ev_rx.try_recv() {
             self.ev_in_flight = false;
-            let img = ColorImage::from_rgba_unmultiplied(
-                [rgba.width() as usize, rgba.height() as usize],
-                rgba.as_raw(),
-            );
-            let handle = ctx.load_texture("secondlook_adjust_preview", img.clone(), TextureOptions::LINEAR);
-            let handle_near = ctx.load_texture("secondlook_adjust_preview / nearest", img, TextureOptions::NEAREST);
-            self.ev_preview_tex = Some((tex_id, key, handle));
-            self.ev_preview_tex_near = Some((tex_id, key, handle_near));
+            latest = Some(msg);
         }
+        let Some(msg) = latest else { return; };
+        let rgba = msg.rgba;
+        let img = ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
+        let tex = ctx.load_texture("secondlook_adjust_preview", img.clone(), TextureOptions::LINEAR);
+        let tex_near = ctx.load_texture("secondlook_adjust_preview / nearest", img, TextureOptions::NEAREST);
+        let clip_sh = ctx.load_texture("secondlook_preview_clip_sh", ColorImage::from_rgba_unmultiplied([msg.clip.shadow.width() as usize, msg.clip.shadow.height() as usize], msg.clip.shadow.as_raw()), TextureOptions::LINEAR);
+        let clip_hi = ctx.load_texture("secondlook_preview_clip_hi", ColorImage::from_rgba_unmultiplied([msg.clip.highlight.width() as usize, msg.clip.highlight.height() as usize], msg.clip.highlight.as_raw()), TextureOptions::LINEAR);
+        self.ev_preview = Some(EvPreview { base_tex: msg.base_tex, key: msg.key, tex, tex_near, rgba, feedback: msg.feedback, clip_sh, clip_hi });
+        self.ev_gen = self.ev_gen.wrapping_add(1);
+        self.diff_cache = None;
+        ctx.request_repaint();
     }
-
     fn adjusts_shot_b(&self) -> bool {
         self.compare_mode && self.shot_b.is_some()
     }
@@ -2909,8 +3047,7 @@ impl SecondLookApp {
         self.preview_pair_in_a = false;
         self.compare_mode = true;
         self.diff_cache = None;
-        self.ev_preview_tex = None;
-        self.ev_preview_tex_near = None;
+        self.ev_preview = None;
         self.pair_prev_done_key = [i32::MIN; 5];
         self.pair_prev_full_key = [i32::MIN; 5];
         self.full_ev_tex = None;
@@ -3066,6 +3203,7 @@ impl SecondLookApp {
                             w: hi.w,
                             h: hi.h,
                             rgb: rgb16,
+                            alpha: hi.alpha.clone(),
                         },
                         mips,
                     }
@@ -3186,9 +3324,6 @@ impl SecondLookApp {
             shot.full_tex = new_full_tex;
             shot.full_hi = new_full_hi;
             self.pair_prev_full_key = new_full_part_key.unwrap_or(key);
-        } else {
-            shot.full_tex = None;
-            shot.full_hi = None;
         }
         self.pair_prev_done_key = key;
         self.diff_cache = None;
@@ -3219,10 +3354,10 @@ impl SecondLookApp {
                 if preview_params_active(&p) {
                     if let Some(fb) = &self.full_ev_tex {
                         if fb.base_tex_id == base_id && fb.key == key {
-                            let (fit_id, fit_w, fit_h) = match &self.ev_preview_tex {
-                                Some((tid, k, h)) if *tid == base_id && *k == key => {
-                                    let r = h.resolution();
-                                    (h.id(), r[0] as f32, r[1] as f32)
+                            let (fit_id, fit_w, fit_h) = match self.ev_preview.as_ref() {
+                                Some(e) if e.base_tex == base_id && e.key == key => {
+                                    let r = e.tex.resolution();
+                                    (e.tex.id(), r[0] as f32, r[1] as f32)
                                 }
                                 _ => (base_id, base_w, base_h),
                             };
@@ -3259,7 +3394,9 @@ impl SecondLookApp {
                     }
                 }
             }
-            if let Some(ft) = &shot.full_tex {
+            let full_ok = shot.full_hi.as_ref().map(|h| h.alpha.is_none()).unwrap_or(false)
+                && (!self.preview_pair || self.pair_prev_full_key == Self::preview_key_of(&preview_from_vals(&self.preview_vals)));
+            if let Some(ft) = shot.full_tex.as_ref().filter(|_| full_ok) {
                 return DisplayTex {
                     linear: ft.linear_id,
                     nearest: ft.nearest_id,
@@ -3269,7 +3406,7 @@ impl SecondLookApp {
                     w: ft.w as f32,
                     h: ft.h as f32,
                     respect_nearest_zoom: true,
-                    hi: shot.full_hi.clone(),
+                    hi: if self.preview_pair { None } else { shot.full_hi.clone() },
                 };
             }
             return DisplayTex {
@@ -3281,7 +3418,7 @@ impl SecondLookApp {
                 w: base_w,
                 h: base_h,
                 respect_nearest_zoom: true,
-                hi: shot.full_hi.clone(),
+                hi: if self.preview_pair { None } else { shot.full_hi.clone() },
             };
         }
 
@@ -3412,6 +3549,7 @@ impl SecondLookApp {
                         w: hi.w,
                         h: hi.h,
                         rgb: out,
+                        alpha: hi.alpha.clone(),
                     },
                     mips,
                 )
@@ -3454,6 +3592,7 @@ impl SecondLookApp {
             a_ptr: Arc::as_ptr(ha) as usize,
             b_ptr: Arc::as_ptr(hb) as usize,
             gain_key: (self.diff_gain * 10.0).round() as u32,
+            gen_key: self.ev_gen,
         })
     }
 
@@ -3549,68 +3688,44 @@ impl SecondLookApp {
         };
         let src_path = shot.source_path.clone();
         let params = preview_from_vals(&self.preview_vals);
-        let stem = src_path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "image".to_string());
-        let file_name = format!("{stem}_edited.tif");
+        let angle = shot.straighten_deg;
+        let stem = src_path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "image".to_string());
+        let file_name = format!("{stem}_edited.png");
         let dir = src_path.parent().map(|p| p.to_path_buf());
         let tx = self.tx.clone();
         self.export_busy = true;
-        self.status = AppStatus::Exporting;
-        let spawn_res = thread::Builder::new()
-            .name("export-tiff".to_string())
-            .spawn(move || {
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut dlg = rfd::FileDialog::new()
-                        .add_filter("TIFF", &["tif", "tiff"])
-                        .set_file_name(&file_name);
-                    if let Some(d) = &dir {
-                        dlg = dlg.set_directory(d);
-                    }
-                    let Some(save_path) = dlg.save_file() else {
-                        return Ok((None, 0));
-                    };
-                    let hi = raw_support::decode_hi_rgba(&src_path)?;
-                    let (img, bits) = hi_to_tiff_image(hi, &params);
-                    save_tiff(img, &save_path)?;
-                    logging::log(&format!(
-                        "exported {bits}-bit TIFF {} <- {}",
-                        save_path.display(),
-                        src_path.display()
-                    ));
-                    Ok((Some(save_path), bits))
-                }));
-                match res {
-                    Ok(Ok((saved, bits))) => {
-                        let _ = tx.send(WorkerMsg::ExportDone {
-                            saved,
-                            bits,
-                            err: None,
-                        });
-                    }
-                    Ok(Err(err)) => {
-                        let _ = tx.send(WorkerMsg::ExportDone {
-                            saved: None,
-                            bits: 0,
-                            err: Some(err),
-                        });
-                    }
-                    Err(payload) => {
-                        let _ = tx.send(WorkerMsg::ExportDone {
-                            saved: None,
-                            bits: 0,
-                            err: Some(format!(
-                                "panic: {}",
-                                logging::panic_message(&payload)
-                            )),
-                        });
-                    }
+        let spawn_res = thread::Builder::new().name("export-image".to_string()).spawn(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut dlg = rfd::FileDialog::new().add_filter("PNG", &["png"]).add_filter("JPEG", &["jpg", "jpeg"]).add_filter("TIFF", &["tif", "tiff"]).set_file_name(&file_name);
+                if let Some(d) = &dir {
+                    dlg = dlg.set_directory(d);
                 }
-            });
-        if let Err(err) = spawn_res {
+                let Some(mut save_path) = dlg.save_file() else { return Ok(None); };
+                if save_path.extension().is_none() {
+                    save_path.set_extension("png");
+                }
+                let ext_l = save_path.extension().and_then(|s| s.to_str()).unwrap_or("png").to_ascii_lowercase();
+                let fmt = match ext_l.as_str() { "tif" | "tiff" => "TIFF", "jpg" | "jpeg" => "JPEG", _ => "PNG" }.to_string();
+                let _ = tx.send(WorkerMsg::ExportStarted);
+                let hi = raw_support::decode_hi_rgba(&src_path)?;
+                let (mut img, _) = hi_to_dynamic(hi, &params);
+                if angle.abs() > 0.01 {
+                    img = horizon::straighten_dynamic(&img, angle);
+                }
+                let bits = save_image(img, &save_path)?;
+                logging::log(&format!("exported {}-bit {} {} <- {}", bits, fmt, save_path.display(), src_path.display()));
+                Ok(Some((save_path, bits, fmt)))
+            }));
+            match res {
+                Ok(Ok(Some((saved, bits, fmt)))) => { let _ = tx.send(WorkerMsg::ExportDone { saved: Some(saved), bits, fmt, err: None }); }
+                Ok(Ok(None)) => { let _ = tx.send(WorkerMsg::ExportDone { saved: None, bits: 0, fmt: String::new(), err: None }); }
+                Ok(Err(err)) => { let _ = tx.send(WorkerMsg::ExportDone { saved: None, bits: 0, fmt: String::new(), err: Some(err) }); }
+                Err(payload) => { let _ = tx.send(WorkerMsg::ExportDone { saved: None, bits: 0, fmt: String::new(), err: Some(format!("panic: {}", logging::panic_message(&payload))) }); }
+            }
+        });
+        if let Err(e) = spawn_res {
             self.export_busy = false;
-            self.status = AppStatus::ExportFailed(err.to_string());
+            self.status = AppStatus::ExportFailed(e.to_string());
         }
     }
 
@@ -3620,8 +3735,10 @@ impl SecondLookApp {
         }
         let mut paths: Vec<PathBuf> = Vec::new();
         for shot in [self.shot_a.as_ref(), self.shot_b.as_ref()].into_iter().flatten() {
-            if (raw_support::is_heic_path(&shot.source_path)
-                || raw_support::is_raw_path(&shot.source_path))
+            let ext = shot.source_path.extension().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase());
+            if raw_support::is_heic_path(&shot.source_path)
+                || raw_support::is_raw_path(&shot.source_path)
+                || matches!(ext.as_deref(), Some("png") | Some("tif") | Some("tiff"))
                 && !paths.contains(&shot.source_path)
             {
                 paths.push(shot.source_path.clone());
@@ -3654,7 +3771,7 @@ impl SecondLookApp {
                     for p in paths {
                         let out_res = raw_support::decode_hi_rgba(&p).and_then(|hi| {
                             let out_path = unique_tiff_path(&p);
-                            let (img, bits) = hi_to_tiff_image(hi, &default_params);
+                            let (img, bits) = hi_to_dynamic(hi, &default_params);
                             save_tiff(img, &out_path)?;
                             Ok((out_path, bits))
                         });
@@ -3714,73 +3831,60 @@ impl SecondLookApp {
     }
 
     fn ensure_ev_preview(&mut self, ctx: &egui::Context) {
-        if self.preview_pair {
-            return;
-        }
+        if self.preview_pair { return; }
         let p = preview_from_vals(&self.preview_vals);
-        if !preview_params_active(&p) {
-            return;
-        }
-        let shot = if self.compare_mode && self.shot_b.is_some() {
-            self.shot_b.as_ref()
-        } else {
-            self.shot_a.as_ref()
-        };
-        let Some(shot) = shot else {
-            return;
-        };
-        let tex_id = shot.texture.id();
-        let key = [
-            (p.ev * 100.0).round() as i32,
-            p.wb.round() as i32,
-            p.vibr.round() as i32,
-            p.sat.round() as i32,
-            p.con.round() as i32,
-        ];
-        let have_current = self
-            .ev_preview_tex
-            .as_ref()
-            .map(|(t, k, _)| *t == tex_id && *k == key)
-            .unwrap_or(false);
-        if have_current || self.ev_in_flight {
-            return;
-        }
+        if !preview_params_active(&p) { return; }
+        let shot = if self.compare_mode && self.shot_b.is_some() { self.shot_b.as_ref() } else { self.shot_a.as_ref() };
+        let Some(shot) = shot else { return; };
+        let base_tex = shot.texture.id();
+        let key = Self::preview_key_of(&p);
+        let have = self.ev_preview.as_ref().map(|e| e.base_tex == base_tex && e.key == key).unwrap_or(false);
+        if have || self.ev_in_flight { return; }
         self.ev_in_flight = true;
         let rgba = shot.rgba.clone();
         let tx = self.ev_tx.clone();
         thread::spawn(move || {
             let out = apply_preview_rgba(&rgba, &p);
-            let _ = tx.send((tex_id, key, out));
+            let feedback = Feedback::from_rgba(&out);
+            let clip = analysis::build_clip_masks(&out);
+            let _ = tx.send(EvResp { base_tex, key, rgba: out, feedback, clip });
         });
         ctx.request_repaint_after(Duration::from_millis(16));
     }
-
     fn ev_texture_for(&self, shot: &Shot) -> Option<TextureHandle> {
-        let p = preview_from_vals(&self.preview_vals);
-        if !preview_params_active(&p) {
-            return None;
-        }
-        if let Some((tid, _, h)) = &self.ev_preview_tex {
-            if *tid == shot.texture.id() {
-                return Some(h.clone());
-            }
-        }
-        None
+        if !preview_params_active(&preview_from_vals(&self.preview_vals)) { return None; }
+        self.ev_preview.as_ref().filter(|e| e.base_tex == shot.texture.id()).map(|e| e.tex.clone())
     }
-
     fn ev_texture_nearest_for(&self, shot: &Shot) -> Option<TextureHandle> {
-        let p = preview_from_vals(&self.preview_vals);
-        if !preview_params_active(&p) {
-            return None;
-        }
-        if let Some((tid, _, h)) = &self.ev_preview_tex_near {
-            if *tid == shot.texture.id() {
-                return Some(h.clone());
-            }
+        if !preview_params_active(&preview_from_vals(&self.preview_vals)) { return None; }
+        self.ev_preview.as_ref().filter(|e| e.base_tex == shot.texture.id()).map(|e| e.tex_near.clone())
+    }
+    fn edit_preview_rgba_for(&self, shot: &Shot) -> Option<&RgbaImage> {
+        if self.preview_pair || !preview_params_active(&preview_from_vals(&self.preview_vals)) { return None; }
+        let target = if self.compare_mode && self.shot_b.is_some() { self.shot_b.as_ref() } else { self.shot_a.as_ref() };
+        let target = target?;
+        if !std::ptr::eq(target, shot) { return None; }
+        self.ev_preview.as_ref().filter(|e| e.base_tex == shot.texture.id()).map(|e| &e.rgba)
+    }
+    fn preview_clips_for(&self, shot: &Shot) -> Option<(egui::TextureId, egui::TextureId)> {
+        if self.edit_preview_rgba_for(shot).is_some() {
+            return self.ev_preview.as_ref().filter(|e| e.base_tex == shot.texture.id()).map(|e| (e.clip_sh.id(), e.clip_hi.id()));
         }
         None
     }
 
+    fn diff_input_rgba<'a>(&'a self, s: &'a Shot) -> &'a RgbaImage {
+        self.edit_preview_rgba_for(s).unwrap_or(&s.rgba)
+    }
+
+    fn effective_feedback(&self, shot: &Shot) -> Feedback {
+        if self.edit_preview_rgba_for(shot).is_some() {
+            if let Some(ev) = self.ev_preview.as_ref() {
+                return ev.feedback.clone();
+            }
+        }
+        shot.feedback.clone()
+    }
     fn do_match_a(&mut self, kind: AdjustKind) {
         let (Some(a), Some(b)) = (self.shot_a.as_ref(), self.shot_b.as_ref()) else {
             return;
@@ -4058,8 +4162,8 @@ impl SecondLookApp {
             if let (Some(a), Some(b)) = (self.shot_a.as_ref(), self.shot_b.as_ref()) {
                 let ha = self.select_display_tex(a).hi;
                 let hb = self.select_display_tex(b).hi;
-                let pa = sample_shot_u16(a, u0, v0, ha.as_deref());
-                let pb = sample_shot_u16(b, u0, v0, hb.as_deref());
+                let pa = self.edit_preview_rgba_for(a).map(|m| { let c = sample_rgba_nearest(m, u0, v0); [c[0] as u16 * 257, c[1] as u16 * 257, c[2] as u16 * 257] }).unwrap_or_else(|| sample_shot_u16(a, u0, v0, ha.as_deref()));
+                let pb = self.edit_preview_rgba_for(b).map(|m| { let c = sample_rgba_nearest(m, u0, v0); [c[0] as u16 * 257, c[1] as u16 * 257, c[2] as u16 * 257] }).unwrap_or_else(|| sample_shot_u16(b, u0, v0, hb.as_deref()));
                 let g = self.diff_gain;
                 self.loupe_last_rgb = [
                     ((pb[0] as f32 - pa[0] as f32).abs() * g / 257.0).clamp(0.0, 255.0) as u8,
@@ -4075,7 +4179,7 @@ impl SecondLookApp {
             };
             if let Some(sh) = shot_rgb_src {
                 let hi = self.select_display_tex(sh).hi;
-                self.loupe_last_rgb = sample_shot_rgb(sh, u0, v0, hi.as_deref());
+                self.loupe_last_rgb = self.edit_preview_rgba_for(sh).map(|m| sample_rgba_nearest(m, u0, v0)).unwrap_or_else(|| sample_shot_rgb(sh, u0, v0, hi.as_deref()));
             }
         }
     }
@@ -6486,6 +6590,8 @@ impl SecondLookApp {
                         feedback: decoded.feedback,
                         full_hi,
                         full_tex,
+                        horizon_tilt: decoded.horizon_tilt,
+                        straighten_deg: 0.0,
                     };
                     self.status = AppStatus::Loaded {
                         name: shot.name.clone(),
@@ -6493,7 +6599,6 @@ impl SecondLookApp {
                         h: shot.original_size.1,
                         partial: decoded.partial_raw,
                     };
-                    self.reset_adjustments();
                     if self.preview_pair {
                         self.teardown_preview_pair();
                     }
@@ -6531,20 +6636,21 @@ impl SecondLookApp {
                         AppStatus::DecodeFailed { name, err }
                     };
                 }
+                WorkerMsg::ExportStarted => {
+                    self.status = AppStatus::Exporting;
+                }
                 WorkerMsg::ExportDone {
                     saved,
                     bits,
+                    fmt,
                     err,
                 } => {
                     self.export_busy = false;
                     if let Some(err) = err {
                         self.status = AppStatus::ExportFailed(err);
                     } else if let Some(path) = saved {
-                        let name = path
-                            .file_name()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| path.display().to_string());
-                        self.status = AppStatus::Exported { name, bits };
+                        let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
+                        self.status = AppStatus::Exported { name, bits, fmt };
                     }
                 }
                 WorkerMsg::TiffConvertStarted => {
@@ -7923,6 +8029,8 @@ impl eframe::App for SecondLookApp {
                     );
                     ui.add_space(6.0);
 
+                    let fa = self.effective_feedback(a);
+                    let fb = self.effective_feedback(b);
                     egui::Grid::new("compare_metrics_grid")
                         .num_columns(4)
                         .spacing(Vec2::new(10.0, 5.0))
@@ -7938,52 +8046,52 @@ impl eframe::App for SecondLookApp {
                             let rows: [(String, String, String, String); 6] = [
                                 (
                                     tr(lang, "m_exposure_ev").to_string(),
-                                    format!("{:+.2}", a.feedback.ev_offset()),
-                                    format!("{:+.2}", b.feedback.ev_offset()),
-                                    format!("{:+.2}", b.feedback.ev_offset() - a.feedback.ev_offset()),
+                                    format!("{:+.2}", fa.ev_offset()),
+                                    format!("{:+.2}", fb.ev_offset()),
+                                    format!("{:+.2}", fb.ev_offset() - fa.ev_offset()),
                                 ),
                                 (
                                     tr(lang, "m_wb").to_string(),
-                                    format!("{:.2}", a.feedback.warmth),
-                                    format!("{:.2}", b.feedback.warmth),
-                                    format!("{:+.2}", b.feedback.warmth - a.feedback.warmth),
+                                    format!("{:.2}", fa.warmth),
+                                    format!("{:.2}", fb.warmth),
+                                    format!("{:+.2}", fb.warmth - fa.warmth),
                                 ),
                                 (
                                     tr(lang, "m_contrast").to_string(),
-                                    format!("{:.3}", a.feedback.contrast_std),
-                                    format!("{:.3}", b.feedback.contrast_std),
+                                    format!("{:.3}", fa.contrast_std),
+                                    format!("{:.3}", fb.contrast_std),
                                     format!(
                                         "{:+.3}",
-                                        b.feedback.contrast_std - a.feedback.contrast_std
+                                        fb.contrast_std - fa.contrast_std
                                     ),
                                 ),
                                 (
                                     tr(lang, "m_sat").to_string(),
-                                    format!("{:.0}%", a.feedback.saturation_mean * 100.0),
-                                    format!("{:.0}%", b.feedback.saturation_mean * 100.0),
+                                    format!("{:.0}%", fa.saturation_mean * 100.0),
+                                    format!("{:.0}%", fb.saturation_mean * 100.0),
                                     format!(
                                         "{:+.0}%",
-                                        (b.feedback.saturation_mean - a.feedback.saturation_mean)
+                                        (fb.saturation_mean - fa.saturation_mean)
                                             * 100.0
                                     ),
                                 ),
                                 (
                                     tr(lang, "m_shadows").to_string(),
-                                    format!("{:.2}%", a.feedback.crushed_shadows * 100.0),
-                                    format!("{:.2}%", b.feedback.crushed_shadows * 100.0),
+                                    format!("{:.2}%", fa.crushed_shadows * 100.0),
+                                    format!("{:.2}%", fb.crushed_shadows * 100.0),
                                     format!(
                                         "{:+.2}%",
-                                        (b.feedback.crushed_shadows - a.feedback.crushed_shadows)
+                                        (fb.crushed_shadows - fa.crushed_shadows)
                                             * 100.0
                                     ),
                                 ),
                                 (
                                     tr(lang, "m_highlights").to_string(),
-                                    format!("{:.2}%", a.feedback.clipped_highlights * 100.0),
-                                    format!("{:.2}%", b.feedback.clipped_highlights * 100.0),
+                                    format!("{:.2}%", fa.clipped_highlights * 100.0),
+                                    format!("{:.2}%", fb.clipped_highlights * 100.0),
                                     format!(
                                         "{:+.2}%",
-                                        (b.feedback.clipped_highlights - a.feedback.clipped_highlights)
+                                        (fb.clipped_highlights - fa.clipped_highlights)
                                             * 100.0
                                     ),
                                 ),
@@ -8052,14 +8160,15 @@ impl eframe::App for SecondLookApp {
                     };
                     let (hrect, _) =
                         ui.allocate_exact_size(Vec2::new(ui.available_width(), 115.0), Sense::hover());
-                    paint_histogram(ui.painter(), hrect, &a.feedback, 1.0);
+                    let fb_eff = self.effective_feedback(a);
+                    paint_histogram(ui.painter(), hrect, &fb_eff, 1.0);
                     ui.label(
                         egui::RichText::new(tr(lang, "hist_caption"))
                             .size(10.5)
                             .color(MUTED),
                     );
                     ui.add_space(8.0);
-                    for line in a.feedback.full_advice(lang) {
+                    for line in fb_eff.full_advice(lang) {
                         ui.label(egui::RichText::new(line).size(12.5).color(INK));
                         ui.add_space(6.0);
                     }
@@ -8068,16 +8177,16 @@ impl eframe::App for SecondLookApp {
                         lang,
                         "stat_median_line",
                         &[
-                            ("med", &format!("{:.2}", a.feedback.luma_median)),
-                            ("mean", &format!("{:.3}", a.feedback.luma_mean_linear)),
+                            ("med", &format!("{:.2}", fb_eff.luma_median)),
+                            ("mean", &format!("{:.3}", fb_eff.luma_mean_linear)),
                         ],
                     ));
                     ui.label(trf(
                         lang,
                         "stat_contrast_line",
                         &[
-                            ("contrast", &format!("{:.3}", a.feedback.contrast_std)),
-                            ("sat", &format!("{:.0}", a.feedback.saturation_mean * 100.0)),
+                            ("contrast", &format!("{:.3}", fb_eff.contrast_std)),
+                            ("sat", &format!("{:.0}", fb_eff.saturation_mean * 100.0)),
                         ],
                     ));
                     if self.shot_b.is_some() {
@@ -8101,6 +8210,8 @@ impl eframe::App for SecondLookApp {
         if self.compare_mode {
             if let (Some(a), Some(b)) = (&self.shot_a, &self.shot_b) {
                 'bottom: {
+                    let fa = self.effective_feedback(a);
+                    let fb = self.effective_feedback(b);
                 if self.preview_pair && !self.bottom_panel_collapsed {
                     let open_h = 264.0 * smoothstep(self.edit_split_t.clamp(0.0, 1.0));
                     egui::Panel::bottom("compare_bottom_edit_pair")
@@ -8147,11 +8258,11 @@ impl eframe::App for SecondLookApp {
                                         SLOT_A_COLOR,
                                         &a.name,
                                         a.original_size,
-                                        &a.feedback,
+                                        &fa,
                                         lang,
                                         self.prev_center_scene.as_ref(),
                                     );
-                                    draw_delta_panel(ui, rect_mid, &a.feedback, &b.feedback, lang, self.prev_center_scene.as_ref());
+                                    draw_delta_panel(ui, rect_mid, &fa, &fb, lang, self.prev_center_scene.as_ref());
                                     draw_analysis_card(
                                         ui,
                                         rect_b,
@@ -8159,7 +8270,7 @@ impl eframe::App for SecondLookApp {
                                         SLOT_B_COLOR,
                                         &b.name,
                                         b.original_size,
-                                        &b.feedback,
+                                        &fb,
                                         lang,
                                         self.prev_center_scene.as_ref(),
                                     );
@@ -8219,11 +8330,11 @@ impl eframe::App for SecondLookApp {
                                     SLOT_A_COLOR,
                                     &a.name,
                                     a.original_size,
-                                    &a.feedback,
+                                    &fa,
                                     lang,
                                     self.prev_center_scene.as_ref(),
                                 );
-                                draw_delta_panel(ui, rect_mid, &a.feedback, &b.feedback, lang, self.prev_center_scene.as_ref());
+                                draw_delta_panel(ui, rect_mid, &fa, &fb, lang, self.prev_center_scene.as_ref());
                                 draw_analysis_card(
                                     ui,
                                     rect_b,
@@ -8231,7 +8342,7 @@ impl eframe::App for SecondLookApp {
                                     SLOT_B_COLOR,
                                     &b.name,
                                     b.original_size,
-                                    &b.feedback,
+                                    &fb,
                                     lang,
                                     self.prev_center_scene.as_ref(),
                                 );
@@ -8252,7 +8363,7 @@ impl eframe::App for SecondLookApp {
             let mut view_diff = self.view_diff;
             let clip_hi_on = self.clip_hi_overlay ^ hold_hi;
             let clip_sh_on = self.clip_sh_overlay ^ hold_sh;
-            let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+            let pointer_pos = if input_blocked_central || self.settings_open { None } else { ctx.input(|i| i.pointer.hover_pos()) };
             let mut hovered_hex: Option<String> = None;
             self.center_pane_rect = Some(ui.available_rect_before_wrap());
             self.loupe_frames.clear();
@@ -8322,8 +8433,8 @@ impl eframe::App for SecondLookApp {
 
                         let draw_a = view_draw_rect(r_a, base_a, &view_a);
                         let draw_b = view_draw_rect(r_b, base_b, &view_b);
-                        paint_shot(ui, a, draw_a, full_uv(), r_a, loading_amount, clip_hi_on, clip_sh_on, self.settings.pixel_zoom && view_a.zoom > 1.02, sa);
-                        paint_shot(ui, b, draw_b, full_uv(), r_b, loading_amount, clip_hi_on, clip_sh_on, self.settings.pixel_zoom && view_b.zoom > 1.02, sb);
+                        paint_shot(ui, a, draw_a, full_uv(), r_a, loading_amount, clip_hi_on, clip_sh_on, self.settings.pixel_zoom && view_a.zoom > 1.02, sa, self.preview_clips_for(a));
+                        paint_shot(ui, b, draw_b, full_uv(), r_b, loading_amount, clip_hi_on, clip_sh_on, self.settings.pixel_zoom && view_b.zoom > 1.02, sb, self.preview_clips_for(b));
                         self.loupe_frames.push(LoupeFrame {
                             tex: sa.linear,
                             tex_near: sa.nearest,
@@ -8412,8 +8523,8 @@ impl eframe::App for SecondLookApp {
                             );
                         }
                         if self.settings.color_probe && !self.loupe_on && loading_amount < 0.01 && !(cfg!(feature = "pro") && self.settings_open) {
-                            let p = paint_color_probe(ui, r_a, draw_a, full_uv(), pointer_pos, a, "A", Some((b, "B")), scene_opt, sa.hi.as_deref(), sb.hi.as_deref());
-                            let q = paint_color_probe(ui, r_b, draw_b, full_uv(), pointer_pos, b, "B", Some((a, "A")), scene_opt, sb.hi.as_deref(), sa.hi.as_deref());
+                            let p = paint_color_probe(ui, r_a, draw_a, full_uv(), pointer_pos, a, "A", Some((b, "B")), scene_opt, sa.hi.as_deref(), sb.hi.as_deref(), self.edit_preview_rgba_for(a), self.edit_preview_rgba_for(b));
+                            let q = paint_color_probe(ui, r_b, draw_b, full_uv(), pointer_pos, b, "B", Some((a, "A")), scene_opt, sb.hi.as_deref(), sa.hi.as_deref(), self.edit_preview_rgba_for(b), self.edit_preview_rgba_for(a));
                             hovered_hex = p.or(q);
                         }
                         if loading_amount < 0.01 {
@@ -8471,7 +8582,7 @@ impl eframe::App for SecondLookApp {
                         let fit_view = ViewTransform::default();
                         let draw_full_b = view_draw_rect(pane, base_b, &fit_view);
                         let draw_full_a = view_draw_rect(pane, base_a, &fit_view);
-                        paint_shot(ui, b, draw_full_b, full_uv(), pane, loading_amount, clip_hi_on, clip_sh_on, false, sb);
+                        paint_shot(ui, b, draw_full_b, full_uv(), pane, loading_amount, clip_hi_on, clip_sh_on, false, sb, self.preview_clips_for(b));
 
                         let u_max =
                             ((split_x - draw_full_a.left()) / draw_full_a.width()).clamp(0.0, 1.0);
@@ -8483,7 +8594,7 @@ impl eframe::App for SecondLookApp {
                                 pos2(right_x, draw_full_a.bottom()),
                             );
                             let uv_a = Rect::from_min_max(pos2(0.0, 0.0), pos2(u_max, 1.0));
-                            paint_shot(ui, a, rect_a_vis, uv_a, pane, loading_amount, clip_hi_on, clip_sh_on, false, sa);
+                            paint_shot(ui, a, rect_a_vis, uv_a, pane, loading_amount, clip_hi_on, clip_sh_on, false, sa, self.preview_clips_for(a));
                             layer_a = a.glass_blur.clone().map(|tex| glass::GlassLayer {
                                 tex,
                                 draw_rect: rect_a_vis,
@@ -8588,7 +8699,7 @@ impl eframe::App for SecondLookApp {
                             } else {
                                 (sb.hi.as_deref(), sa.hi.as_deref())
                             };
-                            hovered_hex = paint_color_probe(ui, pane, dr, full_uv(), pointer_pos, ms, ml, Some((os, ol)), scene_opt, mhi, ohi);
+                            hovered_hex = paint_color_probe(ui, pane, dr, full_uv(), pointer_pos, ms, ml, Some((os, ol)), scene_opt, mhi, ohi, self.edit_preview_rgba_for(ms), self.edit_preview_rgba_for(os));
                         }
                         if loading_amount < 0.01 {
                             let bot_inset = if self.bottom_panel_collapsed { 30.0 } else { 0.0 };
@@ -8642,14 +8753,16 @@ impl eframe::App for SecondLookApp {
                         if native_diff.is_none() {
                             let need_update = match &self.diff_cache {
                                 Some((ta, tb, gk, _, _, _)) => {
-                                    *ta != a.texture.id() || *tb != b.texture.id() || *gk != gain_key
+                                    *ta != a.texture.id() || *tb != b.texture.id() || *gk != (gain_key, self.ev_gen)
                                 }
                                 None => true,
                             };
                             if need_update {
-                                let (tex, tex_near, gtex) = compute_diff_texture(&ctx, a, b, self.diff_gain);
+                                let ra_src = self.diff_input_rgba(a);
+                                let rb_src = self.diff_input_rgba(b);
+                                let (tex, tex_near, gtex) = compute_diff_texture(&ctx, ra_src, rb_src, self.diff_gain);
                                 self.diff_cache =
-                                    Some((a.texture.id(), b.texture.id(), gain_key, tex, gtex, tex_near));
+                                    Some((a.texture.id(), b.texture.id(), (gain_key, self.ev_gen), tex, gtex, tex_near));
                             }
                         }
                         let (draw_tex_id, diff_size, dtex, dtn, diff_glass) = if let Some(ft) = &native_diff {
@@ -8761,6 +8874,7 @@ impl eframe::App for SecondLookApp {
                         clip_sh_on,
                         self.settings.pixel_zoom && view_a.zoom > 1.02,
                         &ss,
+                        self.preview_clips_for(shown),
                     );
                     self.loupe_frames.push(LoupeFrame {
                         tex: ss.linear,
@@ -8835,6 +8949,8 @@ impl eframe::App for SecondLookApp {
                             None,
                             scene_opt,
                             ss.hi.as_deref(),
+                            None,
+                            self.edit_preview_rgba_for(shown),
                             None,
                         );
                     }

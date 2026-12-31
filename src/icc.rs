@@ -18,6 +18,7 @@ mod platform {
     const PROFILE_READ: u32 = 1;
     const OPEN_EXISTING: u32 = 3;
     const BM_16B_RGB: u32 = 0x000A;
+    const BM_XBGRQUADS_RGB_ORDER: u32 = 0x0010;
     const INTENT_RELATIVE_COLORIMETRIC: u32 = 1;
     const BEST_MODE: u32 = 0x0003;
 
@@ -99,20 +100,10 @@ mod platform {
             .clone()
     }
 
-    pub fn convert_rgb16_to_srgb(icc: &[u8], rgb: &[u16], w: u32, h: u32) -> Option<Vec<u16>> {
-        if icc.len() < 128 || w == 0 || h == 0 {
+    fn open_transform(icc: &[u8]) -> Option<(ProfileGuard, ProfileGuard, TransformGuard)> {
+        if icc.len() < 128 || icc.get(16..20) != Some(b"RGB ") || icc.len() > u32::MAX as usize {
             return None;
         }
-        if icc.get(16..20) != Some(b"RGB ") {
-            return None;
-        }
-        let count = (w as usize).checked_mul(h as usize)?.checked_mul(3)?;
-        if rgb.len() < count || icc.len() > u32::MAX as usize || count > (u32::MAX as usize / 2) {
-            return None;
-        }
-        let tight_stride = w.checked_mul(6)?;
-        let stride_bytes = (tight_stride + 3) & !3;
-
         let mut src_desc = RawProfile {
             dw_type: PROFILE_MEMBUFFER,
             data: icc.as_ptr() as *mut c_void,
@@ -147,13 +138,26 @@ mod platform {
         if xform.is_null() {
             return None;
         }
-        let xform_guard = TransformGuard(xform);
+        Some((src_guard, dst_guard, TransformGuard(xform)))
+    }
+
+    pub fn convert_rgb16_to_srgb(icc: &[u8], rgb: &[u16], w: u32, h: u32) -> Option<Vec<u16>> {
+        let count = (w as usize).checked_mul(h as usize)?.checked_mul(3)?;
+        if rgb.len() < count || w == 0 || h == 0 {
+            return None;
+        }
+        let (_s, _d, xform) = open_transform(icc)?;
+        let tight_stride = w.checked_mul(6)?;
+        let stride_bytes = (tight_stride + 3) & !3;
+        if stride_bytes > u32::MAX {
+            return None;
+        }
 
         let mut out = vec![0u16; count];
         if stride_bytes == tight_stride {
             let ok = unsafe {
                 TranslateBitmapBits(
-                    xform_guard.0,
+                    xform.0,
                     rgb.as_ptr() as *mut c_void,
                     BM_16B_RGB,
                     w,
@@ -179,7 +183,7 @@ mod platform {
         }
         let ok = unsafe {
             TranslateBitmapBits(
-                xform_guard.0,
+                xform.0,
                 src_padded.as_mut_ptr() as *mut c_void,
                 BM_16B_RGB,
                 w,
@@ -202,6 +206,41 @@ mod platform {
         }
         Some(out)
     }
+
+    pub fn convert_rgba8_to_srgb(icc: &[u8], rgba: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let stride_bytes = w.checked_mul(4)?;
+        let count = (stride_bytes as usize).checked_mul(h as usize)?;
+        if rgba.len() < count || stride_bytes > u32::MAX {
+            return None;
+        }
+        let (_s, _d, xform) = open_transform(icc)?;
+        let mut out = vec![0u8; count];
+        let ok = unsafe {
+            TranslateBitmapBits(
+                xform.0,
+                rgba.as_ptr() as *mut c_void,
+                BM_XBGRQUADS_RGB_ORDER,
+                w,
+                h,
+                stride_bytes,
+                out.as_mut_ptr() as *mut c_void,
+                BM_XBGRQUADS_RGB_ORDER,
+                stride_bytes,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        for (dst, src) in out[..count].chunks_exact_mut(4).zip(rgba[..count].chunks_exact(4)) {
+            dst[3] = src[3];
+        }
+        Some(out)
+    }
 }
 
 #[cfg(not(windows))]
@@ -216,6 +255,10 @@ mod platform {
         _w: u32,
         _h: u32,
     ) -> Option<Vec<u16>> {
+        None
+    }
+
+    pub fn convert_rgba8_to_srgb(_icc: &[u8], _rgba: &[u8], _w: u32, _h: u32) -> Option<Vec<u8>> {
         None
     }
 }
@@ -233,5 +276,54 @@ pub fn to_srgb_in_place(icc: &[u8], rgb: &mut Vec<u16>, w: u32, h: u32) -> bool 
         true
     } else {
         false
+    }
+}
+
+pub fn to_rgba8_srgb_in_place(icc: &[u8], rgba: &mut [u8], w: u32, h: u32) -> bool {
+    if icc.is_empty() || icc.get(16..20) != Some(b"RGB ") {
+        return false;
+    }
+    if let Some(converted) = platform::convert_rgba8_to_srgb(icc, rgba, w, h) {
+        let n = rgba.len().min(converted.len());
+        rgba[..n].copy_from_slice(&converted[..n]);
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn srgb_to_srgb_identity_preserves_rgb_order_and_alpha() {
+        let Some(profile) = srgb_icc_bytes() else {
+            return;
+        };
+        let mut rgba: Vec<u8> = Vec::new();
+        let alphas = [0u8, 64, 128, 200, 255];
+        for (i, &a) in alphas.iter().enumerate() {
+            let base = [200u8, 80, 40, a];
+            let mut px = base;
+            px[0] = px[0].wrapping_add(i as u8);
+            rgba.extend_from_slice(&px);
+        }
+        let orig = rgba.clone();
+        let ok = to_rgba8_srgb_in_place(&profile, &mut rgba, alphas.len() as u32, 1);
+        assert!(ok, "sRGB to sRGB transform should succeed");
+        for i in 0..alphas.len() {
+            for c in 0..3 {
+                assert!(
+                    (rgba[i * 4 + c] as i32 - orig[i * 4 + c] as i32).abs() <= 2,
+                    "rgb channel mismatch at {}: got {} want {}",
+                    i,
+                    rgba[i * 4 + c],
+                    orig[i * 4 + c]
+                );
+            }
+            assert_eq!(rgba[i * 4 + 3], alphas[i], "alpha must not be touched");
+        }
     }
 }

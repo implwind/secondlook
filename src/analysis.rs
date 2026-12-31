@@ -116,6 +116,9 @@ impl Feedback {
         let mut bins_b = [0u32; HIST_BINS];
 
         for px in small.pixels() {
+            if px[3] < 16 {
+                continue;
+            }
             let r8 = px[0] as usize;
             let g8 = px[1] as usize;
             let b8 = px[2] as usize;
@@ -160,21 +163,20 @@ impl Feedback {
             bins_b[b8 * HIST_BINS / 256] += 1;
         }
 
-        let inv_n = 1.0 / total as f32;
+        let n_eff = luma_values.len().max(1);
+        if luma_values.is_empty() {
+            luma_values.push(0.0);
+        }
+        let inv_n = 1.0 / n_eff as f32;
         let luma_mean_linear = sum_lin_luma * inv_n;
         let contrast_std = {
             let mean_srgb = luma_values.iter().sum::<f32>() * inv_n;
-            (luma_values
-                .iter()
-                .map(|v| (v - mean_srgb).powi(2))
-                .sum::<f32>()
-                * inv_n)
-                .sqrt()
+            (luma_values.iter().map(|v| (v - mean_srgb).powi(2)).sum::<f32>() * inv_n).sqrt()
         };
-        luma_values.select_nth_unstable_by(total / 2, |a, b| {
+        luma_values.select_nth_unstable_by(n_eff / 2, |a, b| {
             a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
         });
-        let luma_median = luma_values[total / 2];
+        let luma_median = luma_values[n_eff / 2];
 
         let warmth = if wb_count > 0 {
             (wb_r / wb_count as f32) / (wb_b / wb_count as f32).max(1e-5)
@@ -191,9 +193,9 @@ impl Feedback {
             saturation_mean: sum_sat * inv_n,
             clipped_highlights: hi_clip as f32 * inv_n,
             crushed_shadows: sh_clip as f32 * inv_n,
-            hist_r: normalize_bins(&bins_r, total as u32),
-            hist_g: normalize_bins(&bins_g, total as u32),
-            hist_b: normalize_bins(&bins_b, total as u32),
+            hist_r: normalize_bins(&bins_r, n_eff as u32),
+            hist_g: normalize_bins(&bins_g, n_eff as u32),
+            hist_b: normalize_bins(&bins_b, n_eff as u32),
         }
     }
 
@@ -327,6 +329,9 @@ pub fn build_clip_masks(rgba: &RgbaImage) -> ClipMasks {
     let mut hi_buf = vec![0u8; n * 4];
 
     for (idx, px) in rgba.pixels().enumerate() {
+        if px[3] < 128 {
+            continue;
+        }
         let r = px[0];
         let g = px[1];
         let b = px[2];
@@ -856,4 +861,25 @@ fn overall_phrase(
         .map(|(_, s)| s)
         .collect();
     top.join(" ")
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transparent_pixels_not_counted_as_shadows_or_luma() {
+        let mut img = RgbaImage::from_pixel(80, 80, image::Rgba([0, 0, 0, 0]));
+        for y in 0..40 {
+            for x in 0..40 {
+                img.put_pixel(x + 20, y + 20, image::Rgba([128, 128, 128, 255]));
+            }
+        }
+        let fb = Feedback::from_rgba(&img);
+        assert!(fb.crushed_shadows < 0.02, "transparent bg counted as shadows: {}", fb.crushed_shadows);
+        assert!((fb.luma_mean_linear - 0.215).abs() < 0.02, "mean linear luma off: {}", fb.luma_mean_linear);
+        let m = build_clip_masks(&img);
+        assert_eq!(m.shadow.get_pixel(0, 0)[3], 0, "shadow overlay painted on transparent pixel");
+    }
 }

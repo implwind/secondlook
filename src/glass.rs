@@ -564,6 +564,7 @@ pub struct GlassTexture {
     view: wgpu::TextureView,
     key: u64,
     avg_luma: f32,
+    grid_luma: [f32; 256],
 }
 
 impl GlassTexture {
@@ -585,6 +586,30 @@ impl GlassTexture {
         } else {
             0.0
         };
+        let mut cell_sum = [0.0f32; 256];
+        let mut cell_cnt = [0u32; 256];
+        for y in 0..h {
+            let gy = ((y as usize * 16) / h as usize).min(15);
+            for x in 0..w {
+                let px = image.get_pixel(x, y);
+                if px.0[3] < 16 {
+                    continue;
+                }
+                let gx = ((x as usize * 16) / w as usize).min(15);
+                let idx = gy * 16 + gx;
+                cell_sum[idx] += (0.2126 * px.0[0] as f32
+                    + 0.7152 * px.0[1] as f32
+                    + 0.0722 * px.0[2] as f32)
+                    / 255.0;
+                cell_cnt[idx] += 1;
+            }
+        }
+        let mut grid_luma = [avg_luma; 256];
+        for i in 0..256 {
+            if cell_cnt[i] > 0 {
+                grid_luma[i] = cell_sum[i] / cell_cnt[i] as f32;
+            }
+        }
         let texture = shared.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("sl_glass_backdrop_tex"),
             size: wgpu::Extent3d {
@@ -624,7 +649,37 @@ impl GlassTexture {
             view,
             key: NEXT_TEX_KEY.fetch_add(1, Ordering::Relaxed),
             avg_luma,
+            grid_luma,
         }))
+    }
+
+    fn luma_in_uv(&self, u0: f32, v0: f32, u1: f32, v1: f32) -> f32 {
+        let (ua, ub) = (u0.clamp(0.0, 1.0), u1.clamp(0.0, 1.0));
+        let (va, vb) = (v0.clamp(0.0, 1.0), v1.clamp(0.0, 1.0));
+        let (umin, umax) = if ua <= ub { (ua, ub) } else { (ub, ua) };
+        let (vmin, vmax) = if va <= vb { (va, vb) } else { (vb, va) };
+        let mut sum = 0.0f32;
+        let mut wsum = 0.0f32;
+        for gy in 0..16usize {
+            let cy0 = gy as f32 / 16.0;
+            let cy1 = (gy + 1) as f32 / 16.0;
+            let ih = (cy1.min(vmax) - cy0.max(vmin)).max(0.0);
+            if ih <= 0.0 {
+                continue;
+            }
+            for gx in 0..16usize {
+                let cx0 = gx as f32 / 16.0;
+                let cx1 = (gx + 1) as f32 / 16.0;
+                let iw = (cx1.min(umax) - cx0.max(umin)).max(0.0);
+                if iw <= 0.0 {
+                    continue;
+                }
+                let area = iw * ih;
+                sum += self.grid_luma[gy * 16 + gx] * area;
+                wsum += area;
+            }
+        }
+        if wsum > 0.0 { sum / wsum } else { self.avg_luma }
     }
 }
 
@@ -870,14 +925,6 @@ fn uniform_adaptive_glass(
     if over.adaptive == Some(false) {
         return (1.0, 0.0);
     }
-    let tint_lum_early = color_luma_srgb([
-        tint_rgb[0] as f32 / 255.0,
-        tint_rgb[1] as f32 / 255.0,
-        tint_rgb[2] as f32 / 255.0,
-    ]);
-    if tint_alpha.clamp(0.0, 1.0) >= 0.6 && tint_lum_early >= 0.5 {
-        return (1.0, 0.0);
-    }
     let ad_strength = if over.adaptive.unwrap_or(p.adaptive_brightness) {
         p.adaptive_strength.clamp(0.0, 1.0)
     } else {
@@ -898,7 +945,15 @@ fn uniform_adaptive_glass(
         if layer.visible.width() > 0.1 && layer.visible.height() > 0.1 {
             let w = overlap_area(rect, layer.visible);
             if w > 0.0 {
-                luma_weighted += layer.tex.avg_luma * w;
+                let ov = rect.intersect(layer.visible);
+                let iw = layer.draw_rect.width().max(1e-4);
+                let ih = layer.draw_rect.height().max(1e-4);
+                let u0 = layer.uv.min.x + ((ov.left() - layer.draw_rect.left()) / iw) * layer.uv.width();
+                let u1 = layer.uv.min.x + ((ov.right() - layer.draw_rect.left()) / iw) * layer.uv.width();
+                let v0 = layer.uv.min.y + ((ov.top() - layer.draw_rect.top()) / ih) * layer.uv.height();
+                let v1 = layer.uv.min.y + ((ov.bottom() - layer.draw_rect.top()) / ih) * layer.uv.height();
+                let local_lum = layer.tex.luma_in_uv(u0, v0, u1, v1);
+                luma_weighted += local_lum * w;
                 layer_w_sum += w;
             }
         }
@@ -975,7 +1030,7 @@ fn make_shape_impl(
         if let Some(bg) = cache.get(&keys) {
             bg.clone()
         } else {
-            if cache.len() >= 256 {
+            if cache.len() >= 32 {
                 cache.clear();
             }
             let bg = shared.device.create_bind_group(&wgpu::BindGroupDescriptor {

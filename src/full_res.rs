@@ -50,6 +50,49 @@ fn lin_to_srgb(lin: f32) -> f32 {
     }
 }
 
+fn u16_to_f16_lut() -> &'static [u16; 65536] {
+    static LUT: OnceLock<Box<[u16; 65536]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut lut = Box::new([0u16; 65536]);
+        for (i, v) in lut.iter_mut().enumerate() {
+            *v = f16::from_f32(i as f32 / 65535.0).to_bits();
+        }
+        lut
+    })
+    .as_ref()
+}
+
+fn lin_to_srgb_f16_lut() -> &'static [u16; 16385] {
+    static LUT: OnceLock<Box<[u16; 16385]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut lut = Box::new([0u16; 16385]);
+        for (idx, v) in lut.iter_mut().enumerate() {
+            let lin = idx as f32 / 16384.0;
+            *v = f16::from_f32(lin_to_srgb(lin)).to_bits();
+        }
+        lut
+    })
+    .as_ref()
+}
+
+fn f16_to_f32_lut() -> &'static [f32; 65536] {
+    static LUT: OnceLock<Box<[f32; 65536]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut lut = Box::new([0.0f32; 65536]);
+        for (i, v) in lut.iter_mut().enumerate() {
+            *v = f16::from_bits(i as u16).to_f32();
+        }
+        lut
+    })
+    .as_ref()
+}
+
+#[inline(always)]
+fn pack_lins(lut: &[u16], lin: f32) -> u16 {
+    let idx = (lin.max(0.0).min(1.0) * 16384.0 + 0.5) as usize;
+    lut[idx]
+}
+
 pub fn fit_dims(w: u32, h: u32, max_side: u32) -> (u32, u32) {
     if w == 0 || h == 0 || max_side == 0 {
         return (1, 1);
@@ -67,6 +110,7 @@ pub struct HiBuf {
     pub w: u32,
     pub h: u32,
     pub rgb: Vec<u16>,
+    pub alpha: Option<Vec<u16>>,
 }
 
 impl HiBuf {
@@ -87,11 +131,24 @@ impl HiBuf {
     }
 
     pub fn rgba8_preview(&self, max_side: u32) -> RgbaImage {
-        downsample_rgb16_to_rgba8(&self.rgb, self.w, self.h, max_side)
+        match self.alpha.as_deref() {
+            None => downsample_rgb16_to_rgba8(&self.rgb, self.w, self.h, max_side),
+            Some(a) => rgba8_preview_impl(&self.rgb, Some(a), self.w, self.h, max_side),
+        }
     }
 }
 
 pub fn downsample_rgb16_to_rgba8(src: &[u16], w: u32, h: u32, max_side: u32) -> RgbaImage {
+    rgba8_preview_impl(src, None, w, h, max_side)
+}
+
+fn rgba8_preview_impl(
+    src: &[u16],
+    alpha: Option<&[u16]>,
+    w: u32,
+    h: u32,
+    max_side: u32,
+) -> RgbaImage {
     let wu = w.max(1);
     let hu = h.max(1);
     let expected = (wu as usize) * (hu as usize) * 3;
@@ -103,7 +160,8 @@ pub fn downsample_rgb16_to_rgba8(src: &[u16], w: u32, h: u32, max_side: u32) -> 
         return RgbaImage::new(wu, hu);
     };
     let (pw, ph) = fit_dims(wu, hu, max_side);
-    let rgb16 = if pw == wu && ph == hu {
+    let direct = pw == wu && ph == hu;
+    let rgb16 = if direct {
         buf.into_raw()
     } else {
         image::imageops::resize(&buf, pw, ph, image::imageops::FilterType::Triangle).into_raw()
@@ -118,7 +176,38 @@ pub fn downsample_rgb16_to_rgba8(src: &[u16], w: u32, h: u32, max_side: u32) -> 
                 row[x * 4] = ((rgb16[si] as u32 * 255 + 32767) / 65535) as u8;
                 row[x * 4 + 1] = ((rgb16[si + 1] as u32 * 255 + 32767) / 65535) as u8;
                 row[x * 4 + 2] = ((rgb16[si + 2] as u32 * 255 + 32767) / 65535) as u8;
-                row[x * 4 + 3] = 255;
+                row[x * 4 + 3] = match alpha {
+                    Some(al) => {
+                        let a16 = if direct {
+                            let i = y * wu as usize + x;
+                            if i < al.len() { Some(al[i]) } else { None }
+                        } else {
+                            let wu_us = wu as usize;
+                            let hu_us = hu as usize;
+                            let y0 = (y * hu_us) / phu;
+                            let y1 = (((y + 1) * hu_us + phu - 1) / phu).max(y0 + 1).min(hu_us);
+                            let x0 = (x * wu_us) / pwu;
+                            let x1 = (((x + 1) * wu_us + pwu - 1) / pwu).max(x0 + 1).min(wu_us);
+                            let mut sum = 0u64;
+                            let mut cnt = 0u64;
+                            for yy in y0..y1 {
+                                for xx in x0..x1 {
+                                    let i = yy * wu_us + xx;
+                                    if i < al.len() {
+                                        sum += al[i] as u64;
+                                        cnt += 1;
+                                    }
+                                }
+                            }
+                            if cnt > 0 { Some((sum / cnt) as u16) } else { None }
+                        };
+                        match a16 {
+                            Some(a) => ((a as u32 * 255 + 32767) / 65535) as u8,
+                            None => 255,
+                        }
+                    }
+                    None => 255,
+                };
             }
         });
     RgbaImage::from_raw(pw, ph, out).unwrap_or_else(|| RgbaImage::new(pw.max(1), ph.max(1)))
@@ -150,6 +239,10 @@ impl CpuMipChain {
         let mut levels: Vec<MipLevel> = Vec::new();
         let alpha_f16 = f16::from_f32(1.0).to_bits();
         let lut = u16_to_lin();
+        let u16_f16 = u16_to_f16_lut();
+        let slut = lin_to_srgb_f16_lut();
+        let flut = f16_to_lin();
+        let f2f = f16_to_f32_lut();
 
         let pitch0 = ((mw0 * 8 + 255) & !255).max(8);
         let u16_stride0 = (pitch0 / 2) as usize;
@@ -168,9 +261,9 @@ impl CpuMipChain {
                         let sx = x.min(wu.saturating_sub(1));
                         let si = (sy * wu + sx) * 3;
                         if si + 2 < src_len {
-                            row[x * 4] = f16::from_f32(src[si] as f32 / 65535.0).to_bits();
-                            row[x * 4 + 1] = f16::from_f32(src[si + 1] as f32 / 65535.0).to_bits();
-                            row[x * 4 + 2] = f16::from_f32(src[si + 2] as f32 / 65535.0).to_bits();
+                            row[x * 4] = u16_f16[src[si] as usize];
+                            row[x * 4 + 1] = u16_f16[src[si + 1] as usize];
+                            row[x * 4 + 2] = u16_f16[src[si + 2] as usize];
                         }
                         row[x * 4 + 3] = alpha_f16;
                     }
@@ -197,9 +290,9 @@ impl CpuMipChain {
                         }
                         if n > 0.0 {
                             let inv = 1.0 / n;
-                            row[x * 4] = f16::from_f32(lin_to_srgb(r * inv)).to_bits();
-                            row[x * 4 + 1] = f16::from_f32(lin_to_srgb(g * inv)).to_bits();
-                            row[x * 4 + 2] = f16::from_f32(lin_to_srgb(b * inv)).to_bits();
+                            row[x * 4] = pack_lins(slut, r * inv);
+                            row[x * 4 + 1] = pack_lins(slut, g * inv);
+                            row[x * 4 + 2] = pack_lins(slut, b * inv);
                         }
                         row[x * 4 + 3] = alpha_f16;
                     }
@@ -227,7 +320,6 @@ impl CpuMipChain {
             let ppu = pw as usize;
             let phu = ph as usize;
             if average_linear {
-                let flut = f16_to_lin();
                 next_data
                     .par_chunks_mut(u16_stride)
                     .enumerate()
@@ -252,9 +344,9 @@ impl CpuMipChain {
                                 }
                             }
                             let inv = if n > 0.0 { 1.0 / n } else { 1.0 };
-                            row[x * 4] = f16::from_f32(lin_to_srgb(r * inv)).to_bits();
-                            row[x * 4 + 1] = f16::from_f32(lin_to_srgb(g * inv)).to_bits();
-                            row[x * 4 + 2] = f16::from_f32(lin_to_srgb(b * inv)).to_bits();
+                            row[x * 4] = pack_lins(slut, r * inv);
+                            row[x * 4 + 1] = pack_lins(slut, g * inv);
+                            row[x * 4 + 2] = pack_lins(slut, b * inv);
                             row[x * 4 + 3] = alpha_f16;
                         }
                     });
@@ -276,9 +368,9 @@ impl CpuMipChain {
                                 let base = yy * prev_stride;
                                 for xx in x0..x1 {
                                     let i = base + xx * 4;
-                                    r += f16::from_bits(prev_data[i]).to_f32();
-                                    g += f16::from_bits(prev_data[i + 1]).to_f32();
-                                    b += f16::from_bits(prev_data[i + 2]).to_f32();
+                                    r += f2f[prev_data[i] as usize];
+                                    g += f2f[prev_data[i + 1] as usize];
+                                    b += f2f[prev_data[i + 2] as usize];
                                     n += 1.0;
                                 }
                             }
@@ -423,5 +515,90 @@ impl Drop for NativeTex {
         let mut r = self.renderer.write();
         r.free_texture(&self.linear_id);
         r.free_texture(&self.nearest_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hi_buf_preview_keeps_alpha() {
+        let buf = HiBuf {
+            w: 1,
+            h: 2,
+            rgb: vec![1000, 2000, 3000, 4000, 5000, 6000],
+            alpha: Some(vec![0, 65535]),
+        };
+        let img = buf.rgba8_preview(16);
+        assert_eq!((img.width(), img.height()), (1, 2));
+        assert_eq!(img.get_pixel(0, 0).0[3], 0);
+        assert_eq!(img.get_pixel(0, 1).0[3], 255);
+
+        let buf_none = HiBuf {
+            w: 1,
+            h: 2,
+            rgb: vec![1000, 2000, 3000, 4000, 5000, 6000],
+            alpha: None,
+        };
+        let img_none = buf_none.rgba8_preview(16);
+        assert_eq!(img_none.get_pixel(0, 0).0[3], 255);
+        assert_eq!(img_none.get_pixel(0, 1).0[3], 255);
+
+        let small_alpha = HiBuf {
+            w: 2,
+            h: 2,
+            rgb: vec![1000u16; 12],
+            alpha: Some(vec![0, 65535, 65535, 0]),
+        };
+        let scaled = small_alpha.rgba8_preview(1);
+        assert_eq!((scaled.width(), scaled.height()), (1, 1));
+        assert!((scaled.get_pixel(0, 0).0[3] as i32 - 127).abs() <= 1);
+    }
+
+    #[test]
+    fn mip_chain_alpha_and_shape() {
+        let src: Vec<u16> = vec![
+            32768, 16384, 49152, 65535, 0, 32768, 10000, 20000, 30000,
+            50000, 40000, 20000, 12345, 23456, 34567, 45678, 56789, 60000,
+            1111, 2222, 3333, 4444, 5555, 60000, 65000, 64000, 63000,
+        ];
+        assert_eq!(src.len(), 3 * 3 * 3);
+        let chain = CpuMipChain::from_rgb16(&src, 3, 3, 3, true);
+        let level = &chain.levels[0];
+        assert_eq!((level.w, level.h), (3, 3));
+        assert_eq!(level.pitch_bytes % 256, 0);
+        assert!(level.pitch_bytes >= 3 * 8);
+
+        let r0 = f16::from_bits(level.data[0]).to_f32();
+        let g0 = f16::from_bits(level.data[1]).to_f32();
+        let b0 = f16::from_bits(level.data[2]).to_f32();
+        assert!((r0 - 32768.0 / 65535.0).abs() < 0.01);
+        assert!((g0 - 16384.0 / 65535.0).abs() < 0.01);
+        assert!((b0 - 49152.0 / 65535.0).abs() < 0.01);
+        assert!((f16::from_bits(level.data[3]).to_f32() - 1.0).abs() < 1e-3);
+
+        let small = CpuMipChain::from_rgb16(&src, 3, 3, 2, false);
+        assert!(!small.levels.is_empty());
+        for l in &small.levels {
+            assert_eq!(l.pitch_bytes % 256, 0);
+            assert_eq!(l.data.len() * 2, (l.pitch_bytes * l.h) as usize);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_mip_chain_45mp() {
+        let (w, h) = (6000u32, 7500u32);
+        let src = vec![32768u16; (w as usize) * (h as usize) * 3];
+        for (max_tex, average_linear) in [(8192u32, true), (8192u32, false), (4096u32, true)] {
+            let t0 = std::time::Instant::now();
+            let chain = CpuMipChain::from_rgb16(&src, w, h, max_tex, average_linear);
+            eprintln!(
+                "from_rgb16 6000x7500 max_tex={max_tex} average_linear={average_linear}: {:?} ({} levels)",
+                t0.elapsed(),
+                chain.levels.len()
+            );
+        }
     }
 }

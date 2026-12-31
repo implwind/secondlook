@@ -474,7 +474,7 @@ impl Default for AppSettings {
             sync_zoom: true,
             pixel_zoom: true,
             loupe_pixel: false,
-            preview_as_pair: true,
+            preview_as_pair: false,
             no_ui_transparency: cfg!(feature = "pro"),
             pro_style: ProControlStyle::default(),
             accent_color: [0xcd, 0xbd, 0xf0],
@@ -503,10 +503,17 @@ pub fn ui_bg_op(op: f32) -> f32 {
 }
 
 pub fn config_dir() -> PathBuf {
+    let sub = if cfg!(feature = "pro") { "secondlook-pro" } else { "secondlook" };
     std::env::var_os("APPDATA")
         .map(PathBuf::from)
-        .map(|p| p.join("secondlook"))
-        .unwrap_or_else(|| std::env::temp_dir().join("secondlook-config"))
+        .map(|p| p.join(sub))
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(if cfg!(feature = "pro") {
+                "secondlook-pro-config"
+            } else {
+                "secondlook-config"
+            })
+        })
 }
 
 pub fn config_file() -> PathBuf {
@@ -609,78 +616,22 @@ impl AppSettings {
 
     pub fn save(&self) -> io::Result<()> {
         fs::create_dir_all(config_dir())?;
-        let beautiful_for_disk = if cfg!(feature = "pro") {
-            fs::read_to_string(config_file())
-                .ok()
-                .and_then(|text| {
-                    text.lines().find_map(|line| {
-                        let (k, v) = line.trim().split_once('=')?;
-                        if k.trim() == "beautiful_animations" {
-                            parse_bool(v.trim())
-                        } else {
-                            None
-                        }
-                    })
-                })
-                .unwrap_or(true)
-        } else {
-            self.beautiful_animations
-        };
-        let no_trans_for_disk = if cfg!(feature = "pro") {
-            self.no_ui_transparency
-        } else {
-            fs::read_to_string(config_file())
-                .ok()
-                .and_then(|text| {
-                    text.lines().find_map(|line| {
-                        let (k, v) = line.trim().split_once('=')?;
-                        if k.trim() == "no_ui_transparency" {
-                            parse_bool(v.trim())
-                        } else {
-                            None
-                        }
-                    })
-                })
-                .unwrap_or(true)
-        };
         let mut text = format!(
             "# secondlook settings\nlanguage = \"{}\"\nbeautiful_animations = {}\ncolor_probe = {}\nsync_zoom = {}\npixel_zoom = {}\nloupe_pixel = {}\npreview_as_pair = {}\nno_ui_transparency = {}\naccent_color = \"#{:02x}{:02x}{:02x}\"\n",
             self.language.code(),
-            beautiful_for_disk,
+            self.beautiful_animations,
             self.color_probe,
             self.sync_zoom,
             self.pixel_zoom,
             self.loupe_pixel,
             self.preview_as_pair,
-            no_trans_for_disk,
+            self.no_ui_transparency,
             self.accent_color[0],
             self.accent_color[1],
             self.accent_color[2]
         );
-        let mut glass_for_disk = self.glass;
-        if cfg!(feature = "pro")
-            && let Ok(on_disk) = fs::read_to_string(config_file())
-        {
-            for line in on_disk.lines() {
-                if let Some((k, v)) = line.trim().split_once('=')
-                    && k.trim() == "glass_enabled"
-                    && let Some(b) = parse_bool(v.trim())
-                {
-                    glass_for_disk.enabled = b;
-                }
-            }
-        }
-        glass_for_disk.append_toml(&mut text);
-        if cfg!(feature = "pro") {
-            self.pro_style.append_toml(&mut text);
-        } else if let Ok(on_disk) = fs::read_to_string(config_file()) {
-            for line in on_disk.lines() {
-                let t = line.trim();
-                if t.starts_with("pro_") {
-                    let _ = writeln!(text, "{}", t);
-                }
-            }
-        }
+        self.glass.append_toml(&mut text);
+        self.pro_style.append_toml(&mut text);
         fs::write(config_file(), text)
     }
 
@@ -699,5 +650,27 @@ impl AppSettings {
             }
         }
         Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_dirs_are_separate_per_edition() {
+        let dir = config_dir();
+        let expected = if cfg!(feature = "pro") {
+            "secondlook-pro"
+        } else {
+            "secondlook"
+        };
+        let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+        assert!(name == expected || name == format!("{expected}-config"));
+    }
+
+    #[test]
+    fn preview_as_pair_defaults_off() {
+        assert!(!AppSettings::default().preview_as_pair);
     }
 }

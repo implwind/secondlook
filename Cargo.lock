@@ -3552,6 +3552,7 @@ dependencies = [
  "image",
  "rayon",
  "rfd",
+ "tiff",
 ]
 
 [[package]]
