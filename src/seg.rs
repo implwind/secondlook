@@ -327,6 +327,7 @@ pub fn show_seg_selector(
             tint: Some([ac.r(), ac.g(), ac.b()]),
             tint_alpha: Some(0.84),
             rim_alpha: Some((params.rim_alpha + 0.08).min(0.85)),
+            adaptive: Some(false),
             ..glass::ShapeOverrides::default()
         };
         let pill_scene = glass::chip_scene(ac, [None, None]);

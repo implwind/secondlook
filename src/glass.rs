@@ -312,13 +312,6 @@ impl GlassUniforms {
     }
 }
 
-struct CachedInstance {
-    keys: (u64, u64),
-    uniform_buf: wgpu::Buffer,
-    tex_bg: wgpu::BindGroup,
-    params_bg: wgpu::BindGroup,
-}
-
 pub struct GlassShared {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -328,7 +321,7 @@ pub struct GlassShared {
     sampler: wgpu::Sampler,
     fallback_view: wgpu::TextureView,
     output_is_srgb: bool,
-    cache: Mutex<HashMap<u64, CachedInstance>>,
+    cache: Mutex<HashMap<(u64, u64), wgpu::BindGroup>>,
 }
 
 static SHARED: OnceLock<Arc<GlassShared>> = OnceLock::new();
@@ -683,7 +676,6 @@ fn chip_arrays(chip: Option<GlassChip>) -> ([f32; 4], [f32; 4]) {
 }
 
 struct GlassCallback {
-    queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
     tex_bg: wgpu::BindGroup,
@@ -694,6 +686,21 @@ struct GlassCallback {
 }
 
 impl egui_wgpu::CallbackTrait for GlassCallback {
+    fn prepare(
+        &self,
+        _device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        screen_descriptor: &egui_wgpu::ScreenDescriptor,
+        _egui_encoder: &mut wgpu::CommandEncoder,
+        _callback_resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        let mut u = self.uniforms;
+        u.screen[0] = screen_descriptor.size_in_pixels[0] as f32 / screen_descriptor.pixels_per_point;
+        u.screen[1] = screen_descriptor.size_in_pixels[1] as f32 / screen_descriptor.pixels_per_point;
+        queue.write_buffer(&self.uniform_buf, 0, u.as_bytes());
+        Vec::new()
+    }
+
     fn paint(
         &self,
         info: egui::PaintCallbackInfo,
@@ -709,11 +716,6 @@ impl egui_wgpu::CallbackTrait for GlassCallback {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
-
-        let mut u = self.uniforms;
-        u.screen[0] = info.screen_size_px[0] as f32 / ppp;
-        u.screen[1] = info.screen_size_px[1] as f32 / ppp;
-        self.queue.write_buffer(&self.uniform_buf, 0, u.as_bytes());
 
         render_pass.set_viewport(
             0.0,
@@ -753,6 +755,7 @@ pub struct ShapeOverrides {
     pub highlight: Option<f32>,
     pub shadow: Option<f32>,
     pub brightness: Option<f32>,
+    pub adaptive: Option<bool>,
 }
 
 pub fn make_shape(
@@ -859,7 +862,18 @@ fn uniform_adaptive_glass(
     tint_rgb: [u8; 3],
     tint_alpha: f32,
 ) -> (f32, f32) {
-    let ad_strength = if p.adaptive_brightness {
+    if over.adaptive == Some(false) {
+        return (1.0, 0.0);
+    }
+    let tint_lum_early = color_luma_srgb([
+        tint_rgb[0] as f32 / 255.0,
+        tint_rgb[1] as f32 / 255.0,
+        tint_rgb[2] as f32 / 255.0,
+    ]);
+    if tint_alpha.clamp(0.0, 1.0) >= 0.6 && tint_lum_early >= 0.5 {
+        return (1.0, 0.0);
+    }
+    let ad_strength = if over.adaptive.unwrap_or(p.adaptive_brightness) {
         p.adaptive_strength.clamp(0.0, 1.0)
     } else {
         0.0
@@ -917,7 +931,7 @@ fn uniform_adaptive_glass(
 fn make_shape_impl(
     rect: Rect,
     scene: Option<&GlassScene>,
-    id: egui::Id,
+    _id: egui::Id,
     opacity: f32,
     over: ShapeOverrides,
     fx: [f32; 4],
@@ -951,29 +965,15 @@ fn make_shape_impl(
             .unwrap_or(0),
     );
 
-    let cache_key = id.value();
-    let (uniform_buf, tex_bg, params_bg) = {
+    let tex_bg = {
         let mut cache = shared.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let need_new = match cache.get(&cache_key) {
-            Some(inst) => inst.keys != keys,
-            None => true,
-        };
-        if need_new {
-            let uniform_buf = shared.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("sl_glass_uniform"),
-                size: std::mem::size_of::<GlassUniforms>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let params_bg = shared.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("sl_glass_params_bg"),
-                layout: &shared.param_bgl,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                }],
-            });
-            let tex_bg = shared.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        if let Some(bg) = cache.get(&keys) {
+            bg.clone()
+        } else {
+            if cache.len() >= 256 {
+                cache.clear();
+            }
+            let bg = shared.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("sl_glass_tex_bg"),
                 layout: &shared.tex_bgl,
                 entries: &[
@@ -991,22 +991,9 @@ fn make_shape_impl(
                     },
                 ],
             });
-            cache.insert(
-                cache_key,
-                CachedInstance {
-                    keys,
-                    uniform_buf,
-                    tex_bg,
-                    params_bg,
-                },
-            );
+            cache.insert(keys, bg.clone());
+            bg
         }
-        let inst = cache.get(&cache_key).unwrap();
-        (
-            inst.uniform_buf.clone(),
-            inst.tex_bg.clone(),
-            inst.params_bg.clone(),
-        )
     };
 
     let base_bg = scene.map(|s| s.base_bg).unwrap_or(Color32::from_rgb(20, 21, 25));
@@ -1089,8 +1076,23 @@ fn make_shape_impl(
     if cb_rect.width() < 1.0 || cb_rect.height() < 1.0 {
         return Shape::Noop;
     }
+
+    let uniform_buf = shared.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sl_glass_uniform"),
+        size: std::mem::size_of::<GlassUniforms>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let params_bg = shared.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("sl_glass_params_bg"),
+        layout: &shared.param_bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: uniform_buf.as_entire_binding(),
+        }],
+    });
+
     let cb = GlassCallback {
-        queue: shared.queue.clone(),
         pipeline: shared.pipeline.clone(),
         uniform_buf,
         tex_bg,

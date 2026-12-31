@@ -293,10 +293,10 @@ pub fn glass_button_clipped_opts(
         }
     }
 
-    let max_tw = (draw_rect.width() - 20.0).max(20.0);
+    let base_max_tw = (r.width() - 20.0).max(20.0);
     let tw = painter.layout_no_wrap(label.to_string(), FontId::proportional(12.0), INK).size().x;
-    let fs = if tw > max_tw {
-        (12.0 * max_tw / tw).max(8.5)
+    let fs = if tw > base_max_tw {
+        (12.0 * base_max_tw / tw).max(8.5)
     } else {
         12.0
     };
@@ -498,6 +498,7 @@ pub fn glass_seg_2_opts(
             tint_alpha: Some(0.86),
             brightness: Some(1.0),
             rim_alpha: Some((gp.rim_alpha + 0.08).min(0.85)),
+            adaptive: Some(false),
             ..ShapeOverrides::default()
         };
         painter.add(glass::make_shape_over_clipped(
